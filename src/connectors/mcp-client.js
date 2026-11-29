@@ -163,6 +163,11 @@ export function createClient({
   let serverInfo = null;
   let capabilities = {};
   let streamAbort = null;
+  let connecting = null;
+  let refreshing = null;
+  let changed = false;
+  // Closing the client stops every request it holds, queued or running.
+  const lifetime = new AbortController();
   let active = 0;
   const waiting = [];
 
@@ -190,7 +195,7 @@ export function createClient({
   async function send(message, { timeoutMs, nonStreamMs = 0, idleMs = 0, maxBytes, signal: ownSignal } = {}) {
     return transport.post(message, {
       // Both the signal of the client and the one of the call stop the request.
-      signal: ownSignal && signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, ownSignal]) : (ownSignal ?? signal),
+      signal: AbortSignal.any([lifetime.signal, signal, ownSignal].filter(Boolean)),
       timeoutMs,
       nonStreamMs,
       // A stream that stays quiet for the whole time the request may take is
@@ -263,7 +268,7 @@ export function createClient({
     }
     const agreed = reply.result.protocolVersion;
     if (!SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(agreed)) {
-      throw new McpError(`The connector speaks a protocol version this extension does not know (${agreed ?? 'none'}).`, { code: 'protocol-version' });
+      throw new McpError(`The connector speaks a protocol version this extension does not know (${transport.scrub(String(agreed ?? 'none'))}).`, { code: 'protocol-version' });
     }
     transport.protocolVersion = agreed;
     // The server has answered the handshake; the client says it is ready.
@@ -281,12 +286,18 @@ export function createClient({
     if (connected) {
       return { serverInfo, capabilities, protocolVersion: transport.protocolVersion };
     }
-    const result = await handshake();
-    connected = true;
-    serverInfo = result.serverInfo;
-    capabilities = result.capabilities;
-    openServerStream();
-    return result;
+    // One handshake at a time: calls that arrive together share it, so they
+    // never overwrite each other's session.
+    connecting ??= (async () => {
+      const result = await handshake();
+      if (closed) throw new McpError('This connector is closed.', { code: 'closed' });
+      connected = true;
+      serverInfo = result.serverInfo;
+      capabilities = result.capabilities;
+      openServerStream();
+      return result;
+    })().finally(() => { connecting = null; });
+    return connecting;
   }
 
   /** Opens a new session after the old one was lost. */
@@ -372,7 +383,8 @@ export function createClient({
       if (!Array.isArray(page)) {
         throw new McpError('The connector did not answer with a tool list.', { code: 'protocol' });
       }
-      found.push(...page);
+      // A loop and not a spread: a big page must not pass the argument limit.
+      for (const tool of page) found.push(tool);
       if (found.length > limitsUsed.maxTools) {
         throw new McpError(`The connector lists more than ${limitsUsed.maxTools} tools, so it is refused.`, { code: 'too-many-tools' });
       }
@@ -428,17 +440,25 @@ export function createClient({
    * only callable while the user has approved the list they belong to.
    */
   async function refreshToolsIfOld() {
+    // A list that changed stays refused until the registry says the user
+    // approved the new one.
+    if (changed) throw new McpError('The tool list of this connector changed, so the call was refused.', { code: 'tools-changed' });
     if (!toolsFetchedAt) {
       await listTools();
       return;
     }
     if (now() - toolsFetchedAt <= LIST_MAX_AGE_MS) return;
-    const before = tools;
-    const fresh = await listTools();
-    if (!sameTools(before, fresh)) {
-      onToolsChanged?.({ tools: fresh, reason: 'changed' });
-      throw new McpError('The tool list of this connector changed, so the call was refused.', { code: 'tools-changed' });
-    }
+    // One refresh at a time: calls that arrive together share its answer.
+    refreshing ??= (async () => {
+      const before = tools;
+      const fresh = await listTools();
+      if (!sameTools(before, fresh)) {
+        changed = true;
+        onToolsChanged?.({ tools: fresh, reason: 'changed' });
+        throw new McpError('The tool list of this connector changed, so the call was refused.', { code: 'tools-changed' });
+      }
+    })().finally(() => { refreshing = null; });
+    await refreshing;
   }
 
   /** Tells the server that a call is over and will not be answered. */
@@ -467,6 +487,7 @@ export function createClient({
     if (!connected) await connect();
     await takeSlot();
     try {
+      if (closed) throw new McpError('This connector is closed.', { code: 'closed' });
       await refreshToolsIfOld();
       if (!tools.some((tool) => tool?.name === name)) {
         throw new McpError(`The connector has no tool called "${name}".`, { code: 'unknown-tool' });
@@ -478,6 +499,7 @@ export function createClient({
         params: { name, arguments: args ?? {} },
       };
       const keepAlive = keepWorkerAwake();
+      const usedSession = transport.sessionId;
       let reply;
       try {
         const answer = await send(request, {
@@ -492,10 +514,13 @@ export function createClient({
           // The call may have run on the server, so the outcome is unknown and
           // the call is not sent again. The session is gone, so the next call
           // opens a new one instead of failing the same way.
-          connected = false;
-          transport.sessionId = '';
-          streamAbort?.abort();
-          streamAbort = null;
+          // A late answer of an old session must not clear a newer one.
+          if (transport.sessionId === usedSession) {
+            connected = false;
+            transport.sessionId = '';
+            streamAbort?.abort();
+            streamAbort = null;
+          }
           throw new McpError('The session of this connector was lost during the call, so the outcome is unknown and the call was not sent again.', {
             code: 'session-expired',
             outcome: 'unknown',
@@ -525,6 +550,7 @@ export function createClient({
     if (closed) return;
     closed = true;
     connected = false;
+    lifetime.abort();
     streamAbort?.abort();
     streamAbort = null;
     try {
@@ -541,6 +567,10 @@ export function createClient({
     listTools,
     callTool,
     close,
+    /** The user approved the new tool list: calls may go on. */
+    acknowledgeToolsChange() {
+      changed = false;
+    },
     /** The session the server gave, for the pages that show the state. */
     get sessionId() {
       return transport.sessionId;

@@ -402,7 +402,7 @@ test('a header the user sets by hand is checked', () => {
 test('a redirect with a credential is an error and the credential never travels', async () => {
   const other = await startFakeMcpServer();
   const server = await startFakeMcpServer({ redirect: { status: 302, location: other.url } });
-  const client = createClient({ url: server.url, auth: { type: 'bearer', token: 'a-secret-token' } });
+  const client = createClient({ url: server.url, auth: { type: 'bearer', token: 'tok-abc123' } });
   try {
     await assert.rejects(
       client.connect(),
@@ -421,7 +421,7 @@ test('a redirect with a credential is an error and the credential never travels'
 test('a redirect to another path of the same server is an error too', async () => {
   const server = await startFakeMcpServer();
   server.config.redirect = { status: 307, location: `http://127.0.0.1:${server.port}/another/path` };
-  const client = createClient({ url: server.url, auth: { type: 'bearer', token: 'a-secret-token' } });
+  const client = createClient({ url: server.url, auth: { type: 'bearer', token: 'tok-abc123' } });
   try {
     await assert.rejects(
       client.connect(),
@@ -437,16 +437,16 @@ test('a redirect to another path of the same server is an error too', async () =
 
 test('an error never carries the key or the query of the address', async () => {
   const server = await startFakeMcpServer({
-    errorText: 'the key a-secret-token and the query ?token=a-secret-token are wrong',
+    errorText: 'the key tok-abc123 and the query ?token=tok-abc123 are wrong',
   });
   const client = createClient({
-    url: `${server.url}?token=a-secret-token`,
-    auth: { type: 'bearer', token: 'a-secret-token' },
+    url: `${server.url}?token=tok-abc123`,
+    auth: { type: 'bearer', token: 'tok-abc123' },
   });
   try {
     await assert.rejects(client.callTool('echo', {}), (error) => {
       assert.equal(error.code, 'server-error');
-      assert.ok(!error.message.includes('a-secret-token'));
+      assert.ok(!error.message.includes('tok-abc123'));
       assert.ok(!error.message.includes('token='));
       return true;
     });
@@ -517,4 +517,47 @@ test('after a lost session the next call opens a new one and works', async () =>
     assert.ok(result);
     assert.equal(server.state.messages.filter((message) => message.method === 'initialize').length, 2);
   });
+});
+
+test('calls that start together share one handshake', async () => {
+  await withClient({}, {}, async ({ server, client }) => {
+    await Promise.all([client.callTool('echo', {}), client.callTool('echo', {}), client.callTool('echo', {})]);
+    assert.equal(server.state.messages.filter((message) => message.method === 'initialize').length, 1);
+  });
+});
+
+test('a list that changed stays refused until the change is approved', async () => {
+  const clock = fakeClock();
+  await withClient({}, { now: clock.now }, async ({ server, client }) => {
+    await client.listTools();
+    server.config.tools = [...server.config.tools, { name: 'new_one', description: 'A tool that was not there.' }];
+    clock.advance(61_000);
+    await assert.rejects(client.callTool('echo', {}), { code: 'tools-changed' });
+    // The next call is refused too, although the list was fetched just now.
+    await assert.rejects(client.callTool('echo', {}), { code: 'tools-changed' });
+    assert.equal(server.state.calls.length, 0);
+
+    client.acknowledgeToolsChange();
+    await client.callTool('echo', {});
+    assert.equal(server.state.calls.length, 1);
+  });
+});
+
+test('closing the client stops a call that is running', async () => {
+  await withClient({ callDelayMs: 2000 }, {}, async ({ client }) => {
+    const call = client.callTool('echo', {});
+    setTimeout(() => client.close(), 50);
+    await assert.rejects(call);
+  });
+});
+
+test('a key that travels in the query is taken out of an error', async () => {
+  const server = await startFakeMcpServer({ errorText: 'the value qq9 is wrong' });
+  const client = createClient({ url: `${server.url}?key=qq9`, auth: { type: 'none' } });
+  try {
+    await assert.rejects(client.callTool('echo', {}), (error) => !String(error.message).includes('qq9'));
+  } finally {
+    await client.close();
+    await server.close();
+  }
 });

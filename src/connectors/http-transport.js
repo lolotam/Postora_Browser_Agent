@@ -161,6 +161,14 @@ function requestFailure(error, signal) {
   return new McpError('The connector could not be reached.', { code: 'network' });
 }
 
+/** True for a well-formed JSON-RPC answer to the request with this id. */
+function isReplyTo(message, id) {
+  return message.jsonrpc === '2.0'
+    && message.id === id
+    && !('method' in message)
+    && ('result' in message) !== ('error' in message);
+}
+
 /** One JSON-RPC message out of a text, or null when the text is not one. */
 function parseJsonRpc(text) {
   try {
@@ -219,7 +227,11 @@ export class HttpTransport {
     this.#url = validateConnectorUrl(url);
     this.#auth = buildAuth(auth);
     this.#fetch = fetchImpl ?? globalThis.fetch;
-    this.#secrets = this.#auth.secrets;
+    this.#secrets = [...this.#auth.secrets];
+    // A key that travels in the query is a secret like any other.
+    for (const value of this.#url.searchParams.values()) {
+      if (value) this.#secrets.push(value);
+    }
   }
 
   /** The address as it may be shown: the origin and the path, without the query. */
@@ -242,7 +254,7 @@ export class HttpTransport {
     if (this.#url.href) out = out.split(this.#url.href).join(this.safeUrl);
     if (this.#url.search) out = out.split(this.#url.search).join('');
     for (const secret of this.#secrets) {
-      if (secret.length >= 4) out = out.split(secret).join('[redacted]');
+      if (secret.length >= 3) out = out.split(secret).join('[redacted]');
     }
     return out;
   }
@@ -261,7 +273,7 @@ export class HttpTransport {
    * callback gets the reply and reads it; it tells the transport when the
    * headers are in, so a stream may run longer than the quick limit.
    */
-  async #send(method, { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect }, read) {
+  async #send(method, { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect, adoptSession = false }, read) {
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
     if (signal?.aborted) onAbort();
@@ -287,8 +299,10 @@ export class HttpTransport {
         cache: 'no-store',
       });
       response = await this.#redirects(response, { method, body, headers, controller, allowRedirect });
+      // Only a good answer to the handshake may give the session: an error,
+      // a tool answer or a late answer of an old session never replaces it.
       const given = response.headers.get('mcp-session-id');
-      if (given) this.sessionId = given;
+      if (given && adoptSession && response.status >= 200 && response.status < 300) this.sessionId = given;
       return await read(response, {
         signal: controller.signal,
         hadSession,
@@ -364,8 +378,14 @@ export class HttpTransport {
     let reply = null;
     const read = async (response, ctx) => {
       const status = response.status;
-      if (status === 202 || status === 204) return { status, reply: null, bytes: 0 };
-      if (status < 200 || status >= 300) throw statusError(status, ctx.hadSession);
+      if (status === 202 || status === 204) {
+        await response.body?.cancel?.().catch(() => {});
+        return { status, reply: null, bytes: 0 };
+      }
+      if (status < 200 || status >= 300) {
+        await response.body?.cancel?.().catch(() => {});
+        throw statusError(status, ctx.hadSession);
+      }
       if (contentType(response).includes('text/event-stream')) {
         // The headers are in, so the quick limit no longer applies: a stream
         // may take the time the call was given.
@@ -377,7 +397,7 @@ export class HttpTransport {
           const received = parseJsonRpc(event.data);
           if (!received) continue;
           onMessage?.(received);
-          if (reply === null && id !== undefined && received.id === id && ('result' in received || 'error' in received)) {
+          if (reply === null && id !== undefined && isReplyTo(received, id)) {
             reply = received;
             break;
           }
@@ -388,12 +408,12 @@ export class HttpTransport {
       const received = parseJsonRpc(text);
       if (received) {
         onMessage?.(received);
-        if (id !== undefined && received.id === id) reply = received;
+        if (id !== undefined && isReplyTo(received, id)) reply = received;
       }
       return { status, reply, bytes };
     };
     // A payload is never redirected.
-    return this.#send('POST', { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect: false }, read);
+    return this.#send('POST', { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect: false, adoptSession: message?.method === 'initialize' }, read);
   }
 
   /**
@@ -422,7 +442,7 @@ export class HttpTransport {
         controller,
         // The session id is a credential of its own, so it never travels to
         // another address.
-        allowRedirect: !this.hasCredential,
+        allowRedirect: !this.hasCredential && !this.#url.search,
       });
       if (response.status === 405) return;
       if (response.status < 200 || response.status >= 300) throw statusError(response.status, Boolean(this.sessionId));
