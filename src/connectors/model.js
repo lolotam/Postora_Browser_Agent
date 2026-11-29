@@ -1,0 +1,288 @@
+// The shape of one connector, and the rules that keep a list of them clean.
+//
+// A connector is one MCP server the user added: a remote one the agent calls
+// over the network, or a local one the private build starts on the computer.
+// The list of them lives in its own storage key, not in the settings, so an
+// ordinary settings save never touches it (see connectors/store.js).
+//
+// The rules of the design:
+// - one id per connector, never given out twice; the slug that names its
+//   tools is fixed when it is created, so a rename does not change it,
+// - display names are unique, compared without case,
+// - exactly one of `remote` and `local` is set, and it is the one the kind
+//   names,
+// - a malformed item is dropped and the rest of the list is kept,
+// - the store build has no native host, so a local connector read there keeps
+//   its place in the list but holds no command and cannot be switched on.
+
+/** The kinds of connector there are. */
+export const CONNECTOR_KINDS = ['remote', 'local'];
+
+/** The sign-in methods a connector can use. */
+export const AUTH_TYPES = ['none', 'bearer', 'headers', 'oauth'];
+
+/** How many characters of the name a slug holds. */
+const SLUG_NAME_MAX = 16;
+
+/** How many characters of the id a slug ends with. */
+const SLUG_ID_CHARS = 4;
+
+/**
+ * A new id for a connector. It is random, so two connectors never share one.
+ * The store keeps the ids of removed connectors and refuses them again.
+ */
+export function newConnectorId() {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  return `c_${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/**
+ * The slug of a connector: its name in lower case, the letters and the digits
+ * joined by underscores, and the first four characters of its id. It is fixed
+ * when the connector is created, so a rename keeps the names of its tools.
+ */
+export function slugFor(name, id) {
+  const base = String(name ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, SLUG_NAME_MAX)
+    .replace(/_+$/, '');
+  const tail = idTail(id);
+  return base ? `${base}_${tail}` : tail;
+}
+
+/** The four characters of an id a slug ends with. */
+function idTail(id) {
+  const hex = String(id ?? '').replace(/^c_/, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  return hex.slice(0, SLUG_ID_CHARS) || '0000';
+}
+
+/** The name a connector's tool is called by in the model's tool table. */
+export function toolAlias(slug, tool) {
+  return `mcp__${slug}__${tool}`;
+}
+
+/** The form of a name that is compared. */
+export function nameKey(name) {
+  return String(name ?? '').trim().toLowerCase();
+}
+
+/** The connector of a list with this name, compared without case. */
+export function findByName(items, name, exceptId = '') {
+  const key = nameKey(name);
+  if (!key) return null;
+  return items.find((item) => item?.id !== exceptId && nameKey(item.name) === key) ?? null;
+}
+
+/**
+ * The clean list of connectors in a stored value. A malformed item is dropped
+ * and the rest of the list is kept. Two connectors with the same name cannot
+ * be told apart in the interface, so only the first of them is kept.
+ */
+export function normalizeConnectors(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const items = [];
+  for (const entry of raw) {
+    const item = normalizeConnector(entry);
+    if (!item) continue;
+    const key = nameKey(item.name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push(item);
+  }
+  return items;
+}
+
+/**
+ * One connector as it is stored, or null when the stored value is malformed.
+ * Fields the design does not know are removed, so a file that carries extra
+ * keys never puts them into the model.
+ */
+export function normalizeConnector(raw) {
+  if (!isObject(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!id) return null;
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!name) return null;
+  if (!CONNECTOR_KINDS.includes(raw.kind)) return null;
+  const kind = raw.kind;
+  // Exactly one body is set, and it is the one the kind names.
+  const hasRemote = isObject(raw.remote);
+  const hasLocal = isObject(raw.local);
+  if (hasRemote === hasLocal) return null;
+  if (kind === 'remote' && !hasRemote) return null;
+  if (kind === 'local' && !hasLocal) return null;
+
+  const item = {
+    id,
+    name,
+    kind,
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : false,
+    remote: null,
+    local: null,
+    auth: normalizeAuth(raw.auth),
+    pinned: normalizePinned(raw.pinned),
+    toolPrefs: {},
+    slug: '',
+    createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : 0,
+  };
+  if (kind === 'remote') {
+    const url = typeof raw.remote.url === 'string' ? raw.remote.url.trim() : '';
+    if (!url || !isAbsoluteUrl(url)) return null;
+    item.remote = { url };
+  } else {
+    const command = typeof raw.local.command === 'string' ? raw.local.command.trim() : '';
+    if (!command) return null;
+    item.local = {
+      preset: typeof raw.local.preset === 'string' ? raw.local.preset : '',
+      command,
+      args: stringList(raw.local.args),
+      cwd: typeof raw.local.cwd === 'string' ? raw.local.cwd : '',
+      envNames: stringList(raw.local.envNames),
+    };
+  }
+  item.slug = validSlug(raw.slug) ? raw.slug : slugFor(name, id);
+  item.toolPrefs = normalizeToolPrefs(raw.toolPrefs, item.slug);
+  return kind === 'local' ? localItem(item) : item;
+}
+
+/**
+ * The sign-in of a connector: the method, the key, the header values and the
+ * values of the environment variables. A method the design does not know is
+ * no sign-in at all.
+ */
+function normalizeAuth(raw) {
+  const type = AUTH_TYPES.includes(raw?.type) ? raw.type : 'none';
+  return {
+    type,
+    token: typeof raw?.token === 'string' ? raw.token : '',
+    headers: stringMap(raw?.headers),
+    env: stringMap(raw?.env),
+  };
+}
+
+/**
+ * The approval of one tool list: the fingerprint of the list the user saw,
+ * when it was approved, and the tools it covered. An empty fingerprint means
+ * the connector is not approved.
+ */
+function normalizePinned(raw) {
+  return {
+    fingerprint: typeof raw?.fingerprint === 'string' ? raw.fingerprint : '',
+    approvedAt: Number.isFinite(raw?.approvedAt) ? raw.approvedAt : 0,
+    tools: normalizeToolList(raw?.tools),
+  };
+}
+
+/** The tools of an approved list, with what the user chose for each of them. */
+function normalizeToolList(raw) {
+  if (!isObject(raw)) return {};
+  const tools = {};
+  for (const [name, value] of Object.entries(raw)) {
+    if (!name) continue;
+    tools[name] = { enabled: value?.enabled === true, access: value?.access === 'read' ? 'read' : 'write' };
+  }
+  return tools;
+}
+
+/**
+ * The user's own choices per tool: whether the tool is on, whether it only
+ * reads, and the name it is called by. The alias is derived again from the
+ * slug and the tool name, so an alias that came from a file is never trusted.
+ */
+export function normalizeToolPrefs(raw, slug) {
+  if (!isObject(raw)) return {};
+  const prefs = {};
+  for (const [tool, value] of Object.entries(raw)) {
+    if (!tool) continue;
+    prefs[tool] = {
+      enabled: value?.enabled === true,
+      access: value?.access === 'read' ? 'read' : 'write',
+      alias: toolAlias(slug, tool),
+    };
+  }
+  return prefs;
+}
+
+/**
+ * A local connector. The store build has no native host, so there it keeps
+ * its place in the list but holds no command and cannot be switched on. The
+ * first entry is the private build: the packaging step removes it, so the
+ * store build reads the second one.
+ */
+function localItem(item) {
+  return [
+    // @store-strip-start
+    { ...item, local: { ...item.local } },
+    // @store-strip-end
+    { ...item, enabled: false, local: { preset: '', command: '', args: [], cwd: '', envNames: [] } },
+  ][0];
+}
+
+/**
+ * The identity of the endpoint of a connector: what its key, its approval and
+ * its pin are bound to. For a remote connector it is the origin and the path;
+ * the query and the fragment are not part of it. For a local one it is the
+ * resolved command, every argument, the working directory and the names of
+ * the environment variables. The values of those variables are never part of
+ * it, and neither is the secret a query string may hold.
+ */
+export async function endpointHash(item) {
+  return hashText(endpointIdentity(item));
+}
+
+/** What the identity hash is taken over. */
+function endpointIdentity(item) {
+  if (item?.kind === 'local') {
+    const local = item.local ?? {};
+    const names = [...new Set([...stringList(local.envNames), ...Object.keys(item.auth?.env ?? {})])].sort();
+    return JSON.stringify(['local', String(local.command ?? ''), stringList(local.args), String(local.cwd ?? ''), names]);
+  }
+  const url = new URL(String(item?.remote?.url ?? ''));
+  return JSON.stringify(['remote', url.origin, url.pathname]);
+}
+
+/** The hash of a text, as the design writes it. */
+async function hashText(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `sha256:${hex}`;
+}
+
+/** True for a plain object, and not an array. */
+function isObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** The strings of a list, and nothing else. */
+function stringList(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry) => typeof entry === 'string');
+}
+
+/** The string values of a map, and nothing else. */
+function stringMap(value) {
+  if (!isObject(value)) return {};
+  const out = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string') out[key] = entry;
+  }
+  return out;
+}
+
+/** True for a slug the model can use: lower case letters, digits and underscores. */
+function validSlug(value) {
+  return typeof value === 'string' && /^[a-z0-9_]{1,40}$/.test(value);
+}
+
+/** True for an address the browser can read. */
+function isAbsoluteUrl(value) {
+  try {
+    return Boolean(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
