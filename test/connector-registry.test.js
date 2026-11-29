@@ -735,3 +735,15 @@ test('the key of a connector never reaches the model, in the text of a tool or i
     await server.close();
   }
 });
+
+test('a connector that does not answer never holds the task back', async () => {
+  const { item } = await addConnector({ name: 'Slow', kind: 'remote', remote: { url: 'https://slow.example.com/mcp' } });
+  const { revision } = await readConnectors();
+  await setConnectorEnabled(item.id, true, { revision });
+  const hang = () => new Promise(() => {});
+  const registry = newRegistry({ fetch: hang, refreshTimeoutMs: 50 });
+  const started = Date.now();
+  await registry.refresh({});
+  assert.ok(Date.now() - started < 2000, 'the refresh came back');
+  assert.equal(registry.state().connectors[0].status, 'error');
+});

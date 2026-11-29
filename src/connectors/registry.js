@@ -42,6 +42,9 @@ const TOOL_PREFIX = 'mcp__';
 /** The name of the switch that makes a connector ask before every call. */
 const ASK_EVERY_CALL = 'askEveryCall';
 
+/** How long a task waits for one connector to answer before it starts without it. */
+export const REFRESH_TIMEOUT_MS = 10_000;
+
 /**
  * The registry of the connectors.
  *
@@ -49,7 +52,8 @@ const ASK_EVERY_CALL = 'askEveryCall';
  * can hold one of its own.
  */
 export class ConnectorRegistry {
-  constructor({ fetch: fetchImpl, now = () => Date.now(), gate = connectorGateReady, listMaxAgeMs = LIST_MAX_AGE_MS } = {}) {
+  constructor({ fetch: fetchImpl, now = () => Date.now(), gate = connectorGateReady, listMaxAgeMs = LIST_MAX_AGE_MS, refreshTimeoutMs = REFRESH_TIMEOUT_MS } = {}) {
+    this.refreshTimeoutMs = refreshTimeoutMs;
     this.fetch = fetchImpl;
     this.now = now;
     this.gate = gate;
@@ -88,7 +92,26 @@ export class ConnectorRegistry {
     const seen = new Set();
     await Promise.all(items.map(async (item) => {
       seen.add(item.id);
-      await this.loadEntry(item, flags, force);
+      // A connector that does not answer in time never holds the task back:
+      // it is marked as failed and the task starts with the tools that are
+      // there.
+      let timer = null;
+      const slow = new Promise((resolve) => {
+        timer = setTimeout(() => resolve('slow'), this.refreshTimeoutMs);
+      });
+      try {
+        const done = await Promise.race([this.loadEntry(item, flags, force).then(() => 'done'), slow]);
+        if (done === 'slow') {
+          const entry = this.entries.get(item.id);
+          if (entry) {
+            entry.status = 'error';
+            entry.error = 'The connector did not answer in time.';
+            this.buildEntryTools?.(entry);
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     }));
     for (const [id, entry] of [...this.entries]) {
       if (seen.has(id)) continue;
