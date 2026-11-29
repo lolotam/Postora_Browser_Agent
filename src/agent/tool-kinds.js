@@ -47,9 +47,19 @@ export const TOOL_KINDS = {
   note: 'bookkeeping',
   read_notes: 'notes',
   done: 'done',
+  // The tools of the connectors and the two meta-tools of the registry: their
+  // answer is a value the model reads, not a page state.
+  connector_tools: 'reader',
+  connector_call: 'reader',
 };
+
+/** The prefix of the name a tool of a connector is called by. */
+export const CONNECTOR_TOOL_PREFIX = 'mcp__';
 
 /** Unknown names count as page observations, the safe default for trimming. */
 export function kindOf(name) {
+  // Every tool of a connector is a reader, whatever it is called: the answer
+  // of a server is trimmed like any other read.
+  if (typeof name === 'string' && name.startsWith(CONNECTOR_TOOL_PREFIX)) return 'reader';
   return TOOL_KINDS[name] ?? 'observe';
 }

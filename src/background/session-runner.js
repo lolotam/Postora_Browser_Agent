@@ -9,6 +9,7 @@ import { createToolExecutor, toolDefinitions } from '../agent/tools.js';
 import { BrowserController } from '../browser/controller.js';
 import { Notebook } from '../agent/notebook.js';
 import { createFastLayer } from '../fast/fast-layer.js';
+import { createConnectorRegistry } from '../connectors/registry.js';
 import { AccessAuthority, ALLOW, ASK_FIRST, DENY, FULL_ACCESS, isConnectorCall } from '../permissions/policy.js';
 import { estimateConversationTokens } from '../agent/trimming.js';
 import { projectToolArgs, redactSecretReadOutput, sanitizeSessionBody } from '../agent/redaction.js';
@@ -349,9 +350,16 @@ export class SessionRunner {
     // the mode the worker hands it: Ask first, or the mode the owner chose to
     // remember for this profile. The approvals and permits never outlive the
     // worker.
+    // The registry of the connectors comes first: the authority asks it about
+    // every tool of a connector.
+    this.connectors = createConnectorRegistry();
     this.access = new AccessAuthority({
       sessionId: this.id,
       initialMode: initialAccessMode,
+      // The registry is the only thing that knows which tool of a connector is
+      // a read the user marked by hand: nothing else may lower the kind of a
+      // call.
+      connectorLookup: (facts) => this.connectors.lookup(facts),
       onChange: (state) => this.onAccessChanged(state),
       onRequest: (request) => this.onAccessRequest(request),
       onRequestSettled: (settled) => this.onAccessRequestSettled(settled),
@@ -1110,11 +1118,15 @@ export class SessionRunner {
       const settings = await loadSettings();
       if (voiceLanguage === 'ar' || voiceLanguage === 'en') settings.replyLanguage = { enabled: true, language: voiceLanguage };
       this.settings = settings;
+      // The connectors are read at the start of every task: a connector that
+      // was switched on, off or removed in another panel is seen here, and
+      // the tool list of the model is built from it.
+      await this.refreshConnectors(settings);
       this.prepareModelSession(settings);
       this.browser.overlay.begin({ enabled: settings.showCursor, uiLanguage: settings.uiLanguage });
       this.browser.tabId = null; // each task starts on the tab the user is looking at
       const tab = await this.browser.startOn(tabId);
-      const execute = createToolExecutor(this.browser, { askUser: (q) => this.askUser(q, abort.signal), signal: abort.signal, notebook: this.notebook, onNotebookChange: () => this.scheduleSave(), allowed: new Set(toolDefinitions(effectiveSettings(settings)).map((t) => t.name)), access: this.access, getProject: () => this.project });
+      const execute = createToolExecutor(this.browser, { askUser: (q) => this.askUser(q, abort.signal), signal: abort.signal, notebook: this.notebook, onNotebookChange: () => this.scheduleSave(), allowed: () => this.allowedToolNames(settings), access: this.access, getProject: () => this.project, connectors: this.connectors });
       let untrustedContext = '';
       // @store-strip-start
       if (this.project) {
@@ -1202,10 +1214,15 @@ export class SessionRunner {
    * transcript never names a mode. A session that is built later reads the
    * mode again, so a backup that takes over later describes the mode that is
    * in force then.
+   *
+   * The connectors are part of it as well: the session holds the tool list and
+   * the prompt it was built with, so a connector that changed builds a new
+   * session at the next task.
    */
   prepareModelSession(settings) {
     const accessState = this.access.state();
-    const key = modelSessionKey(settings, { accessState });
+    const connectorState = this.connectors.sessionState();
+    const key = modelSessionKey(settings, { accessState, connectorState });
     if (this.session && this.sessionKey === key && !this.session.switched) return;
     const log = this.session?.log ?? this.storedLog;
     const modeMoved = Boolean(this.session) && this.sessionMode !== accessState.mode;
@@ -1213,9 +1230,46 @@ export class SessionRunner {
       : this.session.switched ? 'the previous task was finished by the backup provider'
         : modeMoved ? 'the access mode in force changed'
           : 'the model was changed in settings';
-    this.session = createModelSession(settings, { notify: this.notify, seed: log ? { log, reason } : null, conversationId: this.id, notebook: this.notebook, accessState: () => this.access.state(), history: conversationHistory(this.transcript) });
+    this.session = createModelSession(settings, { notify: this.notify, seed: log ? { log, reason } : null, conversationId: this.id, notebook: this.notebook, accessState: () => this.access.state(), history: conversationHistory(this.transcript), connectorTools: connectorState.tools, connectorPrompt: connectorState.prompt });
     this.sessionKey = key;
     this.sessionMode = accessState.mode;
+  }
+
+  /**
+   * Reads the connectors of the store and builds the table of their tools.
+   *
+   * A connector that cannot be reached is remembered with its error; it never
+   * stops a task, and the task goes on with the tools that are there.
+   */
+  async refreshConnectors(settings) {
+    try {
+      await this.connectors.refresh({
+        attached: this.attachedConnectorIds(),
+        takenNames: toolDefinitions(effectiveSettings(settings)).map((tool) => tool.name),
+      });
+    } catch {
+      // The store of the connectors cannot be read: the task goes on without
+      // the tools of the connectors, and without the ones of the last task.
+      this.connectors.clearTools();
+    }
+  }
+
+  /** The ids of the connectors the user attached to this chat. */
+  attachedConnectorIds() {
+    // The composer menu of the task (a later task) fills this in.
+    return [];
+  }
+
+  /**
+   * The names the executor accepts: the tools of the extension and the tools
+   * of the connectors that are switched on. The set is read again at every
+   * call, so a connector that was switched off while the task runs is gone
+   * from it.
+   */
+  allowedToolNames(settings) {
+    const names = new Set(toolDefinitions(effectiveSettings(settings)).map((tool) => tool.name));
+    for (const name of this.connectors.allowedNames()) names.add(name);
+    return names;
   }
 
   async nameAfter(task) {
@@ -1268,6 +1322,8 @@ export class SessionRunner {
     this.disposed = true;
     clearTimeout(this.saveTimer);
     this.stop(); // the task stops and the authority is withdrawn
+    // The sessions of the connectors are closed with the session.
+    void this.connectors?.close?.();
     for (const port of [...this.ports]) this.detachPort(port);
   }
 
