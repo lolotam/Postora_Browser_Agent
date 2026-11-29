@@ -11,6 +11,9 @@
 // - display names are unique, compared without case,
 // - exactly one of `remote` and `local` is set, and it is the one the kind
 //   names,
+// - a remote connector may have no address at all: the user can say that the
+//   whole address is a secret, and a backup then leaves it out and the
+//   connector comes back asking for it,
 // - a malformed item is dropped and the rest of the list is kept,
 // - the store build has no native host, so a local connector read there keeps
 //   its place in the list but holds no command and cannot be switched on.
@@ -182,8 +185,18 @@ export function normalizeConnector(raw) {
   };
   if (kind === 'remote') {
     const url = typeof raw.remote.url === 'string' ? raw.remote.url.trim() : '';
-    if (!url || !isAbsoluteUrl(url)) return null;
-    item.remote = { url };
+    // The user can say that the whole address is a secret. A backup that
+    // leaves out every secret then keeps no address at all, and the connector
+    // comes back asking for it, so it is kept and not dropped as malformed.
+    const secretAddress = raw.remote.secretAddress === true;
+    const addressOmitted = raw.remote.addressOmitted === true;
+    if (!url) {
+      if (!addressOmitted) return null;
+      item.remote = { url: '', addressOmitted: true, ...(secretAddress ? { secretAddress: true } : {}) };
+    } else {
+      if (!isAbsoluteUrl(url)) return null;
+      item.remote = secretAddress ? { url, secretAddress: true } : { url };
+    }
   } else {
     const command = typeof raw.local.command === 'string' ? raw.local.command.trim() : '';
     // The store build keeps a local connector without a command, so its own
@@ -195,6 +208,9 @@ export function normalizeConnector(raw) {
       args: stringList(raw.local.args),
       cwd: typeof raw.local.cwd === 'string' ? raw.local.cwd : '',
       envNames: stringList(raw.local.envNames),
+      // A backup that leaves out the arguments marks that, so the connector
+      // is not started with half a command line.
+      ...(raw.local.argsOmitted === true ? { argsOmitted: true } : {}),
     };
   }
   // A slug that is there but unusable makes the item malformed: it would
@@ -248,8 +264,10 @@ function normalizeToolList(raw) {
  * The user's own choices per tool: whether the tool is on, whether it only
  * reads, and the name it is called by. The alias is derived again from the
  * slug and the tool name, so an alias that came from a file is never trusted.
+ * The reference is the fingerprint of the tool list the choice came from, so
+ * a tool that changed its meaning does not inherit the mark.
  */
-export function normalizeToolPrefs(raw, slug) {
+export function normalizeToolPrefs(raw, slug, previous = {}) {
   if (!isObject(raw)) return {};
   const prefs = {};
   for (const [tool, value] of Object.entries(raw)) {
@@ -258,9 +276,36 @@ export function normalizeToolPrefs(raw, slug) {
       enabled: value?.enabled === true,
       access: value?.access === 'read' ? 'read' : 'write',
       alias: toolAlias(slug, tool),
+      reference: referenceOf(value, previous[tool]),
     };
   }
   return prefs;
+}
+
+/**
+ * The list a tool preference came from. A change that carries no list of its
+ * own keeps the one the connector already had.
+ */
+function referenceOf(value, previous) {
+  if (typeof value?.reference === 'string' && value.reference) return value.reference;
+  if (typeof previous?.reference === 'string') return previous.reference;
+  return '';
+}
+
+/**
+ * The tool preferences that apply to an approved list: the ones whose tool is
+ * in the list, and whose reference is the fingerprint of that list. A choice
+ * made for another list applies to nothing.
+ */
+export function prefsForTools(prefs, toolNames = [], fingerprint = '') {
+  const names = new Set(Array.isArray(toolNames) ? toolNames : []);
+  const out = {};
+  for (const [tool, pref] of Object.entries(prefs ?? {})) {
+    if (!names.has(tool)) continue;
+    if (!pref?.reference || pref.reference !== fingerprint) continue;
+    out[tool] = pref;
+  }
+  return out;
 }
 
 /**
@@ -270,11 +315,12 @@ export function normalizeToolPrefs(raw, slug) {
  * store build reads the second one.
  */
 function localItem(item) {
+  const omitted = item.local?.argsOmitted ? { argsOmitted: true } : {};
   return [
     // @store-strip-start
-    { ...item, local: { ...item.local } },
+    { ...item, local: { ...item.local, ...omitted } },
     // @store-strip-end
-    { ...item, enabled: false, local: { preset: '', command: '', args: [], cwd: '', envNames: [] } },
+    { ...item, enabled: false, local: { preset: '', command: '', args: [], cwd: '', envNames: [], ...omitted } },
   ][0];
 }
 
@@ -290,6 +336,16 @@ export async function endpointHash(item) {
   return hashText(endpointIdentity(item));
 }
 
+/**
+ * The identity a secret is bound to. It is the identity of the endpoint, and
+ * for a remote connector it also covers the query string: a query can point at
+ * another resource of the same server, so a secret must not travel to it. The
+ * command of a local connector never matches on its own.
+ */
+export async function secretIdentityHash(item) {
+  return hashText(secretIdentity(item));
+}
+
 /** What the identity hash is taken over. */
 function endpointIdentity(item) {
   if (item?.kind === 'local') {
@@ -297,8 +353,24 @@ function endpointIdentity(item) {
     const names = [...new Set([...stringList(local.envNames), ...Object.keys(item.auth?.env ?? {})])].sort();
     return JSON.stringify(['local', String(local.command ?? ''), stringList(local.args), String(local.cwd ?? ''), names]);
   }
-  const url = new URL(String(item?.remote?.url ?? ''));
-  return JSON.stringify(['remote', url.origin, url.pathname]);
+  const url = parseUrl(item?.remote?.url);
+  return JSON.stringify(['remote', url?.origin ?? '', url?.pathname ?? '']);
+}
+
+/** What the identity of a secret is taken over. */
+function secretIdentity(item) {
+  if (item?.kind === 'local') return endpointIdentity(item);
+  const url = parseUrl(item?.remote?.url);
+  return JSON.stringify(['remote', url?.origin ?? '', url?.pathname ?? '', url?.search ?? '']);
+}
+
+/** The address of a connector, or null when there is none to read. */
+function parseUrl(value) {
+  try {
+    return new URL(String(value ?? ''));
+  } catch {
+    return null;
+  }
 }
 
 /** The hash of a text, as the design writes it. */

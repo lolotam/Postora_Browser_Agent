@@ -8,6 +8,7 @@ import {
   newConnectorId,
   normalizeConnectors,
   normalizeToolPrefs,
+  secretIdentityHash,
   slugFor,
   toolAlias,
 } from '../src/connectors/model.js';
@@ -186,4 +187,51 @@ test('an item with an unusable slug is malformed', () => {
 
 test('an id with spaces is malformed', () => {
   assert.deepEqual(normalizeConnectors([remote({ id: ' c_1a2b3c4d5e6f ' })]), []);
+});
+
+test('a remote connector whose address was left out is kept and asks for it again', () => {
+  const items = normalizeConnectors([
+    remote({ remote: { url: '', secretAddress: true, addressOmitted: true } }),
+  ]);
+
+  assert.equal(items.length, 1, 'the connector is not dropped');
+  assert.equal(items[0].remote.url, '');
+  assert.equal(items[0].remote.addressOmitted, true, 'it says that the address has to be given again');
+  assert.equal(items[0].remote.secretAddress, true, 'it keeps the mark of the user');
+});
+
+test('a remote connector without an address and without the mark is malformed', () => {
+  assert.deepEqual(normalizeConnectors([remote({ remote: { url: '' } })]), []);
+});
+
+test('a remote connector that is marked as a secret keeps the mark', () => {
+  const [item] = normalizeConnectors([remote({ remote: { url: 'https://api.example.com/mcp', secretAddress: true } })]);
+
+  assert.equal(item.remote.secretAddress, true);
+  assert.equal(item.remote.addressOmitted, undefined, 'an address that is there is not missing');
+});
+
+test('a local connector whose arguments were left out keeps the mark', () => {
+  const [item] = normalizeConnectors([local({ local: { ...local().local, args: [], argsOmitted: true } })]);
+
+  assert.equal(item.local.argsOmitted, true);
+  assert.deepEqual(item.local.args, []);
+});
+
+test('the identity of a secret covers the query of the address', async () => {
+  const base = await secretIdentityHash(normalizeConnectors([remote()])[0]);
+  const hashOf = (over) => secretIdentityHash(normalizeConnectors([remote(over)])[0]);
+
+  assert.equal(await hashOf({ remote: { url: 'https://api.example.com/mcp' } }), base);
+  assert.notEqual(await hashOf({ remote: { url: 'https://api.example.com/mcp?resource=other' } }), base);
+  assert.notEqual(await hashOf({ remote: { url: 'https://api.example.com/other' } }), base);
+  assert.notEqual(await hashOf({ remote: { url: 'https://other.example.com/mcp' } }), base);
+});
+
+test('a tool preference keeps the list it came from', () => {
+  const prefs = normalizeToolPrefs({ list_repos: { enabled: true, access: 'read', reference: 'sha256:list' } }, 'git_1a2b');
+
+  assert.equal(prefs.list_repos.reference, 'sha256:list');
+  const kept = normalizeToolPrefs({ list_repos: { enabled: true } }, 'git_1a2b', prefs);
+  assert.equal(kept.list_repos.reference, 'sha256:list', 'a change that names no list keeps the one it had');
 });

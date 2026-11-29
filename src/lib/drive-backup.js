@@ -4,7 +4,17 @@
 // a Google sign-in. It is a backup, not sync: each change uploads this computer's
 // settings, and a restore is automatic only on a fresh install.
 
-import { accountsIn, exportBackup, importBackup, normaliseAccounts, stripSettingsCredentials } from './backup.js';
+import {
+  accountsIn,
+  exportBackup,
+  importBackup,
+  normaliseAccounts,
+  normaliseConnectorAuth,
+  stripConnectorCredentials,
+  stripSettingsCredentials,
+} from './backup.js';
+import { ACCOUNT_STORAGE_KEYS } from '../providers/account-auth.js';
+import { CONNECTOR_AUTH_PREFIX, CONNECTORS_KEY } from '../connectors/store.js';
 import { googleAccessToken } from './google-account.js';
 import { mergeSettings } from './settings.js';
 
@@ -67,8 +77,8 @@ async function writeBackupFile(token, data, id) {
 }
 
 /**
- * Settings, the signed-in accounts and the sessions, without the export time, so
- * unchanged settings hash the same. The local generation is left out: it moves on every
+ * Settings, the signed-in accounts, the connectors and the conversations,
+ * without the export time, so unchanged settings hash the same. The local generation is left out: it moves on every
  * sign-in, while the credential itself is what a refresh changes. A session's
  * `updatedAt` is left out too: opening a panel or moving a tab group touches it
  * with nothing in the conversation changed, and that must not upload the backup again.
@@ -77,17 +87,46 @@ async function writeBackupFile(token, data, id) {
  * comes from `updatedAt`, which every save moves, so two backups of the same
  * conversations in a different order would hash differently and upload again for
  * nothing. The id is the one thing about a session that does not move.
+ *
+ * The connectors and their sign-ins are part of the hash, so a new connector, a
+ * turned off one, a rotated token or a sign-out reach the file.
  */
 async function backupHash(data) {
   const sessions = (data.sessions ?? [])
     .map(({ meta, body }) => ({ meta: { ...meta, updatedAt: 0 }, body }))
     .sort((a, b) => (a.meta.id < b.meta.id ? -1 : a.meta.id > b.meta.id ? 1 : 0));
-  const bytes = new TextEncoder().encode(JSON.stringify([data.settings, normaliseAccounts(data.accounts), sessions]));
+  const bytes = new TextEncoder().encode(JSON.stringify([
+    data.settings,
+    normaliseAccounts(data.accounts),
+    sessions,
+    data.connectors ?? {},
+    normaliseConnectorAuth(data.connectorAuth),
+  ]));
   return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export async function driveBackupState() {
   return (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] ?? {};
+}
+
+/**
+ * True when a storage change means that the backup in Drive is out of date:
+ * the settings, the conversations, the connectors, a sign-in of a connector, a
+ * sign-in of an account, or the consent itself.
+ *
+ * A sign-in of a connector lives in a key of its own, so those keys are
+ * watched one at a time: a rotated token and a sign-out have to reach the
+ * file as well.
+ */
+export function backupWatches(changes = {}) {
+  return Boolean(
+    changes.settings
+    || changes.sessions
+    || changes[DRIVE_CREDENTIALS_CONSENT_KEY]
+    || changes[CONNECTORS_KEY]
+    || ACCOUNT_STORAGE_KEYS.some((key) => changes[key])
+    || Object.keys(changes).some((key) => key.startsWith(CONNECTOR_AUTH_PREFIX))
+  );
 }
 
 async function saveState(state) {
@@ -138,9 +177,10 @@ async function upload(getToken, force = false) {
 
 /**
  * True when this install has nothing a restore would overwrite: no account
- * sign-in, no stored key of any provider, and no model chosen in any slot.
+ * sign-in, no stored key of any provider, no model chosen in any slot, no
+ * connector and no connector sign-in.
  */
-export function isFreshSetup({ settings, accounts }) {
+export function isFreshSetup({ settings, accounts, connectors, connectorAuth }) {
   const signedIn = Object.values(accounts ?? {}).some(Boolean);
   // Any key of any provider is existing state, the Anthropic one included.
   const storedKeys = Object.values(settings.keys ?? {}).some(Boolean);
@@ -155,7 +195,12 @@ export function isFreshSetup({ settings, accounts }) {
     settings.gemini?.model, settings.kimi?.model,
     settings.fallback?.gemini?.model, settings.fallback?.kimi?.model,
   ];
-  return !signedIn && !storedKeys && !slotKeys.some(Boolean) && !models.some(Boolean);
+  // A connector, and a sign-in of one, are existing state as well: signing in
+  // to Google must not replace them with an older copy of the file.
+  const hasConnectors = Object.keys(connectors ?? {}).length > 0;
+  const hasConnectorCredentials = Object.values(connectorAuth ?? {}).some(Boolean);
+  return !signedIn && !storedKeys && !slotKeys.some(Boolean) && !models.some(Boolean)
+    && !hasConnectors && !hasConnectorCredentials;
 }
 
 /** Restores the Drive backup; returns the restored settings. */
@@ -163,11 +208,18 @@ export function restoreFromDrive({ getToken = googleAccessToken } = {}) {
   return serial(() => restore(getToken));
 }
 
-async function restore(getToken) {
+/**
+ * Restores the backup in Drive. `beforeCommit` is asked once more right
+ * before the restore writes: the profile may have been set up while the file
+ * was coming down, and a restore must not replace it. It returns null when
+ * there is nothing to restore.
+ */
+async function restore(getToken, { beforeCommit = null } = {}) {
   const token = await getToken();
   const file = await findBackupFile(token);
   if (!file) throw new Error('There is no backup in Google Drive yet.');
   const data = await readBackupFile(token, file.id);
+  if (beforeCommit && !(await beforeCommit())) return null;
   const settings = await importBackup(data, { preserveLocalCredentials: true });
   const includeCredentials = await getDriveCredentialsConsent();
   // Records what Drive holds under this profile's credential-inclusion rule, so
@@ -178,6 +230,8 @@ async function restore(getToken) {
     settings: includeCredentials ? mergedRemote : stripSettingsCredentials(mergedRemote),
     accounts: includeCredentials ? accountsIn(data) : {},
     sessions: data.sessions ?? [],
+    connectors: includeCredentials ? (data.connectors ?? {}) : stripConnectorCredentials(data.connectors ?? {}),
+    connectorAuth: includeCredentials ? (data.connectorAuth ?? {}) : {},
   };
   await saveState({ fileId: file.id, at: Date.parse(file.modifiedTime) || Date.now(), hash: await backupHash(held), error: null });
   return settings;
@@ -193,7 +247,16 @@ export function afterGoogleSignIn({ getToken = googleAccessToken } = {}) {
     await saveState({}); // the state names a file in the previous account's Drive
     const file = await findBackupFile(await getToken());
     if (!file) return { backup: await upload(getToken) };
-    if (isFreshSetup(await exportBackup({ includeSessions: false }))) return { restored: await restore(getToken) };
-    return { available: file.modifiedTime };
+    if (!(await freshSetup())) return { available: file.modifiedTime };
+    // The profile is asked once more before the restore writes: a connector
+    // that was set up while the file was coming down is not overwritten.
+    const restored = await restore(getToken, { beforeCommit: freshSetup });
+    if (!restored) return { available: file.modifiedTime };
+    return { restored };
   });
+}
+
+/** True when this install has nothing a restore would overwrite. */
+async function freshSetup() {
+  return isFreshSetup(await exportBackup({ includeSessions: false }));
 }

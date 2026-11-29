@@ -11,7 +11,7 @@ import { accountsIn, exportBackup, importBackup } from '../lib/backup.js';
 import { signInOpenRouter } from '../providers/openrouter-auth.js';
 import { errorResponse } from '../lib/errors.js';
 import { COMPATIBLE_PRESETS, FAST_PRESETS, loadSettings, modelListRoute, saveSettings, slotModels } from '../lib/settings.js';
-import { ACCOUNT_STORAGE_KEYS, accountStatus, getValidCredential, signOut } from '../providers/account-auth.js';
+import { accountStatus, getValidCredential, signOut } from '../providers/account-auth.js';
 import { importCodexAuthJson } from '../providers/chatgpt-auth.js';
 import { listChatgptModels } from '../providers/chatgpt.js';
 import { CLAUDE_CODE_IDENTITY, anthropicEfforts, listAnthropicModels } from '../providers/anthropic.js';
@@ -30,6 +30,7 @@ import {
   DRIVE_CREDENTIALS_CONSENT_KEY,
   afterGoogleSignIn,
   backUpToDrive,
+  backupWatches,
   getDriveCredentialsConsent,
   restoreFromDrive,
   setDriveCredentialsConsent,
@@ -129,15 +130,7 @@ chrome.tabs.onRemoved.addListener((tabId) => tabSessions.unbindTab(tabId));
 listenToNotifications();
 chrome.permissions.onAdded.addListener(listenToNotifications);
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (
-    area !== 'local'
-    || !(
-      changes.settings
-      || changes.sessions
-      || changes[DRIVE_CREDENTIALS_CONSENT_KEY]
-      || ACCOUNT_STORAGE_KEYS.some((key) => changes[key])
-    )
-  ) return;
+  if (area !== 'local' || !backupWatches(changes)) return;
   clearTimeout(driveBackupTimer);
   // Turning credential consent off replaces the current Drive file with a
   // credential-free one at once instead of waiting for the debounce timer.
