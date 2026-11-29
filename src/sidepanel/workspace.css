@@ -58,9 +58,23 @@ html[dir="rtl"] body { letter-spacing: 0; }
 .msg code { direction: ltr; unicode-bidi: isolate; }
 .msg :not(pre) > code { display: inline-block; max-width: 100%; vertical-align: baseline; }
 .msg pre, .msg pre code { direction: ltr; text-align: left; }
-.permission-command, .permission-exec-detail { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow-y: auto; text-align: left; font: 11px/1.5 var(--mono); }
-/* No wrapping: each shown row is one real line, so the gutter mark is on every command row. */
-.permission-exec-detail { white-space: pre; overflow-wrap: normal; overflow-x: auto; }
+.permission-command { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow-y: auto; text-align: left; font: 11px/1.5 var(--mono); }
+/* The local action of an approval card, one row per line. A line inside a
+   command cannot pass for one of the card's own labels, and a long line
+   wraps instead of scrolling sideways. Only the body of the command scrolls
+   down, so the note and the fields above it are always in sight. */
+.permission-exec-detail { display: grid; gap: 4px; min-width: 0; text-align: left; font: 11px/1.5 var(--mono); }
+/* The block is a grid, and a grid does not take the hidden attribute on its
+   own: the card of an action that has nothing to show must leave no gap. */
+.permission-exec-detail[hidden] { display: none; }
+.permission-exec-legend { color: var(--danger); white-space: normal; }
+.permission-exec-field { display: grid; grid-template-columns: auto 1fr; gap: 0 6px; align-items: baseline; min-width: 0; }
+.permission-exec-label { color: var(--muted); unicode-bidi: plaintext; }
+.permission-exec-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.permission-exec-heading { color: var(--muted); }
+.permission-exec-body { display: grid; gap: 2px; min-width: 0; max-height: 200px; overflow-y: auto; }
+.permission-exec-line { display: grid; grid-template-columns: auto 1fr; gap: 0 6px; align-items: start; min-width: 0; }
+.permission-exec-gutter { color: var(--muted); user-select: none; }
 .permission-command-warning { color: var(--danger); }
 .totals { direction: inherit; unicode-bidi: plaintext; text-align: start; }
 @media (prefers-reduced-motion: reduce) { .thread > summary::after, .step > summary::after { transition: none; } }

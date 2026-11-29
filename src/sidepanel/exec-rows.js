@@ -1,0 +1,120 @@
+// The rows of the approval card that shows what a local action would do.
+//
+// The card used to be one block of text. A line inside a command could then
+// pass for one of the card's own labels, and a long line was cut off
+// sideways. Every line is a row of its own here: the note and the labels
+// come from the translator and never from the worker, and the text of the
+// worker only ever lands in a text element of its own.
+//
+// The rows are built without a DOM, so the layout can be tested on its own
+// and later be used for other kinds of call.
+
+/**
+ * Characters that do not show, or that reorder the text around them.
+ *
+ * U+2028 and U+2029 are line separators the way a line feed is, but no
+ * split on "\n" sees them: they are written out like the other hidden
+ * characters, so a command cannot hide a line break in the middle of it.
+ */
+const HIDDEN_CHARS = '\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F\\u00AD\\u061C\\u180E\\u200B-\\u200F\\u2028\\u2029\\u202A-\\u202E\\u2060-\\u206F\\uFEFF';
+const HIDDEN = new RegExp(`[${HIDDEN_CHARS}]`, 'g');
+const HAS_HIDDEN = new RegExp(`[${HIDDEN_CHARS}]`);
+
+/**
+ * The rows of the card, in the order they are drawn.
+ *
+ * A row is one of:
+ *
+ *   { kind: 'legend', text }            the note about hidden characters
+ *   { kind: 'field', label, text }       a labelled value, e.g. the folder
+ *   { kind: 'heading', text }            the label of a body
+ *   { kind: 'line', text }               one line of a body
+ *
+ * The label, the heading and the note are words of the translator. The text
+ * of a row is the only place where a word of the worker is written, so a
+ * line of a command can never pass for one of the card's own labels.
+ *
+ * The function is pure: it reads the detail and the translator, and it
+ * draws nothing.
+ */
+export function buildExecRows(execDetail, translator) {
+  const t = typeof translator === 'function' ? translator : (key) => key;
+  if (!execDetail || typeof execDetail !== 'object') return [];
+  const command = typeof execDetail.command === 'string' ? execDetail.command : '';
+  const expression = typeof execDetail.expression === 'string' ? execDetail.expression : '';
+  const cwd = typeof execDetail.cwd === 'string' ? execDetail.cwd : '';
+  const path = typeof execDetail.path === 'string' ? execDetail.path : '';
+  const size = Number.isInteger(execDetail.size) ? execDetail.size : null;
+  const text = typeof execDetail.text === 'string' ? execDetail.text : '';
+  const secret = execDetail.secret === true;
+
+  // One decision for the whole card, so the note at the top is true of
+  // every field on it. A line break inside a one-line field counts too,
+  // since it is written as \n there.
+  const escape = [command, expression, secret ? '' : text].some(needsEscape)
+    || [cwd, path].some((value) => needsEscape(value) || /[\r\n]/.test(value));
+
+  const rows = [];
+  if (escape) rows.push({ kind: 'legend', text: t('access.approval.exec.escaped') });
+  if (command) {
+    rows.push(cwd
+      ? { kind: 'field', label: t('access.approval.exec.workingDirectory'), text: oneLine(cwd, escape) }
+      : { kind: 'field', label: t('access.approval.exec.defaultDirectory'), text: '' });
+  }
+  if (path) rows.push({ kind: 'field', label: t('access.approval.exec.target'), text: oneLine(path, escape) });
+  if (size !== null) rows.push({ kind: 'field', label: t('access.approval.exec.size'), text: String(size) });
+  if (secret) {
+    rows.push({ kind: 'heading', text: t('access.approval.exec.secretText') });
+  } else if (text) {
+    rows.push({ kind: 'heading', text: t('access.approval.exec.text') });
+    rows.push(...bodyLines(text, escape));
+  }
+  if (command) {
+    rows.push({ kind: 'heading', text: t('access.approval.exec.command') });
+    rows.push(...bodyLines(command, escape));
+  }
+  if (expression) {
+    rows.push({ kind: 'heading', text: t('access.approval.exec.expression') });
+    rows.push(...bodyLines(expression, escape));
+  }
+  return rows;
+}
+
+/** The lines of a body, one row each. */
+function bodyLines(text, escape) {
+  return visibleText(text, escape).split('\n').map((line) => ({ kind: 'line', text: line }));
+}
+
+/**
+ * A value that belongs on its label's line: line breaks are written out.
+ * Any line break sets the card to escape, so a typed "\n" shows as "\\n".
+ */
+function oneLine(text, escape) {
+  return visibleText(text, escape).replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+}
+
+/** True when the text holds a hidden character, or a "\u{" of its own. */
+function needsEscape(text) {
+  if (!text) return false;
+  const value = String(text);
+  return HAS_HIDDEN.test(value) || value.includes('\\u{');
+}
+
+/**
+ * Text exactly as it would run. Characters that do not show, or that reorder
+ * what is shown (control characters, zero-width and bidirectional marks),
+ * are written out as \u{...}, so the card cannot look like a different
+ * command. Tabs and line breaks stay as they are.
+ *
+ * When the card needs no escape, text is shown as is, so an ordinary
+ * Windows path keeps single backslashes. Otherwise every backslash is
+ * doubled first: then a single "\u{" can only be an escape, and a command
+ * that types "\u{202E}" cannot pass for one that holds U+202E. The card
+ * says so in its first row whenever this happens.
+ */
+function visibleText(text, escape) {
+  const value = String(text);
+  if (!escape) return value;
+  return value.replace(/\\/g, '\\\\').replace(HIDDEN,
+    (ch) => `\\u{${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}}`);
+}
