@@ -30,15 +30,23 @@ task.
 ## Order and dependencies
 
 ```text
-T0 approval card rows ─┐
-T1 data model ─────────┼─▶ T3 MCP client ─▶ T4 registry + tool bridge ─▶ T5 permissions ─┐
-T2 backup/export ◀─ T1 │                                                                ├─▶ T6 settings UI ─▶ T7 + menu
-                       └──────────────────────────────────────────────────────────────▶ T8 sign-in (key, OAuth)
+T0 approval card rows ─▶ T5 permissions (gate) ─┐
+T1 data model ─┬─▶ T3 MCP client ───────────────────┼─▶ T4 registry + tool bridge ─▶ T6 settings UI ─▶ T7 + menu
+               └─▶ T2 backup/export                 └─▶ T8 sign-in (key, OAuth)
 T9 local connectors (needs T4, T5, T8)      T10 import (needs T6)      T11 docs (last)
 ```
 
 First usable release = T0 to T8 and T11 (remote connectors). Local connectors
 (T9) ship as the next private build.
+
+**Order rule (from review).** The permission change (T5) merges **before** any
+task that can put a connector tool in front of the model (T4). T4 registers
+tools only when `connectorGateReady()` says the gate exists, so no
+intermediate `main` can call a connector without the rules of the
+specification. The diagram below shows the order; T5 sits before T4.
+
+The specification's "Amendments after review" section (rules 1 to 26) is part
+of every task below. Each task's tests cover the rules that touch it.
 
 ## T0 — Approval card rows (prerequisite)
 
@@ -63,31 +71,45 @@ safe layout, so it comes first.
 
 ## T1 — Connector data model
 
-- **Files:** new `src/connectors/model.js`; `src/lib/settings.js` (default,
-  `mergeSettings`, a normaliser); `test/connector-model.test.js`.
-- **Do:** the item shape from the specification; id generation; slug and
-  tool-name rules; `normalizeConnectors` that drops malformed items and keeps
-  the rest; a helper `activeConnectors(settings)`; inert handling of `local`
-  items in the store build (`@store-strip` around the local-only code).
-- **Tests:** malformed input, duplicate names, ids never reused, slug clashes
-  and the 64-character bound, a local item read by the store-build constant.
-- **Done when:** `mergeSettings` keeps old settings working unchanged and
-  adds `connectors`.
+- **Files:** new `src/connectors/model.js`, `src/connectors/store.js`;
+  `test/connector-model.test.js`, `test/connector-store.test.js`.
+  `src/lib/settings.js` is not changed.
+- **Do:** the item shape from the specification; the `connectors` storage key
+  with its revision and write queue; single-record updates by id with
+  compare-and-set; unique display names (case-insensitive); a slug fixed at
+  creation (name plus four characters of the id) and never reused; stable
+  aliases kept in `toolPrefs`; the identity hash (`endpointHash`);
+  `normalizeConnectors` that drops malformed items and keeps the rest; inert
+  handling of `local` items in the store build (`@store-strip`).
+- **Tests:** malformed input; duplicate names refused; ids and slugs never
+  reused; a rename keeps tool aliases; two writers with an old revision cannot
+  undo a removal or a switch; a Settings save does not touch the key; the
+  identity hash changes with URL, command, arguments, working directory and
+  variable names.
+- **Done when:** the store survives concurrent panels, and old settings load
+  unchanged.
 
 ## T2 — Backup, export and Drive (owner request)
 
 - **Files:** `src/lib/backup.js`, `src/lib/drive-backup.js`,
+  `src/background/service-worker.js` (the storage-change listener),
   `src/sidepanel/messages.js` (consent text), `test/backup-connectors.test.js`,
   existing backup tests.
-- **Do:** backup `VERSION` 3 to 4 with a `connectorAuth` map; extend
-  `stripSettingsCredentials` for connector tokens, header values and env
-  values; on restore set every connector `enabled: false`, `pinned: null`, and
-  clear any local approval; keep local secrets by the same-endpoint rule in
-  `preserveLocalKeysOnRestore`; update the Drive consent text.
+- **Do:** backup `VERSION` 3 to 4 with top-level `connectors` and
+  `connectorAuth` maps; strip tokens, header values, env values, the URL query
+  and fragment, and a local connector's `args` in a credential-free backup;
+  on restore set every connector `enabled: false`, clear `pin` and any local
+  approval, keep `toolPrefs`; keep a restored secret only when the identity
+  hash matches (not the command alone); the Drive listener watches
+  `connectors` and every `connectorAuth.<id>` key and the upload hash includes
+  them; `isFreshSetup` counts connectors and connector credentials; update the
+  Drive consent text.
 - **Tests:** round trip with and without credentials; Drive without consent has
-  no connector secrets; a version-3 file loads; a tampered file with an
-  enabled, pinned local connector comes back off and un-pinned; a store build
-  reading a local item.
+  no connector secrets, URL secrets or local args; a token rotation or sign-out
+  triggers an upload; a connector-only profile is not fresh; a version-3 file
+  loads; a tampered file with an enabled, pinned local connector comes back
+  off and un-pinned; `toolPrefs` survive and apply only to a matching list; a
+  store build reading a local item.
 - **Done when:** a downloaded file and a Drive backup both carry the connector
   list, and no restore starts or enables anything.
 
@@ -96,8 +118,12 @@ safe layout, so it comes first.
 - **Files:** new `src/connectors/mcp-client.js`, `src/connectors/http-transport.js`,
   `test/helpers/fake-mcp-server.js`, `test/mcp-client.test.js`; reuse
   `src/lib/sse.js`.
-- **Do:** JSON-RPC 2.0 request/response with ids; the handshake; sessions and
-  expiry retry; pagination capped at 500; JSON and event-stream replies;
+- **Do:** JSON-RPC 2.0 request/response with ids; the handshake; session
+  expiry recovery that retries discovery and reads once and **never resends a
+  `tools/call`**; pagination, with more than 500 tools or repeated names
+  refused instead of cut; `redirect: "manual"` for requests with credentials
+  or payloads; the worker keep-alive while a call is in flight (verified in a
+  real browser; until then non-stream calls are capped at 25 s); JSON and event-stream replies;
   cancellation (`notifications/cancelled` plus abort); timeouts, size and
   concurrency limits; URL rules and redirect rules; header validation; error
   mapping without secrets; answer server-initiated requests with "method not
@@ -105,8 +131,9 @@ safe layout, so it comes first.
   MCP specification at implementation time.
 - **T3b (may follow):** the legacy HTTP+SSE fallback.
 - **Tests:** all of the above against the fake server; a server that never
-  answers; an oversized body; a redirect to another origin; credentials not
-  sent cross-origin.
+  answers; an oversized body; any redirect with a credential is an error;
+  credentials not sent to another origin or path; a lost session after a
+  write is reported as "outcome unknown" and not retried.
 - **Done when:** the client lists and calls tools on the fake server and
   every limit has a test.
 
@@ -119,17 +146,26 @@ safe layout, so it comes first.
   untrusted rule), `src/background/session-runner.js` (the `allowed` set built
   at line 1037 must include connector tools), `test/connector-registry.test.js`,
   `test/connector-bridge.test.js`.
-- **Do:** load connectors from settings; connect lazily; cache tool lists;
-  compute and compare fingerprints (changed list disables the connector's
-  tools); expose tool definitions with the 40-tool budget, the description and
-  schema limits; the meta-tools `connector_tools` and `connector_call`; wrap
-  results in `untrustedDataBlock` with the 64 KB cut; refuse calls to an
-  inactive connector; the prompt block listing active and attached
-  connectors; cancel in-flight calls with the task.
-- **Tests:** naming and budget; fingerprint change disables; results are
-  framed and cut; a result containing the frame markers cannot close the
-  frame; inactive refusal; attached ordering in the prompt block; a task with
-  two connectors calling both.
+- **Do:** load connectors from the store; register tools only when
+  `connectorGateReady()` is true (T5 merged first); connect lazily; cache
+  tool lists; compute and compare fingerprints (a changed list disables the
+  connector's tools); expose tool definitions with the 40-tool budget, the
+  description cleaning and schema limits; the meta-tools `connector_tools`
+  and `connector_call`; the worker-side scrubber (stored secrets and their
+  encoded forms, then the existing patterns, then the 64 KB cut) and
+  `untrustedDataBlock` framing; refuse calls to an inactive connector, from
+  the fast layer (`ctx.fast`), or whose permit no longer matches the
+  connector id, `endpointHash`, pin revision, tool name and arguments hash;
+  include the connector state in `modelSessionKey` and read the tool list and
+  the prompt block at the start of each turn; cancel in-flight calls with the
+  task.
+- **Tests:** naming and budget; two tools that clean to one name are both
+  dropped; fingerprint change disables; a result that echoes a stored secret,
+  even split by the cut, reaches the model scrubbed; a result containing the
+  frame markers cannot close the frame; inactive refusal; the fast layer is
+  refused; a Settings edit while a card is open fails the call; enabling a
+  connector mid-chat changes the next turn's tools; attached ordering in the
+  prompt block; a task with two connectors calling both.
 - **Done when:** with a fake server and approvals stubbed open, an agent turn
   can call a connector tool and read its result.
 
@@ -140,15 +176,22 @@ safe layout, so it comes first.
   `test/connector-policy.test.js`, `test/local-execution-gate.test.js`.
 - **Do:** the kinds `connector-read` and `connector-write`; `classifyAction`
   returns write for any `mcp__` name and `connector_call`; the registry's
-  lookup lowers a tool to read only when it is pinned and user-marked; rank
-  `connector-write` with `local-execution`; `requiresApproval` asks in both
-  modes for write and local; the card shows connector, tool and full arguments
-  through the T0 rows; Stop, timeout and revocation behave as for other tools.
-- **Tests:** Full access still asks for write and local; a read tool runs
-  without a card only when pinned and marked; an unknown name is write; a server
-  hint alone never lowers a kind; a permit is single-use and tied to the
-  exact arguments; the card for a call with hostile text in a tool name or
-  argument.
+  lookup lowers a tool to read only when it is pinned, user-marked and its
+  arguments are at most 2 KB; rank `connector-write` with `local-execution`;
+  **change `AccessAuthority.authorize` so write and local-execution kinds
+  never take the Full access shortcut** (`requiresApproval` alone is not on
+  that path); permits carry connector id, `endpointHash`, pin revision, tool
+  name and an arguments hash; the card shows connector name, destination,
+  tool and full arguments through the T0 rows; the "ask before every call"
+  switch; export `connectorGateReady()`; Stop, timeout and revocation behave
+  as for other tools.
+- **Tests:** Full access still asks for write and local connector calls (and
+  the existing local tools keep their current behaviour, which is open point
+  6); a read tool runs without a card only when pinned, marked and small; an
+  unknown name is write; a server hint alone never lowers a kind; a permit is
+  single-use and tied to the connector, destination, pin and exact arguments;
+  two connectors with the same tool name give different cards; the card for a
+  call with hostile text in a tool name or argument.
 - **Done when:** no path lets a connector call run without the decision the
   specification table gives. Waleed approves the merge.
 
@@ -158,8 +201,9 @@ safe layout, so it comes first.
   `src/sidepanel/connectors.js`, `src/sidepanel/panel.js` (wiring only),
   `src/sidepanel/workspace.css`, `src/sidepanel/messages.js` (Arabic and
   English), `test/connectors-ui.test.js`, an e2e scenario.
-- **Do:** the list with switches and status; the connector page with the tool
-  list (switch and "reads only" mark per tool, the server's hint shown as a
+- **Do:** the list with switches and status; unique-name check in the add
+  dialog; the hint about keys in the key fields; the "ask before every call"
+  switch; the connector page with the tool list (switch and "reads only" mark per tool, the server's hint shown as a
   suggestion), Test connection, last error, Remove; the add dialog (website
   tab now; the other tabs appear with T9 and T10); the review screen of the
   first tool list that creates the pin; switches apply at once.
@@ -194,7 +238,9 @@ safe layout, so it comes first.
   queue, same shape as `src/providers/account-auth.js`), `src/sidepanel/connectors.js`
   (sign-in controls), `test/connector-auth.test.js`.
 - **Do:** Bearer and header keys applied by the worker only; header-name
-  validation; OAuth: discovery, registration or a user-supplied client id, PKCE,
+  validation; OAuth records bound to resource URL, issuer and client id
+  (checked on use and refresh; an edit deletes the record and drops a refresh
+  in flight); OAuth: discovery, registration or a user-supplied client id, PKCE,
   `chrome.identity.launchWebAuthFlow`, token storage, refresh under a queue,
   "sign in again" state, single-use state; sign-out and Remove delete tokens.
   The first step is reading the MCP authorization specification and writing the
@@ -213,8 +259,13 @@ safe layout, so it comes first.
   computer" tab), `docs/PRIVATE-ACCESS.md`, `test/native-connector.test.js`,
   `test/helpers/fake-stdio-mcp.js`. Everything private sits inside
   `@store-strip-start/end`.
-- **Do:** the long-lived channel with frames in both directions; spawn without
-  a shell and the `.cmd` rule with the argument character set; minimal base
+- **Do:** the long-lived channel with frames in both directions; the **start
+  card** for discovery (Test connection, first list, a changed command),
+  started only from the user's action in Settings, never by the agent; the
+  executable rule (a short allow-list of bare names resolved to an absolute
+  path, or an absolute path to an existing file; no metacharacters; the
+  resolved path is part of the identity hash); spawn without a shell and the
+  `.cmd` rule with the argument character set; minimal base
   environment plus the listed variables; working-directory check; start on first
   use, stop on idle, off-switch, Stop and channel loss; last 8 KB of standard
   error kept for the page; the command approval bound to a hash of

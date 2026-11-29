@@ -88,12 +88,20 @@ other clients.
 
 ## Data model
 
-Configuration lives in `settings.connectors`, so it travels with every other
-setting (file export, Drive backup, settings save). Secrets are separate
-fields inside it, so the existing "no credentials" stripping can find them.
+Configuration lives in **its own storage key, `connectors`**, not inside
+`settings`, and `exportBackup` reads it explicitly (see "Backup and export").
+This was changed after review: the ordinary Settings save replaces the whole
+`settings` object, so a panel holding an old draft could save an unrelated
+setting and bring back a connector that another panel had just turned off or
+removed. The `connectors` key has its own write queue and revision number, and
+the Settings save never writes it. A switch, a removal or a pin is a
+single-record update by `id` with a compare-and-set on the revision, so an old
+draft cannot undo it. Secrets are separate fields inside each item, so the
+credential stripping can find them.
 
 ```jsonc
-settings.connectors = {
+connectors = {                       // storage key "connectors"
+  "revision": 17,                    // bumped by every write
   "version": 1,
   "items": [{
     "id": "c_8f3a…",                 // random, never reused
@@ -127,9 +135,8 @@ Rules:
 - A connector's connection state (connected, signing in, error) is runtime
   only; it is never stored.
 
-`mergeSettings` (`src/lib/settings.js`) gets `connectors: { version: 1, items: [] }`
-as a default, and a normaliser that drops malformed items instead of failing
-the whole settings load.
+A normaliser (`src/connectors/model.js`) drops malformed items instead of
+failing the whole load. `mergeSettings` (`src/lib/settings.js`) is not touched.
 
 ## Tool names and what the model sees
 
@@ -193,7 +200,17 @@ else may allow them.
 |---|---|---|---|
 | `connector-read` | a remote tool the user marked "reads only" | no | no |
 | `connector-write` | any other remote tool | yes, every call | yes, every call |
-| `local-execution` (existing) | every call of a local connector | yes, every call | yes, every call |
+| `local-execution` (existing kind) | every call of a local connector | yes, every call | yes, every call (**new**, see below) |
+
+**Baseline correction.** `AccessAuthority.authorize` (`src/permissions/policy.js`)
+decides by mode and does not call `requiresApproval`. Since PR #95
+(2026-11-26) it grants every non-observation action in Full access, local
+execution included. The table therefore needs a **change in `authorize`**: in
+Full access, a `connector-write` or `local-execution` operation takes the
+approval path instead of being granted. Changing `requiresApproval` alone
+would do nothing. Whether the existing local tools (`run_terminal` and the
+others) should ask again in Full access is an owner question outside this
+design (open point 6); this design only fixes the rule for connectors.
 
 - `classifyAction` returns `connector-write` for any name starting with `mcp__`
   and for `connector_call`. A name it does not know is never `connector-read`.
@@ -472,8 +489,9 @@ that opens a list in the same popover.
 Connectors travel with the other settings in both places the user keeps a
 copy: the downloaded JSON file and the Google Drive backup.
 
-- `settings.connectors` is part of `settings`, so `exportBackup`
-  (`src/lib/backup.js`) already carries it into both.
+- `exportBackup` (`src/lib/backup.js`) reads the `connectors` storage key and
+  writes it as a top-level `connectors` object in the file, so it reaches both
+  the downloaded file and the Drive backup.
 - The OAuth tokens (`connectorAuth.<id>`) are added as a new top-level map,
   `connectorAuth`, in the backup. The backup `VERSION` goes from 3 to 4. An
   older extension that reads a version-4 file refuses it with the existing
@@ -554,3 +572,167 @@ copy: the downloaded JSON file and the Google Drive backup.
    (`src/lib/context-window.js`).
 4. Resources and prompts from servers.
 5. A catalogue of remote servers with one-click sign-in.
+6. Whether the existing local tools (`run_terminal`, `project_run`,
+   `project_write`) should ask again in Full access. PR #95 removed that
+   gate; this design only sets the rule for connectors.
+
+## Amendments after review (2026-11-29)
+
+The first review of this document found real gaps. The rules below are part of
+the design and **win over any earlier sentence that disagrees**. Each names the
+section it changes.
+
+### Storage, backup and Drive
+
+1. **Own key.** Connectors are stored under the `connectors` key, with a
+   revision and a write queue, and a Settings save never writes it (see "Data
+   model"). A removal or a switch is a compare-and-set on the revision.
+2. **Drive must notice connector changes.** The storage-change listener in
+   `src/background/service-worker.js` adds the `connectors` key and every
+   `connectorAuth.<id>` key to the keys that schedule a Drive upload, and the
+   upload's change hash includes both, so a token refresh or a sign-out reaches
+   the file.
+3. **A profile with connectors is not a fresh install.** `isFreshSetup`
+   (`src/lib/drive-backup.js`) returns false when any connector exists or any
+   connector credential is stored, so signing in to Google never replaces
+   configured connectors with an older Drive copy.
+4. **Credential-free backups strip every place a secret can hide.** Besides
+   tokens, header values and env values: the query string and fragment of a
+   remote URL are removed, and a local connector is exported without its
+   `args` (the file marks "arguments omitted"). The add dialog also says
+   "put keys in the key fields, not in the URL or arguments".
+5. **Restore keeps data apart from approval.** Preferences (which tools the
+   user enabled, their "reads only" marks) are stored as `toolPrefs`, separate
+   from `pin` (the approval). Restore clears `pin`, keeps `toolPrefs`, and they
+   apply only after the user approves a list whose fingerprint matches the
+   same tool names. Nothing is lost, nothing is trusted.
+6. **Secrets follow the whole identity.** A restored secret is kept only when
+   the connector's identity hash equals the local one: for remote, origin and
+   path; for local, the resolved command, all arguments, the working
+   directory and the variable names. Command alone never matches.
+
+### Identity, binding and approvals
+
+7. **Endpoint identity.** Each connector has an `endpointHash`: for remote the
+   origin and path of the URL, for local the identity hash above. The tool pin
+   (`pin`), any stored key and any OAuth record are bound to it. Editing the
+   URL, the command or the sign-in settings clears the pin, the OAuth record
+   and every pending approval of that connector.
+8. **Approvals are bound to the destination.** A permit carries the connector
+   id, its `endpointHash`, the pin revision, the tool name and a hash of the
+   arguments. The bridge compares them again at the moment of dispatch. If
+   Settings changed the connector while the card was open or the call was
+   queued, the call fails with "the connector changed" and needs a new card.
+9. **Names are unique, cards name the recipient.** Connector display names
+   are unique, compared without case; the add dialog refuses a repeat. The
+   approval card also shows the destination: the host of a remote URL, or
+   the resolved program of a local one, and a short id. Two connectors can no
+   longer produce identical cards.
+10. **Stable tool names.** The slug is fixed when the connector is created (from
+    its name then, plus four characters of its id) and does not change on
+    rename. A tool's alias is `mcp__<slug>__<tool>`, stored in `toolPrefs`.
+    Two server tools that clean to the same name are both dropped and listed
+    as skipped, never renamed silently, so a dispatch entry cannot be
+    overwritten. A removed connector's slug is not reused.
+11. **`authorize` is where Full access is decided.** See "Baseline
+    correction". `authorize` takes the kind from `classifyAction` and the
+    caller's request, and a `connector-write` or `local-execution` kind never
+    takes the Full access shortcut.
+12. **No connector tool before its gate.** The registry registers connector
+    tools only when the permission change above is present
+    (`connectorGateReady()`), and the plan merges the permission task first.
+13. **The fast layer never reaches connectors.** The executor refuses any
+    `mcp__` name and the two meta-tools when `ctx.fast` is set, and the tool
+    definitions the fast layer sees never include them.
+
+### What a "read" mark means
+
+14. **A read mark is the user's judgement, not proof.** "Reads only" means the
+    user believes the tool does not change the server. It does not make
+    sending data safe, and the fingerprint (which covers advertised metadata
+    only, at the moments it is fetched) cannot prove a server's behaviour
+    stayed the same. The design says so in the connector page.
+15. **Limits on card-less reads.** A `connector-read` call runs without a card
+    only when its arguments are at most 2 KB; a larger argument asks for a
+    card. Every call, with its arguments, appears in the chat's step row. A
+    connector has an "ask before every call" switch (off by default) for users
+    who want a card even for reads. The remaining risk, task or page data
+    sent to a read tool the user marked, is stated in the user guide.
+16. **The list is complete or refused.** A server with more than 500 tools,
+    or whose tool names repeat, is not pinned and shows "too many tools" or
+    "duplicate tools". Tools are sorted by name before hashing, so order
+    changes do not matter.
+
+### What the model sees
+
+17. **Server text is model input, treated as untrusted.** The earlier
+    sentence "server text is not in the prompt" is replaced by this: tool
+    descriptions and schemas do reach the model through the tool
+    definitions and the `connector_tools` answer. They are pinned, shown to
+    the user at review, cleaned of control and bidirectional characters, cut
+    to 1000 characters, and the `connector_tools` answer is wrapped in an
+    untrusted block. No permission decision depends on any of that text.
+    A server's own `instructions` field is shown to the user only.
+18. **Scrub before the model, then cut.** A worker-side scrubber runs on every
+    result, error and metadata string before the model sees it: it removes the
+    connector's own stored secrets (exact values, their URL-encoded and base64
+    forms, and any run of 8 or more characters of a secret), then the existing
+    pattern redaction (`src/agent/redaction.js`), and only then cuts to 64 KB,
+    so a cut cannot leave a secret half-visible.
+
+### Network behaviour
+
+19. **No redirects with credentials or payloads.** Requests that carry a
+    credential or a tool payload use `redirect: "manual"`; any redirect is an
+    error. Unauthenticated discovery requests (OAuth metadata) may follow
+    same-origin redirects.
+20. **Private networks are checked where they can be.** An extension cannot see
+    the address a name resolves to, so the private-network confirmation covers
+    literal IP addresses, `localhost`, `.local` and single-label names. A
+    public DNS name that later points inward is a known gap. It is limited by
+    the endpoint binding, by `redirect: "manual"`, and by credentials being sent
+    only to the bound origin and path. The user guide says so.
+21. **Long calls need the worker to stay alive.** A pending fetch does not keep
+    a Manifest V3 worker alive past 30 seconds without events. While any call
+    is in flight the worker calls a harmless extension API every 20 seconds;
+    the plan verifies this in a real browser. Until verified, a call that is not
+    an event stream is limited to 25 seconds, and a longer call must use a
+    server that answers with an event stream.
+22. **Tool calls are never replayed.** Session recovery (`404` with a session
+    id) retries discovery and reads once. A `tools/call` that was already sent
+    is never resent: if its outcome is unknown the model gets "outcome
+    unknown, not retried", and a write needs a new approval to try again.
+23. **OAuth records are bound.** A `connectorAuth.<id>` record stores the
+    resource URL, the issuer and the client id that produced it. Use and refresh
+    check all three against the connector; a mismatch deletes the record. A
+    refresh in flight when the connector is edited is discarded.
+
+### Local connectors
+
+24. **Discovery has its own gate.** A fresh process start for discovery
+    (Test connection, the first tool list, or a changed command) happens only
+    from the user's action in Settings, behind a **start card** (kind
+    `local-execution`) that shows the resolved program, every argument, the
+    working directory and the variable names. The agent cannot start
+    discovery. A connector that is active but has no valid approval offers no
+    tools to the agent. After approval, each call still asks.
+25. **The executable is validated too.** `command` is either a bare name from
+    a short allow-list resolved to an absolute path at approval time, or an
+    absolute path to an existing file. It must not contain shell
+    metacharacters. The resolved path is stored and is part of the identity
+    hash. For a `.cmd` shim, the program, not the shell, is what is checked;
+    the argument character rule from "Local connectors" still applies on top.
+
+### Sessions that outlive a change
+
+26. **A connector change must reach the model.** The runner reuses its model
+    session under `modelSessionKey(settings, { accessState })`
+    (`src/agent/model-session.js`, used at `src/background/session-runner.js:1128`),
+    and a session holds the tool list and system prompt it was built with. The
+    key therefore includes the connector state: the ids of the active
+    connectors, their pin revisions and the ids attached to the chat. Any change
+    to those builds a new session at the next turn, and the tool list and the
+    connector block are read at the start of each turn, not kept from the
+    first one. A tool call that names a tool no longer allowed is refused with
+    "this connector changed".
+
