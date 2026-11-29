@@ -426,6 +426,11 @@ async function restoredConnector(raw, localItem, { preserveLocalCredentials }) {
   for (const pref of Object.values(item.toolPrefs)) {
     if (!pref.reference) pref.reference = reference;
   }
+  // A file that left the address out must not wipe the address this computer
+  // already has for the same connector: the same id on this computer keeps it.
+  if (preserveLocalCredentials && item.kind === 'remote' && item.remote?.addressOmitted && localItem?.remote?.url) {
+    item.remote = structuredClone(localItem.remote);
+  }
   // The key of the file is the user's own and travels with its connector. A
   // key of this computer is kept only for the same destination.
   if (preserveLocalCredentials && localItem && !hasSecret(item.auth) && hasSecret(localItem.auth)) {

@@ -346,3 +346,18 @@ test('a restore that meets a list that moved on leaves the list of this computer
   const after = await readConnectors();
   assert.deepEqual(after.items.map((item) => item.name), ['GitHub', 'Notion'], 'the list of this computer is kept');
 });
+
+test('a file that left the address out keeps the address this computer has', async () => {
+  const added = await addConnector(draft({
+    name: 'Internal',
+    remote: { url: 'https://internal.example.com/mcp/secret-path', secretAddress: true },
+  }));
+  const produced = await exportBackup({ includeCredentials: false });
+
+  await importBackup(produced, { preserveLocalCredentials: true });
+
+  const [item] = (await readConnectors()).items;
+  assert.equal(item.id, added.item.id);
+  assert.equal(item.remote.url, 'https://internal.example.com/mcp/secret-path');
+  assert.equal(item.enabled, false, 'a restore still turns nothing on');
+});
