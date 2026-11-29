@@ -17,7 +17,11 @@
 // connector never rewrites the others.
 
 import {
+  cleanName,
+  endpointHash,
   findByName,
+  keepFirst,
+  validId,
   newConnectorId,
   normalizeConnectors,
   normalizeConnector,
@@ -32,7 +36,7 @@ export const CONNECTORS_KEY = 'connectors';
 export const CONNECTORS_VERSION = 1;
 
 /** How many removed connectors are remembered, so their ids stay unused. */
-const TOMBSTONE_LIMIT = 64;
+const TOMBSTONE_LIMIT = 500;
 
 /** How many times a new id is drawn before the store gives up. */
 const ID_TRIES = 10;
@@ -58,13 +62,18 @@ export class ConnectorStoreError extends Error {
   }
 }
 
-// One write at a time, so a read-modify-write is never interleaved with
-// another write from the same panel.
+// One write at a time in this panel, and one at a time across panels: the Web
+// Locks API is shared by every page and the service worker of the extension,
+// where a queue in one module is not.
+const LOCK_NAME = 'postora-connectors';
 let queue = Promise.resolve();
 
-/** Runs `task` after every earlier write. */
+/** Runs `task` after every earlier write, here and in any other panel. */
 function serial(task) {
-  const run = queue.then(task);
+  const locked = () => (globalThis.navigator?.locks?.request
+    ? globalThis.navigator.locks.request(LOCK_NAME, task)
+    : task());
+  const run = queue.then(locked);
   queue = run.catch(() => undefined);
   return run;
 }
@@ -129,9 +138,11 @@ async function readRaw() {
   const stored = await chrome.storage.local.get(CONNECTORS_KEY);
   const record = stored?.[CONNECTORS_KEY];
   return {
-    revision: Number.isFinite(record?.revision) ? record.revision : 0,
+    revision: Number.isSafeInteger(record?.revision) && record.revision >= 0 ? record.revision : 0,
     version: Number.isFinite(record?.version) ? record.version : CONNECTORS_VERSION,
-    items: Array.isArray(record?.items) ? record.items : [],
+    // Only the rows a read shows are kept, so a row that is hidden today
+    // cannot appear tomorrow after the row beside it is changed.
+    items: keepFirst(record?.items).map((entry) => entry.raw),
     tombstones: normalizeTombstones(record?.tombstones),
   };
 }
@@ -157,7 +168,8 @@ async function updateItem(id, patch, revision) {
   const current = record.items[index];
   // The id, the slug and the kind of a connector are fixed: a change never
   // turns a remote connector into a local one.
-  const next = { ...current, ...patch, id: current.id, kind: current.kind, slug: current.slug };
+  const shown = normalizeConnector(current);
+  const next = { ...current, ...patch, id: current.id, kind: current.kind, slug: shown.slug };
   if (patch.remote !== undefined && current.kind !== 'remote') {
     throw new ConnectorStoreError('This connector is not remote.', { code: 'invalid' });
   }
@@ -168,12 +180,18 @@ async function updateItem(id, patch, revision) {
     throw new ConnectorStoreError('The kind of a connector never changes.', { code: 'invalid' });
   }
   if (patch.name !== undefined) {
-    const name = typeof patch.name === 'string' ? patch.name.trim() : '';
+    const name = cleanName(patch.name);
     if (!name) throw new ConnectorStoreError('A connector needs a name.', { code: 'invalid' });
     if (findByName(normalizeConnectors(record.items), name, current.id)) {
       throw new ConnectorStoreError('Another connector has this name.', { code: 'duplicate-name' });
     }
     next.name = name;
+  }
+  // A new address, command or sign-in method is a new destination: the
+  // approval of the old tool list does not carry over.
+  const after = normalizeConnector(next);
+  if (after && ((await endpointHash(shown)) !== (await endpointHash(after)) || shown.auth.type !== after.auth.type)) {
+    next.pinned = {};
   }
   if (patch.enabled !== undefined) next.enabled = patch.enabled === true;
   if (next.enabled && current.kind === 'local' && !LOCAL_CAN_RUN) {
@@ -193,7 +211,7 @@ async function updateItem(id, patch, revision) {
 
 /** The item of a new connector, with an id and a slug of its own. */
 function buildItem(draft, record) {
-  const name = typeof draft?.name === 'string' ? draft.name.trim() : '';
+  const name = cleanName(draft?.name);
   if (!name) throw new ConnectorStoreError('A connector needs a name.', { code: 'invalid' });
   if (findByName(normalizeConnectors(record.items), name)) {
     throw new ConnectorStoreError('Another connector has this name.', { code: 'duplicate-name' });
@@ -202,9 +220,16 @@ function buildItem(draft, record) {
   if (kind === 'local' && !LOCAL_CAN_RUN) {
     throw new ConnectorStoreError('A local connector needs the private build.', { code: 'inert' });
   }
-  const id = freshId(draft?.id, record);
   const wanted = typeof draft?.slug === 'string' ? draft.slug.trim() : '';
-  const slug = freshSlug(wanted || slugFor(name, id), record);
+  let id = freshId(draft?.id, record);
+  let slug = wanted ? freshSlug(wanted, record) : slugFor(name, id);
+  // A generated slug ends with four characters of the id: the id is drawn
+  // again while the slug clashes, unless the caller chose the id.
+  for (let tries = 0; !wanted && usedSlug(slug, record) && !draft?.id && tries < ID_TRIES; tries += 1) {
+    id = freshId('', record);
+    slug = slugFor(name, id);
+  }
+  if (usedSlug(slug, record)) throw new ConnectorStoreError('This connector slug is already used.', { code: 'slug-used' });
   const item = normalizeConnector({
     id,
     name,
@@ -213,7 +238,8 @@ function buildItem(draft, record) {
     remote: kind === 'remote' ? { url: draft?.remote?.url } : null,
     local: kind === 'local' ? { ...draft?.local } : null,
     auth: draft?.auth ?? {},
-    pinned: draft?.pinned ?? {},
+    // A new connector is never approved: the user approves its tools.
+    pinned: {},
     toolPrefs: draft?.toolPrefs ?? {},
     slug,
     createdAt: Number.isFinite(draft?.createdAt) ? draft.createdAt : Date.now(),
@@ -226,7 +252,7 @@ function buildItem(draft, record) {
 function freshId(candidate, record) {
   const wanted = typeof candidate === 'string' ? candidate.trim() : '';
   if (wanted) {
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(wanted)) throw new ConnectorStoreError('This connector id is not usable.', { code: 'invalid' });
+    if (!validId(wanted)) throw new ConnectorStoreError('This connector id is not usable.', { code: 'invalid' });
     if (usedId(wanted, record)) throw new ConnectorStoreError('This connector id is already used.', { code: 'id-used' });
     return wanted;
   }

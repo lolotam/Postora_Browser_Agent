@@ -262,3 +262,65 @@ test('the private build keeps a local connector whole', async () => {
   assert.equal(read.items[0].local.command, 'npx');
   assert.equal(read.items[0].enabled, false);
 });
+
+test('two panels that write at once cannot both win on one revision', async () => {
+  // A Web Locks stand-in that is shared by every copy of the module.
+  let tail = Promise.resolve();
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { locks: { request: (_name, task) => { const run = tail.then(task); tail = run.catch(() => undefined); return run; } } },
+  });
+  try {
+    const { revision, item } = await addConnector(draft());
+    const results = await Promise.allSettled([
+      setConnectorEnabled(item.id, true, { revision }),
+      otherPanel.removeConnector(item.id, { revision }),
+    ]);
+    assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+    assert.equal(results.find((r) => r.status === 'rejected').reason.code, 'conflict');
+  } finally {
+    delete globalThis.navigator;
+  }
+});
+
+test('a name loses hidden characters and is cut to 64', async () => {
+  const added = await addConnector(draft({ name: `  Git‮Hub\u0000  ${'x'.repeat(100)}` }));
+  assert.equal(added.item.name.length <= 64, true);
+  assert.equal(/[‮\u0000]/.test(added.item.name), false);
+});
+
+test('an address with another scheme or a password is refused', async () => {
+  await assert.rejects(addConnector(draft({ remote: { url: 'file:///etc/passwd' } })), { code: 'invalid' });
+  await assert.rejects(addConnector(draft({ remote: { url: 'https://user:pw@api.example.com/mcp' } })), { code: 'invalid' });
+});
+
+test('a new connector is never approved and never on', async () => {
+  const { item } = await addConnector(draft({ enabled: true, pinned: { fingerprint: 'sha256:x', tools: { a: { enabled: true } } } }));
+  assert.equal(item.enabled, false);
+  assert.equal(item.pinned.fingerprint, '');
+});
+
+test('a new address clears the approval of the old tool list', async () => {
+  const { item, revision } = await addConnector(draft());
+  const pinned = await updateConnector(item.id, { pinned: { fingerprint: 'sha256:x', approvedAt: 1, tools: {} } }, { revision });
+  assert.equal(pinned.item.pinned.fingerprint, 'sha256:x');
+  const moved = await updateConnector(item.id, { remote: { url: 'https://other.example.com/mcp' } }, { revision: pinned.revision });
+  assert.equal(moved.item.pinned.fingerprint, '');
+});
+
+test('a row hidden as a duplicate does not come back after a removal', async () => {
+  local[CONNECTORS_KEY] = {
+    revision: 5, version: 1, tombstones: { ids: [], slugs: [] },
+    items: [
+      { id: 'c_aaaaaaaaaaaa', name: 'One', kind: 'remote', remote: { url: 'https://a.example.com/mcp' } },
+      { id: 'c_bbbbbbbbbbbb', name: 'one', kind: 'remote', enabled: true, remote: { url: 'https://b.example.com/mcp' } },
+    ],
+  };
+  await removeConnector('c_aaaaaaaaaaaa', { revision: 5 });
+  assert.deepEqual((await readConnectors()).items, []);
+});
+
+test('a revision that is not a safe integer starts again from zero', async () => {
+  local[CONNECTORS_KEY] = { revision: 2 ** 60, version: 1, items: [] };
+  assert.equal((await readConnectors()).revision, 0);
+});

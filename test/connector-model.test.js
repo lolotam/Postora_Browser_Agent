@@ -169,7 +169,21 @@ test('the identity of a local connector covers the command, the arguments, the d
 
 test('the value of a variable is not part of the identity', async () => {
   const base = await endpointHash(normalizeConnectors([local()])[0]);
-  const withValue = await endpointHash(normalizeConnectors([local({ auth: { type: 'none', env: { TOKEN: 'a secret' } } })])[0]);
+  const withValue = await endpointHash(normalizeConnectors([local({ auth: { type: 'none', env: { TOKEN: 'value-one' } } })])[0]);
 
   assert.equal(withValue, base);
+});
+
+test('a tool named __proto__ stays an own entry and never changes the prototype', () => {
+  const prefs = normalizeToolPrefs(JSON.parse('{"__proto__":{"enabled":true},"ok":{"enabled":true}}'), 'git_1a2b');
+  assert.deepEqual(Object.keys(prefs), ['ok']);
+  assert.equal(Object.getPrototypeOf(prefs), Object.prototype);
+});
+
+test('an item with an unusable slug is malformed', () => {
+  assert.deepEqual(normalizeConnectors([remote({ slug: 'Bad Slug!' })]), []);
+});
+
+test('an id with spaces is malformed', () => {
+  assert.deepEqual(normalizeConnectors([remote({ id: ' c_1a2b3c4d5e6f ' })]), []);
 });

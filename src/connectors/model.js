@@ -24,6 +24,18 @@ export const AUTH_TYPES = ['none', 'bearer', 'headers', 'oauth'];
 /** How many characters of the name a slug holds. */
 const SLUG_NAME_MAX = 16;
 
+/**
+ * Whether a local connector needs a command to be kept. The store build has
+ * no native host and keeps the item inert, with an empty command. The first
+ * entry is the private build: the packaging step removes it.
+ */
+const LOCAL_NEEDS_COMMAND = [
+  // @store-strip-start
+  true,
+  // @store-strip-end
+  false,
+][0];
+
 /** How many characters of the id a slug ends with. */
 const SLUG_ID_CHARS = 4;
 
@@ -64,9 +76,33 @@ export function toolAlias(slug, tool) {
   return `mcp__${slug}__${tool}`;
 }
 
+/** The longest display name a connector can have. */
+const NAME_MAX = 64;
+
+/** Characters that do not show, or that reorder the text around them. */
+const HIDDEN_NAME_CHARS = /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+/**
+ * A display name as it is kept: hidden and control characters removed, runs
+ * of spaces made one, the ends trimmed, and no more than 64 characters.
+ */
+export function cleanName(name) {
+  return String(name ?? '').replace(HIDDEN_NAME_CHARS, ' ').replace(/\s+/g, ' ').trim().slice(0, NAME_MAX).trim();
+}
+
 /** The form of a name that is compared. */
 export function nameKey(name) {
-  return String(name ?? '').trim().toLowerCase();
+  return cleanName(name).toLowerCase();
+}
+
+/** True for a key that can be stored in a map without touching the prototype. */
+function safeKey(key) {
+  return Boolean(key) && key !== '__proto__';
+}
+
+/** True for an id the store hands out or accepts. */
+export function validId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 }
 
 /** The connector of a list with this name, compared without case. */
@@ -82,23 +118,33 @@ export function findByName(items, name, exceptId = '') {
  * slug cannot be told apart, so only the first of them is kept.
  */
 export function normalizeConnectors(raw) {
+  return keepFirst(raw).map((entry) => entry.item);
+}
+
+/**
+ * The entries of a stored list that are kept, each as { raw, item }: the
+ * stored value and its clean form. The store writes only these back, so a
+ * hidden duplicate can never come back after the row beside it is changed.
+ */
+export function keepFirst(raw) {
   if (!Array.isArray(raw)) return [];
   const names = new Set();
   const ids = new Set();
   const slugs = new Set();
-  const items = [];
+  const kept = [];
   for (const entry of raw) {
     const item = normalizeConnector(entry);
     if (!item) continue;
-    // A repeated id or slug would give two connectors the same tool names.
+    // A repeated name, id or slug would give two connectors the same label or
+    // the same tool names.
     const key = nameKey(item.name);
     if (names.has(key) || ids.has(item.id) || slugs.has(item.slug)) continue;
     names.add(key);
     ids.add(item.id);
     slugs.add(item.slug);
-    items.push(item);
+    kept.push({ raw: entry, item });
   }
-  return items;
+  return kept;
 }
 
 /**
@@ -108,9 +154,9 @@ export function normalizeConnectors(raw) {
  */
 export function normalizeConnector(raw) {
   if (!isObject(raw)) return null;
-  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-  if (!id) return null;
-  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!validId(raw.id)) return null;
+  const id = raw.id;
+  const name = cleanName(raw.name);
   if (!name) return null;
   if (!CONNECTOR_KINDS.includes(raw.kind)) return null;
   const kind = raw.kind;
@@ -140,7 +186,9 @@ export function normalizeConnector(raw) {
     item.remote = { url };
   } else {
     const command = typeof raw.local.command === 'string' ? raw.local.command.trim() : '';
-    if (!command) return null;
+    // The store build keeps a local connector without a command, so its own
+    // output reads back unchanged.
+    if (!command && LOCAL_NEEDS_COMMAND) return null;
     item.local = {
       preset: typeof raw.local.preset === 'string' ? raw.local.preset : '',
       command,
@@ -149,7 +197,10 @@ export function normalizeConnector(raw) {
       envNames: stringList(raw.local.envNames),
     };
   }
-  item.slug = validSlug(raw.slug) ? raw.slug : slugFor(name, id);
+  // A slug that is there but unusable makes the item malformed: it would
+  // change the names of its tools. A missing one is derived.
+  if (raw.slug !== undefined && !validSlug(raw.slug)) return null;
+  item.slug = raw.slug ?? slugFor(name, id);
   item.toolPrefs = normalizeToolPrefs(raw.toolPrefs, item.slug);
   return kind === 'local' ? localItem(item) : item;
 }
@@ -187,7 +238,7 @@ function normalizeToolList(raw) {
   if (!isObject(raw)) return {};
   const tools = {};
   for (const [name, value] of Object.entries(raw)) {
-    if (!name) continue;
+    if (!safeKey(name)) continue;
     tools[name] = { enabled: value?.enabled === true, access: value?.access === 'read' ? 'read' : 'write' };
   }
   return tools;
@@ -202,7 +253,7 @@ export function normalizeToolPrefs(raw, slug) {
   if (!isObject(raw)) return {};
   const prefs = {};
   for (const [tool, value] of Object.entries(raw)) {
-    if (!tool) continue;
+    if (!safeKey(tool)) continue;
     prefs[tool] = {
       enabled: value?.enabled === true,
       access: value?.access === 'read' ? 'read' : 'write',
@@ -273,7 +324,7 @@ function stringMap(value) {
   if (!isObject(value)) return {};
   const out = {};
   for (const [key, entry] of Object.entries(value)) {
-    if (typeof entry === 'string') out[key] = entry;
+    if (safeKey(key) && typeof entry === 'string') out[key] = entry;
   }
   return out;
 }
@@ -283,10 +334,12 @@ function validSlug(value) {
   return typeof value === 'string' && /^[a-z0-9_]{1,40}$/.test(value);
 }
 
-/** True for an address the browser can read. */
+/** True for an http or https address the browser can read. */
 function isAbsoluteUrl(value) {
   try {
-    return Boolean(new URL(value).protocol);
+    const url = new URL(value);
+    // Only web addresses, and never one that carries a name and a password.
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password;
   } catch {
     return false;
   }
