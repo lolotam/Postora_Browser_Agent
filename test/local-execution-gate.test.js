@@ -598,3 +598,23 @@ test('approval cards show typed text for ordinary fields and mask secret fields'
   assert.equal(secretRows.lines.length, 0, 'a secret field shows no text of its own');
   assert.ok(!secretRows.detail.textContent.includes('super-secret-password-123'));
 });
+
+test('a body of a very large number of lines is built without passing every line as an argument', () => {
+  const lines = 400000;
+  const rows = buildExecRows({ command: 'x\n'.repeat(lines - 1) + 'x' }, (key) => key);
+  assert.equal(rows.filter((row) => row.kind === 'line').length, lines);
+});
+
+test('a repaint keeps the place the user scrolled to in a long command', () => {
+  const doc = new FakeDocument();
+  const container = doc.createElement('div');
+  const t = (key) => key;
+  const ui = createPermissionUi({
+    container, t, getSessionId: () => SESSION, getConnection: () => ({ name: 'port-local' }), getRevision: () => 1, send: () => true,
+  });
+  ui.apply({ type: 'access-request', request: { id: 'req', sessionId: SESSION, revision: 1, action: 'run_terminal', kind: 'local-execution', execDetail: { command: 'a\nb\nc' } } });
+  const bodyOf = () => container.all().find((node) => node.className === 'permission-exec-body');
+  bodyOf().scrollTop = 123;
+  ui.updateLanguage((key) => key);
+  assert.equal(bodyOf().scrollTop, 123, 'the scroll position survives the repaint');
+});

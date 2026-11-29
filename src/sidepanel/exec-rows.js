@@ -67,22 +67,26 @@ export function buildExecRows(execDetail, translator) {
     rows.push({ kind: 'heading', text: t('access.approval.exec.secretText') });
   } else if (text) {
     rows.push({ kind: 'heading', text: t('access.approval.exec.text') });
-    rows.push(...bodyLines(text, escape));
+    appendLines(rows, text, escape);
   }
   if (command) {
     rows.push({ kind: 'heading', text: t('access.approval.exec.command') });
-    rows.push(...bodyLines(command, escape));
+    appendLines(rows, command, escape);
   }
   if (expression) {
     rows.push({ kind: 'heading', text: t('access.approval.exec.expression') });
-    rows.push(...bodyLines(expression, escape));
+    appendLines(rows, expression, escape);
   }
   return rows;
 }
 
-/** The lines of a body, one row each. */
-function bodyLines(text, escape) {
-  return visibleText(text, escape).split('\n').map((line) => ({ kind: 'line', text: line }));
+/**
+ * The lines of a body, one row each, added to `rows`. A loop and not a
+ * spread: a spread passes one argument per line, and a body with very many
+ * lines can pass the number of arguments a call takes.
+ */
+function appendLines(rows, text, escape) {
+  for (const line of visibleText(text, escape).split('\n')) rows.push({ kind: 'line', text: line });
 }
 
 /**

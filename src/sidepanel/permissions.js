@@ -239,6 +239,11 @@ export function createPermissionUi({ container, t, getSessionId, getConnection, 
    */
   function paintExecDetail(record) {
     const node = record.node.execDetail;
+    // A repaint (a language switch, a status change) builds the boxes again;
+    // the user's place in a long command is kept, one position per box.
+    const scrolled = [...node.children]
+      .filter((child) => child.className === 'permission-exec-body')
+      .map((child) => child.scrollTop || 0);
     while (node.children.length) node.removeChild(node.children[0]);
     const rows = buildExecRows(record.execDetail, translator);
     let body = null;
@@ -257,6 +262,9 @@ export function createPermissionUi({ container, t, getSessionId, getConnection, 
       node.appendChild(execRow(row));
     }
     node.hidden = rows.length === 0;
+    [...node.children]
+      .filter((child) => child.className === 'permission-exec-body')
+      .forEach((child, i) => { child.scrollTop = scrolled[i] ?? 0; });
   }
 
   /** One row of the card: the note, a labelled field or the heading of a body. */
