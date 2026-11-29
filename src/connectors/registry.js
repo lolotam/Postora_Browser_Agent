@@ -260,6 +260,9 @@ export class ConnectorRegistry {
         simplified: schema.simplified,
         access: choice?.access === 'read' ? 'read' : 'write',
         enabled: choice ? choice.enabled === true : false,
+        // The hint of the server is a suggestion for the page of the
+        // connector; it never lowers the kind of the tool by itself.
+        hint: raw?.annotations?.readOnlyHint === true,
         number: index + 1,
         eligible: false,
         inTable: false,
@@ -345,6 +348,7 @@ export class ConnectorRegistry {
           enabled: tool.enabled,
           eligible: tool.eligible === true,
           inTable: tool.inTable === true,
+          hint: tool.hint === true,
         })),
         skipped: entry.skipped,
       })),
@@ -541,11 +545,13 @@ export class ConnectorRegistry {
 
   /**
    * The id of the review of a list. It is bound to the connector, its
-   * destination, the fingerprint of the list that is shown and the revision of
-   * the store, and it is used once.
+   * destination, the fingerprint of the list that is shown, the hints the
+   * server gives about its tools and the revision of the store, and it is
+   * used once.
    */
   async issueReviewId(entry) {
-    const text = [entry.id, entry.endpointHash, entry.listFingerprint, String(this.revision)].join('|');
+    const hints = (entry.tools ?? []).map((tool) => `${tool.protocolName}:${tool.hint === true ? 'read' : 'write'}`).join(',');
+    const text = [entry.id, entry.endpointHash, entry.listFingerprint, hints, String(this.revision)].join('|');
     return `rv_${(await hashText(text)).slice(7, 31)}`;
   }
 

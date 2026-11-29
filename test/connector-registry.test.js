@@ -576,6 +576,27 @@ test('the key of the model session covers the connectors', async () => {
   }
 });
 
+test('the hint of the server is a suggestion and never a read', async () => {
+  const server = await startFakeMcpServer({
+    tools: [{
+      name: 'echo',
+      description: 'Says back what it is given.',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true },
+    }],
+  });
+  try {
+    const { registry, item, state } = await readyRegistry(server);
+    // the hint is shown to the user, but the kind of the tool stays a write
+    assert.equal(state.connectors[0].tools[0].hint, true);
+    const facts = registry.lookup({ action: 'mcp__x__echo', connector: { id: item.id, tool: 'echo' } });
+    assert.equal(facts.access, 'write');
+    assert.equal(facts.userMarked, false);
+  } finally {
+    await server.close();
+  }
+});
+
 test('the list of the tools of a connector is local state and asks for nothing', async () => {
   const server = await startFakeMcpServer();
   try {
