@@ -656,3 +656,27 @@ test('a call with a big envelope is refused with no card', async () => {
   assert.equal((await authority.authorize(big)).reason, 'too-large');
   assert.equal(asked.length, 0);
 });
+
+test('a local connector always asks, even when the lookup says read', async () => {
+  const lookup = () => ({ access: 'read', pinned: true, userMarked: true, askEveryCall: false });
+  const { authority, asked } = authorityFor({ connectorLookup: lookup });
+  const operation = { action: 'mcp__files_1a2b__list', args: {}, connector: { ...CONNECTOR, kind: 'local' } };
+  const pending = authority.authorize(operation);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(asked.length, 1, 'a card was asked');
+  authority.cancelPending('test');
+  assert.equal((await pending).permit, null);
+});
+
+test('a read with a big envelope is refused before the read shortcut', async () => {
+  const lookup = () => ({ access: 'read', pinned: true, userMarked: true, askEveryCall: false });
+  const { authority } = authorityFor({ connectorLookup: lookup });
+  const big = { action: 'connector_call', args: { connector: 'Acme', tool: 'search', arguments: { q: 'ok' }, padding: 'x'.repeat(70000) }, connector: CONNECTOR };
+  assert.equal((await authority.authorize(big)).reason, 'too-large');
+});
+
+test('a connector_call card names the connector from its own arguments when none was resolved', () => {
+  const detail = shown({ action: 'connector_call', args: { connector: 'Acme', tool: 'search', arguments: { q: 'x' } }, connector: null }).execDetail;
+  assert.equal(detail.connectorName, 'Acme');
+  assert.equal(detail.tool, 'search');
+});

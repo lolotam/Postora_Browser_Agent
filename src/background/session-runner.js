@@ -211,7 +211,10 @@ function publicExecDetail(action, args, target = null, connector = null) {
  * the text rows of the card and nowhere else.
  */
 function publicConnectorDetail(connector, args, action = '') {
-  const name = typeof connector?.name === 'string' ? connector.name : '';
+  // The meta-tool names its connector in its own arguments; if the registry
+  // gave none, that name is shown so the card is never anonymous.
+  const named = action === 'connector_call' && args && typeof args === 'object' && typeof args.connector === 'string' ? args.connector : '';
+  const name = typeof connector?.name === 'string' && connector.name ? connector.name : named;
   const kind = connector?.kind === 'local' ? 'local' : 'remote';
   const destination = maskedDestination(typeof connector?.destination === 'string' ? connector.destination : '');
   // For the meta-tool the tool the card names is the one the call names, and
@@ -237,6 +240,9 @@ function publicConnectorDetail(connector, args, action = '') {
 function maskedDestination(value) {
   try {
     const url = new URL(value);
+    // Only a web address is cut to origin and path; a local destination (a
+    // program) is shown as it is.
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return value;
     return `${url.origin}${url.pathname}`;
   } catch {
     return value;

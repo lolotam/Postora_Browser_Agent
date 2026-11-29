@@ -990,6 +990,9 @@ export class AccessAuthority {
    */
   #connectorKind(action, kind, args, connector) {
     if (kind === CONNECTOR_READ) return CONNECTOR_READ;
+    // A local connector starts a program on the computer: it asks every call,
+    // whatever the lookup says.
+    if (connector && typeof connector === 'object' && connector.kind === 'local') return CONNECTOR_WRITE;
     const lookup = this.#connectorLookup;
     if (typeof lookup !== 'function') return CONNECTOR_WRITE;
     const toolArgs = toolArguments(action, args);
