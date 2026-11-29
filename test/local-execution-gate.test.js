@@ -3,11 +3,15 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 const { ASK_FIRST, FULL_ACCESS, DENY, LOCAL_EXECUTION, AccessAuthority, classifyAction, requiresApproval } = await import('../src/permissions/policy.js');
 const { SessionRunner } = await import('../src/background/session-runner.js');
 const { createPermissionUi } = await import('../src/sidepanel/permissions.js');
+const { buildExecRows } = await import('../src/sidepanel/exec-rows.js');
 const { MESSAGES } = await import('../src/sidepanel/messages.js');
+
+const workspaceCss = fs.readFileSync(new URL('../src/sidepanel/workspace.css', import.meta.url), 'utf8');
 
 const LOCAL_ACTIONS = ['run_terminal', 'project_run', 'run_javascript', 'project_write'];
 const SESSION = 'session-local';
@@ -229,41 +233,100 @@ function cardFor(request) {
   return container.all();
 }
 
+/** The rows of the detail block of a card. */
+function detailRows(nodes) {
+  const detail = nodes.find((node) => node.className === 'permission-exec-detail');
+  assert.ok(detail, 'the card has a local-execution detail block');
+  const rows = detail.all().filter((node) => node !== detail);
+  return {
+    detail,
+    legend: rows.find((node) => node.className === 'permission-exec-legend'),
+    fields: rows.filter((node) => node.className === 'permission-exec-field'),
+    headings: rows.filter((node) => node.className === 'permission-exec-heading'),
+    body: rows.find((node) => node.className === 'permission-exec-body'),
+    lines: rows.filter((node) => node.className === 'permission-exec-line'),
+  };
+}
+
+/** The text of a row, without its gutter. */
+function rowText(row) {
+  const text = row.children.find((child) => child.className === 'permission-exec-text');
+  return text ? text.textContent : '';
+}
+
+/** The label of a field row. */
+function labelText(row) {
+  const label = row.children.find((child) => child.className === 'permission-exec-label');
+  return label ? label.textContent : '';
+}
+
+/** Whether the node is inside the other one. */
+function inside(node, ancestor) {
+  for (let current = node?.parentNode; current; current = current.parentNode) {
+    if (current === ancestor) return true;
+  }
+  return false;
+}
+
+/** The rules of the stylesheet that name one of the exec classes. */
+function execRules(css) {
+  const rules = [];
+  for (const match of css.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+    const selector = match[1].trim();
+    if (!selector.includes('.permission-exec-')) continue;
+    rules.push({ selector: selector.split('\n').pop().trim(), body: match[2] });
+  }
+  return rules;
+}
+
 test('the card shows a long command in full, without cutting it off', () => {
   const command = 'Write-Output "' + 'z'.repeat(17000) + '"';
-  const nodes = cardFor({
+  const rows = detailRows(cardFor({
     action: 'run_terminal',
     kind: 'local-execution',
     execDetail: { command, cwd: 'C:\\fixture' },
-  });
-  const detail = nodes.find((node) => node.className === 'permission-exec-detail');
-  assert.ok(detail, 'the card has a local-execution detail block');
-  assert.ok(detail.textContent.includes(command), 'the whole command is shown');
-  assert.ok(detail.textContent.includes('C:\\fixture'), 'the working directory is shown');
+  }));
+  assert.equal(rows.lines.length, 1, 'the command is one row');
+  assert.equal(rowText(rows.lines[0]), command, 'the whole command is shown');
+  assert.equal(rows.fields.length, 1, 'the working directory is a field of its own');
+  assert.equal(rowText(rows.fields[0]), 'C:\\fixture', 'the working directory is shown');
 });
 
 test('the card names the expression, write target and content size', () => {
-  const expression = cardFor({
+  const expression = detailRows(cardFor({
     action: 'run_javascript',
     kind: 'local-execution',
     execDetail: { expression: 'document.title' },
-  }).map((node) => node.textContent).join('\n');
-  assert.ok(expression.includes('access.approval.exec.expression'));
-  assert.ok(expression.includes('document.title'));
+  }));
+  assert.deepEqual(expression.headings.map((node) => node.textContent), ['access.approval.exec.expression']);
+  assert.deepEqual(expression.lines.map(rowText), ['document.title']);
 
-  const write = cardFor({
+  const write = detailRows(cardFor({
     action: 'project_write',
     kind: 'local-execution',
     execDetail: { path: 'notes/secret.md', size: 4321 },
-  }).map((node) => node.textContent).join('\n');
-  assert.ok(write.includes('access.approval.exec.target'));
-  assert.ok(write.includes('notes/secret.md'));
-  assert.ok(write.includes('access.approval.exec.size'));
-  assert.ok(write.includes('4321'));
+  }));
+  assert.deepEqual(write.fields.map(labelText), ['access.approval.exec.target', 'access.approval.exec.size']);
+  assert.deepEqual(write.fields.map(rowText), ['notes/secret.md', '4321']);
+});
+
+test('the label of a field holds no word of the worker', () => {
+  const rows = detailRows(cardFor({
+    action: 'project_write',
+    kind: 'local-execution',
+    execDetail: { path: 'notes/secret.md', size: 4321 },
+  }));
+  for (const field of rows.fields) {
+    assert.ok(!labelText(field).includes('notes/secret.md'), 'the label of a field holds no path of the worker');
+    assert.ok(!labelText(field).includes('4321'), 'nor the size of the text');
+  }
+  assert.equal(labelText(rows.fields[0]), 'access.approval.exec.target');
+  assert.equal(rowText(rows.fields[0]), 'notes/secret.md');
 });
 
 test('both languages name every local-execution detail', () => {
   const keys = [
+    'access.approval.exec.escaped',
     'access.approval.exec.command',
     'access.approval.exec.workingDirectory',
     'access.approval.exec.expression',
@@ -280,55 +343,154 @@ test('both languages name every local-execution detail', () => {
 test('the card writes out characters that hide or reorder text, and names a default folder', () => {
   // U+202E reverses what follows on screen; U+200B does not show at all.
   const command = 'Write-Output safe\u202E\u200Bevil';
-  const nodes = cardFor({ action: 'run_terminal', kind: 'local-execution', execDetail: { command } });
-  const detail = nodes.find((node) => node.className === 'permission-exec-detail');
-  assert.ok(!detail.textContent.includes('\u202E') && !detail.textContent.includes('\u200B'));
-  assert.ok(detail.textContent.includes('safe\\u{202E}\\u{200B}evil'), 'each hidden character is written as its code');
-  assert.ok(detail.textContent.includes('access.approval.exec.defaultDirectory'), 'a missing folder is named as the default');
+  const rows = detailRows(cardFor({ action: 'run_terminal', kind: 'local-execution', execDetail: { command } }));
+  const text = rowText(rows.lines[0]);
+  assert.ok(!text.includes('\u202E') && !text.includes('\u200B'));
+  assert.ok(text.includes('safe\\u{202E}\\u{200B}evil'), 'each hidden character is written as its code');
+  assert.equal(labelText(rows.fields[0]), 'access.approval.exec.defaultDirectory', 'a missing folder is named as the default');
 });
 
 test('a command that types an escape does not look like one that holds the character', () => {
-  const shown = (command) => cardFor({ action: 'run_terminal', kind: 'local-execution', execDetail: { command, cwd: 'C:\\work' } })
-    .find((node) => node.className === 'permission-exec-detail').textContent;
+  const shown = (command) => {
+    const rows = detailRows(cardFor({ action: 'run_terminal', kind: 'local-execution', execDetail: { command, cwd: 'C:\\work' } }));
+    return { text: rowText(rows.lines[0]), legend: Boolean(rows.legend), folder: rowText(rows.fields[0]) };
+  };
   const typed = shown('echo \\u{202E}');
   const hidden = shown('echo \u202E');
   const slashThenHidden = shown('echo \\\u202E');
-  assert.notEqual(typed, hidden);
-  assert.notEqual(typed, slashThenHidden);
-  assert.ok(hidden.includes('echo \\u{202E}'));
-  assert.ok(typed.includes('echo \\\\u{202E}'));
-  assert.ok(shown('dir C:\\Users').includes('dir C:\\Users'), 'an ordinary path keeps single backslashes');
-  assert.ok(typed.includes('access.approval.exec.escaped'), 'the card says when backslashes are doubled');
-  assert.ok(!shown('dir C:\\Users').includes('access.approval.exec.escaped'), 'and only then');
+  assert.notEqual(typed.text, hidden.text);
+  assert.notEqual(typed.text, slashThenHidden.text);
+  assert.ok(hidden.text.includes('echo \\u{202E}'));
+  assert.ok(typed.text.includes('echo \\\\u{202E}'));
+  assert.ok(shown('dir C:\\Users').text.includes('dir C:\\Users'), 'an ordinary path keeps single backslashes');
+  assert.equal(typed.legend, true, 'the card says when backslashes are doubled');
+  assert.equal(shown('dir C:\\Users').legend, false, 'and only then');
 });
 
 test('the escape decision covers the whole card, and a line break in a path cannot pass for typed text', () => {
-  const shown = (execDetail) => cardFor({ action: 'run_terminal', kind: 'local-execution', execDetail })
-    .find((node) => node.className === 'permission-exec-detail').textContent;
+  const shown = (execDetail) => {
+    const rows = detailRows(cardFor({ action: 'run_terminal', kind: 'local-execution', execDetail }));
+    return { legend: Boolean(rows.legend), folder: rowText(rows.fields[0]) };
+  };
   // Only the command holds a hidden character; the folder's backslash is doubled too.
   const mixed = shown({ command: 'echo \u200B', cwd: 'C:\\work' });
-  assert.ok(mixed.includes('access.approval.exec.escaped'));
-  assert.ok(mixed.includes('C:\\\\work'), 'every field follows the note at the top');
+  assert.equal(mixed.legend, true);
+  assert.equal(mixed.folder, 'C:\\\\work', 'every field follows the note at the top');
   // A real line break and a typed backslash-n in a folder must not look the same.
   const broken = shown({ command: 'dir', cwd: 'C:\\a\nb' });
   const typed = shown({ command: 'dir', cwd: 'C:\\a\\nb' });
-  assert.notEqual(broken, typed);
-  assert.ok(broken.includes('C:\\\\a\\nb'));
-  assert.ok(typed.includes('C:\\a\\nb') && !typed.includes('access.approval.exec.escaped'));
+  assert.notEqual(broken.folder, typed.folder);
+  assert.equal(broken.folder, 'C:\\\\a\\nb');
+  assert.equal(typed.folder, 'C:\\a\\nb');
+  assert.equal(typed.legend, false);
 });
 
 test('a line inside a command cannot pass for the card\'s working-directory label', () => {
-  const text = cardFor({
+  const command = 'del *\naccess.approval.exec.workingDirectory:C:\\safe';
+  const rows = detailRows(cardFor({
     action: 'run_terminal',
     kind: 'local-execution',
-    execDetail: { command: 'del *\naccess.approval.exec.workingDirectory:C:\\safe', cwd: 'C:\\real\nTarget file: x' },
-  }).find((node) => node.className === 'permission-exec-detail').textContent;
-  const lines = text.split('\n');
-  const labelLines = lines.filter((line) => line.startsWith('access.approval.exec.workingDirectory'));
-  // The folder's line break turns escaping on, so backslashes show doubled.
-  assert.deepEqual(labelLines, ['access.approval.exec.workingDirectory:C:\\\\real\\nTarget file: x'], 'one label line, with the real folder on it');
-  assert.ok(lines.includes('│ access.approval.exec.workingDirectory:C:\\\\safe'), 'the command\'s own line is marked as command text');
-  assert.ok(lines.indexOf('│ del *') > lines.indexOf(labelLines[0]), 'the command comes after the labelled fields');
+    execDetail: { command, cwd: 'C:\\real\nTarget file: x' },
+  }));
+  // The command's own line is a line of the body, never a field of the card.
+  assert.equal(rows.fields.length, 1, 'the card has one field: the working directory');
+  assert.deepEqual(rows.lines.map(rowText), ['del *', 'access.approval.exec.workingDirectory:C:\\\\safe']);
+  // The real folder is the value of that field, with the line break written out.
+  assert.equal(labelText(rows.fields[0]), 'access.approval.exec.workingDirectory');
+  assert.equal(rowText(rows.fields[0]), 'C:\\\\real\\nTarget file: x');
+});
+
+test('a line separator that no split sees is written out, and the card says so', () => {
+  // U+2028 and U+2029 break the line on screen, but no split on "\n" sees them.
+  const rows = detailRows(cardFor({
+    action: 'run_terminal',
+    kind: 'local-execution',
+    execDetail: { command: 'echo a\u2028b\u2029c' },
+  }));
+  assert.equal(rows.lines.length, 1, 'the separators are not lines of the card');
+  assert.ok(rowText(rows.lines[0]).includes('\\u{2028}'), 'the line separator is written as its code');
+  assert.ok(rowText(rows.lines[0]).includes('\\u{2029}'), 'the paragraph separator is written as its code');
+  assert.ok(rows.legend, 'the card says that it writes characters out');
+});
+
+test('the note and the fields sit outside the box that scrolls', () => {
+  const rows = detailRows(cardFor({
+    action: 'run_terminal',
+    kind: 'local-execution',
+    execDetail: { command: 'echo \u200B', cwd: 'C:\\work' },
+  }));
+  assert.ok(rows.legend, 'the card has a note');
+  assert.ok(rows.body, 'the body of the command is a box of its own');
+  assert.equal(inside(rows.legend, rows.body), false, 'the note is not inside the scrolling box');
+  assert.equal(inside(rows.fields[0], rows.body), false, 'the fields are not inside the scrolling box');
+  assert.equal(inside(rows.lines[0], rows.body), true, 'the lines of the command are inside it');
+});
+
+test('the detail block scrolls down only, and never sideways', () => {
+  const rules = execRules(workspaceCss);
+  assert.ok(rules.length > 0, 'the detail block has styles of its own');
+  for (const rule of rules) {
+    assert.doesNotMatch(rule.body, /overflow-x\s*:\s*(auto|scroll)/, `no sideways scrolling in ${rule.selector}`);
+  }
+  const scrollers = rules.filter((rule) => /overflow-y\s*:\s*auto/.test(rule.body)).map((rule) => rule.selector);
+  assert.deepEqual(scrollers, ['.permission-exec-body'], 'only the body of the command scrolls');
+});
+
+test('a very long line is one row, and it is shown in full', () => {
+  const command = 'x'.repeat(17000);
+  const rows = detailRows(cardFor({ action: 'run_terminal', kind: 'local-execution', execDetail: { command } }));
+  assert.equal(rows.lines.length, 1, 'the long line is one row: it wraps, it is not cut');
+  assert.equal(rowText(rows.lines[0]).length, 17000, 'the whole line is there');
+});
+
+test('a card without a local action shows no detail block', () => {
+  const nodes = cardFor({ action: 'click', kind: 'interact' });
+  const detail = nodes.find((node) => node.className === 'permission-exec-detail');
+  assert.ok(detail, 'the card still has the block');
+  assert.equal(detail.hidden, true, 'and it is hidden');
+  assert.equal(detail.children.length, 0, 'and it holds nothing');
+  // The block is a grid, and a grid does not take the hidden attribute on its own.
+  assert.match(workspaceCss, /\.permission-exec-detail\[hidden\]\s*\{\s*display:\s*none/);
+});
+
+test('the rows of the card are built without a DOM', () => {
+  const t = (key) => key;
+  assert.deepEqual(buildExecRows(null, t), [], 'no detail, no rows');
+  assert.deepEqual(buildExecRows({}, t), [], 'an empty detail, no rows');
+
+  const plain = buildExecRows({ command: 'dir C:\\Users' }, t);
+  assert.equal(plain.some((row) => row.kind === 'legend'), false, 'an ordinary command needs no note');
+  assert.equal(plain.find((row) => row.kind === 'line').text, 'dir C:\\Users', 'an ordinary path keeps single backslashes');
+
+  const escaped = buildExecRows({ command: 'echo \u202E' }, t);
+  assert.equal(escaped[0].kind, 'legend', 'the note comes first');
+  assert.equal(escaped[0].text, 'access.approval.exec.escaped');
+  assert.equal(escaped.find((row) => row.kind === 'line').text, 'echo \\u{202E}');
+
+  const broken = buildExecRows({ command: 'dir', cwd: 'C:\\a\nb' }, t);
+  assert.equal(broken[0].kind, 'legend', 'a line break in the folder turns the note on');
+  assert.equal(broken.find((row) => row.kind === 'field').text, 'C:\\\\a\\nb', 'the line break is written out');
+});
+
+test('the note and the labels come from the translator, in both languages', () => {
+  const asked = [];
+  const t = (key) => { asked.push(key); return key; };
+  buildExecRows({ command: 'echo \u200B', cwd: 'C:\\work', path: 'notes/a.md', size: 12 }, t);
+  for (const key of [
+    'access.approval.exec.escaped',
+    'access.approval.exec.workingDirectory',
+    'access.approval.exec.target',
+    'access.approval.exec.size',
+    'access.approval.exec.command',
+  ]) {
+    assert.ok(asked.includes(key), `the translator was not asked for ${key}`);
+  }
+  // The note says how a line break inside a path is shown, in both languages.
+  for (const language of ['ar', 'en']) {
+    const note = MESSAGES[language]['access.approval.exec.escaped'];
+    assert.ok(note.includes('\\n'), `${language} does not say how a line break is shown`);
+    assert.ok(note.includes('\\u{'), `${language} does not say how a hidden character is shown`);
+  }
 });
 
 test('approval cards show origin and path, mask credentials, query values and token segments, and never fall back to current origin on navigation', async () => {
@@ -413,9 +575,12 @@ test('approval cards show typed text for ordinary fields and mask secret fields'
   });
   assert.equal(plainType.origin, 'https://example.com/search');
   assert.deepEqual(plainType.execDetail, { text: 'hello world' });
-  const plainCardText = cardFor(plainType).find((node) => node.className === 'permission-exec-detail').textContent;
-  assert.ok(plainCardText.includes('access.approval.exec.text'));
-  assert.ok(plainCardText.includes('│ hello world'));
+  const plainRows = detailRows(cardFor(plainType));
+  assert.deepEqual(plainRows.headings.map((node) => node.textContent), ['access.approval.exec.text']);
+  assert.deepEqual(plainRows.lines.map(rowText), ['hello world']);
+  const gutter = plainRows.lines[0].children.find((child) => child.className === 'permission-exec-gutter');
+  assert.equal(gutter.textContent, '│', 'the line is marked as a line of the body');
+  assert.equal(gutter.getAttribute('aria-hidden'), 'true', 'and the mark is not read out');
 
   const secretType = call.call({}, {
     id: 'req-type-secret',
@@ -428,7 +593,28 @@ test('approval cards show typed text for ordinary fields and mask secret fields'
   });
   assert.deepEqual(secretType.execDetail, { text: '••••••••', secret: true });
   assert.ok(!JSON.stringify(secretType).includes('super-secret-password-123'));
-  const secretCardText = cardFor(secretType).find((node) => node.className === 'permission-exec-detail').textContent;
-  assert.ok(secretCardText.includes('access.approval.exec.secretText'));
-  assert.ok(!secretCardText.includes('super-secret-password-123'));
+  const secretRows = detailRows(cardFor(secretType));
+  assert.deepEqual(secretRows.headings.map((node) => node.textContent), ['access.approval.exec.secretText']);
+  assert.equal(secretRows.lines.length, 0, 'a secret field shows no text of its own');
+  assert.ok(!secretRows.detail.textContent.includes('super-secret-password-123'));
+});
+
+test('a body of a very large number of lines is built without passing every line as an argument', () => {
+  const lines = 400000;
+  const rows = buildExecRows({ command: 'x\n'.repeat(lines - 1) + 'x' }, (key) => key);
+  assert.equal(rows.filter((row) => row.kind === 'line').length, lines);
+});
+
+test('a repaint keeps the place the user scrolled to in a long command', () => {
+  const doc = new FakeDocument();
+  const container = doc.createElement('div');
+  const t = (key) => key;
+  const ui = createPermissionUi({
+    container, t, getSessionId: () => SESSION, getConnection: () => ({ name: 'port-local' }), getRevision: () => 1, send: () => true,
+  });
+  ui.apply({ type: 'access-request', request: { id: 'req', sessionId: SESSION, revision: 1, action: 'run_terminal', kind: 'local-execution', execDetail: { command: 'a\nb\nc' } } });
+  const bodyOf = () => container.all().find((node) => node.className === 'permission-exec-body');
+  bodyOf().scrollTop = 123;
+  ui.updateLanguage((key) => key);
+  assert.equal(bodyOf().scrollTop, 123, 'the scroll position survives the repaint');
 });

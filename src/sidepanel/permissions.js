@@ -1,3 +1,5 @@
+import { buildExecRows } from './exec-rows.js';
+
 // The panel side of one dedicated approval: Allow once, or Deny.
 //
 // This is not the access mode (that lives in `access.js`) and it is not a
@@ -54,12 +56,6 @@ const MAX_FIELD = 300;
 /** The actions that can type into a terminal that runs inside a web page. */
 const TERMINAL_ACTIONS = new Set(['insert_text', 'press_key', 'type_text']);
 const COMMAND_ACTIONS = new Set(['project_run', 'run_terminal']);
-// Characters that do not show, or that reorder the text around them.
-const HIDDEN_CHARS = '\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F\\u00AD\\u061C\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF';
-const HIDDEN = new RegExp(`[${HIDDEN_CHARS}]`, 'g');
-const HAS_HIDDEN = new RegExp(`[${HIDDEN_CHARS}]`);
-// Starts every line of a command or expression on the approval card.
-const GUTTER = '│ ';
 
 /**
  * The panel helper for dedicated approvals.
@@ -198,7 +194,7 @@ export function createPermissionUi({ container, t, getSessionId, getConnection, 
     command.dir = 'ltr';
     const commandWarning = doc.createElement('p');
     commandWarning.className = 'permission-command-warning';
-    const execDetail = doc.createElement('pre');
+    const execDetail = doc.createElement('div');
     execDetail.className = 'permission-exec-detail';
     execDetail.dir = 'ltr';
 
@@ -232,75 +228,86 @@ export function createPermissionUi({ container, t, getSessionId, getConnection, 
   }
 
   /**
-   * The full local action the user is approving. The labelled fields come
-   * first; the command or expression comes last, and each of its lines starts
-   * with a gutter mark. A line inside a command can then never pass for one
-   * of the card's own labels.
-   */
-  function execDetailText(record) {
-    const detail = record.execDetail;
-    if (!detail) return '';
-    // One decision for the whole card, so the note at the top is true of
-    // every field on it. A line break inside a one-line field counts too,
-    // since it is written as \n there.
-    const escape = [detail.command, detail.expression, detail.secret ? '' : detail.text].some(needsEscape)
-      || [detail.cwd, detail.path].some((value) => needsEscape(value) || /[\r\n]/.test(value ?? ''));
-    const lines = [];
-    if (escape) lines.push(translator('access.approval.exec.escaped'));
-    if (detail.command) {
-      lines.push(detail.cwd
-        ? translator('access.approval.exec.workingDirectory', { cwd: oneLine(detail.cwd, escape) })
-        : translator('access.approval.exec.defaultDirectory'));
-    }
-    if (detail.path) lines.push(translator('access.approval.exec.target', { path: oneLine(detail.path, escape) }));
-    if (detail.size !== null) lines.push(translator('access.approval.exec.size', { size: detail.size }));
-    if (detail.secret) {
-      lines.push(translator('access.approval.exec.secretText'));
-    } else if (detail.text) {
-      lines.push(translator('access.approval.exec.text'), gutter(detail.text, escape));
-    }
-    if (detail.command) lines.push(translator('access.approval.exec.command'), gutter(detail.command, escape));
-    if (detail.expression) lines.push(translator('access.approval.exec.expression'), gutter(detail.expression, escape));
-    return lines.join('\n');
-  }
-
-  /** A multi-line body, each line marked so it reads as part of the body. */
-  function gutter(text, escape) {
-    return visibleText(text, escape).split('\n').map((line) => `${GUTTER}${line}`).join('\n');
-  }
-
-  /**
-   * A value that belongs on its label's line: line breaks are written out.
-   * Any line break sets the card to escape, so a typed "\n" shows as "\\n".
-   */
-  function oneLine(text, escape) {
-    return visibleText(text, escape).replace(/\r/g, '\\r').replace(/\n/g, '\\n');
-  }
-
-  /** True when the text holds a hidden character, or a "\u{" of its own. */
-  function needsEscape(text) {
-    if (!text) return false;
-    const value = String(text);
-    return HAS_HIDDEN.test(value) || value.includes('\\u{');
-  }
-
-  /**
-   * Text exactly as it would run. Characters that do not show, or that reorder
-   * what is shown (control characters, zero-width and bidirectional marks),
-   * are written out as \u{...}, so the card cannot look like a different
-   * command. Tabs and line breaks stay as they are.
+   * The full local action the user is approving, drawn as rows.
    *
-   * When the card needs no escape, text is shown as is, so an ordinary
-   * Windows path keeps single backslashes. Otherwise every backslash is
-   * doubled first: then a single "\u{" can only be an escape, and a command
-   * that types "\u{202E}" cannot pass for one that holds U+202E. The card
-   * says so in its first line whenever this happens.
+   * The labelled fields come first; the command or expression comes last,
+   * and each of its lines is a row of its own. A line inside a command can
+   * then never pass for one of the card's own labels.
+   *
+   * The note and the fields sit outside the one box that scrolls, so they
+   * can never be scrolled out of sight.
    */
-  function visibleText(text, escape) {
-    const value = String(text);
-    if (!escape) return value;
-    return value.replace(/\\/g, '\\\\').replace(HIDDEN,
-      (ch) => `\\u{${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}}`);
+  function paintExecDetail(record) {
+    const node = record.node.execDetail;
+    // A repaint (a language switch, a status change) builds the boxes again;
+    // the user's place in a long command is kept, one position per box.
+    const scrolled = [...node.children]
+      .filter((child) => child.className === 'permission-exec-body')
+      .map((child) => child.scrollTop || 0);
+    while (node.children.length) node.removeChild(node.children[0]);
+    const rows = buildExecRows(record.execDetail, translator);
+    let body = null;
+    for (const row of rows) {
+      if (row.kind === 'line') {
+        // The lines of a body sit in the one box that scrolls.
+        if (!body) {
+          body = doc.createElement('div');
+          body.className = 'permission-exec-body';
+          node.appendChild(body);
+        }
+        body.appendChild(execLine(row));
+        continue;
+      }
+      body = null;
+      node.appendChild(execRow(row));
+    }
+    node.hidden = rows.length === 0;
+    [...node.children]
+      .filter((child) => child.className === 'permission-exec-body')
+      .forEach((child, i) => { child.scrollTop = scrolled[i] ?? 0; });
+  }
+
+  /** One row of the card: the note, a labelled field or the heading of a body. */
+  function execRow(row) {
+    const element = doc.createElement('div');
+    if (row.kind === 'legend') {
+      element.className = 'permission-exec-legend';
+      element.textContent = row.text;
+      return element;
+    }
+    if (row.kind === 'field') {
+      element.className = 'permission-exec-field';
+      const label = doc.createElement('span');
+      label.className = 'permission-exec-label';
+      label.textContent = row.label;
+      element.appendChild(label);
+      if (row.text) {
+        const value = doc.createElement('span');
+        value.className = 'permission-exec-text';
+        value.textContent = row.text;
+        element.appendChild(value);
+      }
+      return element;
+    }
+    // The heading of a body.
+    element.className = 'permission-exec-heading';
+    element.textContent = row.text;
+    return element;
+  }
+
+  /** One line of a body: a gutter mark and the line itself. */
+  function execLine(row) {
+    const line = doc.createElement('div');
+    line.className = 'permission-exec-line';
+    const gutter = doc.createElement('span');
+    gutter.className = 'permission-exec-gutter';
+    gutter.setAttribute('aria-hidden', 'true');
+    gutter.textContent = '│';
+    const text = doc.createElement('span');
+    text.className = 'permission-exec-text';
+    text.textContent = row.text;
+    line.append(gutter, text);
+    return line;
   }
 
   /** The words of a card, in the language of the panel. */
@@ -319,8 +326,7 @@ export function createPermissionUi({ container, t, getSessionId, getConnection, 
     node.command.hidden = !record.command || Boolean(record.execDetail?.command);
     node.commandWarning.textContent = translator('access.approval.commandTruncated');
     node.commandWarning.hidden = !record.commandTruncated || Boolean(record.execDetail?.command);
-    node.execDetail.textContent = execDetailText(record);
-    node.execDetail.hidden = !node.execDetail.textContent;
+    paintExecDetail(record);
     node.allow.textContent = translator('access.approval.allow');
     node.deny.textContent = translator('access.approval.deny');
     node.status.textContent = translator(record.sending ? 'access.approval.answering' : 'access.approval.waiting');
