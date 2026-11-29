@@ -89,6 +89,15 @@ test('two connectors with one name keep the first of them', () => {
   assert.equal(items[0].id, 'c_1a2b3c4d5e6f');
 });
 
+test('a repeated id or slug keeps the first connector only', () => {
+  const items = normalizeConnectors([
+    remote(),
+    remote({ name: 'Other' }),
+    remote({ id: 'c_000000000002', name: 'Third', slug: 'github_1a2b' }),
+  ]);
+  assert.deepEqual(items.map((i) => i.name), ['GitHub']);
+});
+
 test('the slug is the name in lower case and four characters of the id', () => {
   assert.equal(slugFor('My GitHub Server', 'c_1a2b3c4d5e6f'), 'my_github_server_1a2b');
   assert.equal(slugFor('A very long connector name that goes on', 'c_1a2b3c4d5e6f'), 'a_very_long_conn_1a2b');

@@ -78,19 +78,24 @@ export function findByName(items, name, exceptId = '') {
 
 /**
  * The clean list of connectors in a stored value. A malformed item is dropped
- * and the rest of the list is kept. Two connectors with the same name cannot
- * be told apart in the interface, so only the first of them is kept.
+ * and the rest of the list is kept. Two connectors with the same name, id or
+ * slug cannot be told apart, so only the first of them is kept.
  */
 export function normalizeConnectors(raw) {
   if (!Array.isArray(raw)) return [];
-  const seen = new Set();
+  const names = new Set();
+  const ids = new Set();
+  const slugs = new Set();
   const items = [];
   for (const entry of raw) {
     const item = normalizeConnector(entry);
     if (!item) continue;
+    // A repeated id or slug would give two connectors the same tool names.
     const key = nameKey(item.name);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (names.has(key) || ids.has(item.id) || slugs.has(item.slug)) continue;
+    names.add(key);
+    ids.add(item.id);
+    slugs.add(item.slug);
     items.push(item);
   }
   return items;
