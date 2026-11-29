@@ -8,6 +8,12 @@
 //
 // The rows are built without a DOM, so the layout can be tested on its own
 // and later be used for other kinds of call.
+//
+// A connector call uses the same rows: the connector, its kind, the
+// destination and the tool are fields of their own, and the arguments the
+// model sent are a body of lines. The name of a server, the name of a tool
+// and an argument are all text of the worker, so they land in text rows and
+// nowhere else.
 
 /**
  * Characters that do not show, or that reorder the text around them.
@@ -47,12 +53,24 @@ export function buildExecRows(execDetail, translator) {
   const size = Number.isInteger(execDetail.size) ? execDetail.size : null;
   const text = typeof execDetail.text === 'string' ? execDetail.text : '';
   const secret = execDetail.secret === true;
+  // The name, the destination and the tool of a connector, and the arguments
+  // the model sent. They are text of the worker, so they never become a
+  // label of the card.
+  const connectorName = typeof execDetail.connectorName === 'string' ? execDetail.connectorName : '';
+  const connectorKind = execDetail.connectorKind === 'local' || execDetail.connectorKind === 'remote'
+    ? execDetail.connectorKind
+    : '';
+  const destination = typeof execDetail.destination === 'string' ? execDetail.destination : '';
+  const tool = typeof execDetail.tool === 'string' ? execDetail.tool : '';
+  const connectorArgs = typeof execDetail.args === 'string' ? execDetail.args : '';
 
   // One decision for the whole card, so the note at the top is true of
   // every field on it. A line break inside a one-line field counts too,
   // since it is written as \n there.
   const escape = [command, expression, secret ? '' : text].some(needsEscape)
-    || [cwd, path].some((value) => needsEscape(value) || /[\r\n]/.test(value));
+    || [cwd, path].some((value) => needsEscape(value) || /[\r\n]/.test(value))
+    || [connectorName, destination, tool].some((value) => needsEscape(value) || /[\r\n]/.test(value))
+    || needsEscape(connectorArgs);
 
   const rows = [];
   if (escape) rows.push({ kind: 'legend', text: t('access.approval.exec.escaped') });
@@ -76,6 +94,29 @@ export function buildExecRows(execDetail, translator) {
   if (expression) {
     rows.push({ kind: 'heading', text: t('access.approval.exec.expression') });
     appendLines(rows, expression, escape);
+  }
+  // A connector call: the connector, the tool and the arguments, each of
+  // them a row of its own. Two connectors with a tool of the same name give
+  // two different cards, because the name and the destination are part of it.
+  if (connectorName || connectorKind || destination || tool || connectorArgs) {
+    if (connectorName) {
+      rows.push({ kind: 'field', label: t('access.approval.exec.connector'), text: oneLine(connectorName, escape) });
+    }
+    if (connectorKind) {
+      rows.push({
+        kind: 'field',
+        label: t('access.approval.exec.connectorKind'),
+        text: t(connectorKind === 'local' ? 'access.approval.exec.connectorLocal' : 'access.approval.exec.connectorRemote'),
+      });
+    }
+    if (destination) {
+      rows.push({ kind: 'field', label: t('access.approval.exec.destination'), text: oneLine(destination, escape) });
+    }
+    if (tool) {
+      rows.push({ kind: 'field', label: t('access.approval.exec.tool'), text: oneLine(tool, escape) });
+    }
+    rows.push({ kind: 'heading', text: t('access.approval.exec.arguments') });
+    appendLines(rows, connectorArgs, escape);
   }
   return rows;
 }
