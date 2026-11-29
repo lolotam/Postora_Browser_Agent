@@ -215,7 +215,7 @@ export async function exportBackup({ includeSessions = true, includeCredentials 
 /** The connectors of a backup, as a map of connector id to connector. */
 function connectorMap(items) {
   const out = {};
-  for (const item of items) out[item.id] = item;
+  for (const item of items) Object.defineProperty(out, item.id, { value: item, enumerable: true, writable: true, configurable: true });
   return out;
 }
 
@@ -242,6 +242,7 @@ async function connectorAuthMap(items) {
 export function stripConnectorCredentials(connectors = {}) {
   const out = {};
   for (const [id, item] of Object.entries(connectors ?? {})) {
+    if (!item || typeof item !== 'object') continue;
     out[id] = stripConnector(item);
   }
   return out;
@@ -369,6 +370,8 @@ export async function importBackup(data, { preserveLocalCredentials = false } = 
   const accounts = accountsIn(data);
   const sessions = Number(data.version) >= 3 ? validateSessions(data.sessions) : [];
   const connectors = connectorsIn(data);
+  // The revision of the list of this computer, taken before anything is written.
+  const revision = (await readConnectors()).revision;
   let nextSettings;
   if (preserveLocalCredentials) {
     const { settings: localSettings } = await chrome.storage.local.get('settings');
@@ -380,7 +383,7 @@ export async function importBackup(data, { preserveLocalCredentials = false } = 
   await chrome.storage.local.set(values);
   await restoreAccounts(accounts);
   await importSessions(sessions);
-  await restoreConnectors(connectors, { preserveLocalCredentials, auth: data.connectorAuth ?? {} });
+  await restoreConnectors(connectors, { preserveLocalCredentials, auth: data.connectorAuth ?? {}, revision });
   return values.settings;
 }
 
@@ -389,20 +392,33 @@ export async function importBackup(data, { preserveLocalCredentials = false } = 
  * un-approved; the tool preferences are kept and their aliases are derived
  * again. A secret of this computer is kept only for the connector it was made
  * for: the same destination, down to the last part of the address.
+ *
+ * The revision of the local list is read before anything else is written, so
+ * a connector changed while the restore runs is not overwritten.
  */
-async function restoreConnectors(connectors, { preserveLocalCredentials, auth }) {
+async function restoreConnectors(connectors, { preserveLocalCredentials, auth, revision }) {
   if (!connectors) return;
   const local = await readConnectors();
+  const expected = Number.isSafeInteger(revision) ? revision : local.revision;
   const pairs = [];
-  for (const [id, entry] of Object.entries(connectors)) {
-    const localItem = local.items.find((other) => other.id === id) ?? null;
-    const item = await restoredConnector(entry, localItem, { preserveLocalCredentials });
-    if (item) pairs.push({ item, localItem });
+  for (const [key, entry] of Object.entries(connectors)) {
+    // The key of the map and the id of the row are one: a file where they
+    // differ is damaged, and no credential decision is taken on it.
+    if (!entry || typeof entry !== 'object' || entry.id !== key) continue;
+    const localItem = local.items.find((other) => other.id === key) ?? null;
+    const restored = await restoredConnector(entry, localItem, { preserveLocalCredentials });
+    if (restored) pairs.push({ ...restored, localItem });
+  }
+  // A file whose connectors are all unreadable must not wipe the list of this
+  // computer: only a file that really holds none may empty it.
+  if (Object.keys(connectors).length > 0 && pairs.length === 0) {
+    console.warn('The connectors of the backup could not be read; the local list was kept.');
+    return;
   }
   try {
     // The list is written through the store, so the revision moves on like any
     // other change and a list that moved meanwhile is not overwritten.
-    await replaceConnectors(pairs.map((pair) => pair.item), { revision: local.revision });
+    await replaceConnectors(pairs.map((pair) => pair.item), { revision: expected });
   } catch (error) {
     if (error?.code !== 'conflict') throw error;
     // The list changed while the file was coming down: the list of this
@@ -416,6 +432,10 @@ async function restoreConnectors(connectors, { preserveLocalCredentials, auth })
 /**
  * One connector of a file, as it comes back: off, un-approved, with the tool
  * preferences of the file and their aliases derived again.
+ *
+ * `fromLocal` says that the address came from this computer, or that there is
+ * none: a credential of the file is then not paired with a destination the
+ * file did not name.
  */
 async function restoredConnector(raw, localItem, { preserveLocalCredentials }) {
   const item = normalizeConnector({ ...raw, enabled: false, pinned: {} });
@@ -426,29 +446,44 @@ async function restoredConnector(raw, localItem, { preserveLocalCredentials }) {
   for (const pref of Object.values(item.toolPrefs)) {
     if (!pref.reference) pref.reference = reference;
   }
+  let fromLocal = false;
   // A file that left the address out must not wipe the address this computer
-  // already has for the same connector: the same id on this computer keeps it.
-  if (preserveLocalCredentials && item.kind === 'remote' && item.remote?.addressOmitted && localItem?.remote?.url) {
-    item.remote = structuredClone(localItem.remote);
+  // already has for the same connector. The address is not a credential, so
+  // this holds for every restore. The mark that the address is a secret stays
+  // the file's, and the credentials of the file are not paired with an
+  // address the file did not name.
+  if (item.kind === 'remote' && item.remote?.addressOmitted && localItem?.remote?.url) {
+    item.remote = { ...structuredClone(localItem.remote), ...(item.remote.secretAddress ? { secretAddress: true } : {}) };
+    item.auth = structuredClone(localItem.auth);
+    fromLocal = true;
+  } else if (item.kind === 'remote' && item.remote?.addressOmitted) {
+    // Nothing names the destination, so no credential is kept for it.
+    item.auth = { type: item.auth.type, token: '', headers: {}, env: {} };
+    fromLocal = true;
   }
   // The key of the file is the user's own and travels with its connector. A
-  // key of this computer is kept only for the same destination.
-  if (preserveLocalCredentials && localItem && !hasSecret(item.auth) && hasSecret(localItem.auth)) {
+  // key of this computer is kept only for the same destination and the same
+  // sign-in method.
+  if (!fromLocal && preserveLocalCredentials && localItem && !hasSecret(item.auth) && hasSecret(localItem.auth)
+    && item.auth.type === localItem.auth.type) {
     if (await sameDestination(item, localItem)) item.auth = structuredClone(localItem.auth);
   }
-  return item;
+  return { item, fromLocal };
 }
 
 /**
  * The sign-ins of the connectors. A record in the file is the user's own and
- * is written as it is. A record of this computer is kept only for the
- * connector it was made for, and is dropped when the destination changed.
+ * is written as it is, when the connector it belongs to is really in the list
+ * and the address is the file's own. A record of this computer is kept only
+ * for the connector it was made for, and is dropped when the destination
+ * changed.
  */
 async function restoreConnectorAuth(auth, pairs, { preserveLocalCredentials }) {
-  for (const { item, localItem } of pairs) {
+  const records = auth && typeof auth === 'object' && !Array.isArray(auth) ? auth : {};
+  for (const { item, localItem, fromLocal } of pairs) {
     const key = `${CONNECTOR_AUTH_PREFIX}${item.id}`;
-    const record = auth?.[item.id];
-    if (record) {
+    const record = Object.hasOwn(records, item.id) ? records[item.id] : null;
+    if (!fromLocal && record && typeof record === 'object' && !Array.isArray(record)) {
       await chrome.storage.local.set({ [key]: record });
       continue;
     }
@@ -464,6 +499,10 @@ async function restoreConnectorAuth(auth, pairs, { preserveLocalCredentials }) {
 async function sameDestination(a, b) {
   if (!a || !b) return false;
   if (a.kind !== b.kind) return false;
+  // A destination the file left out is not a destination: two of them are
+  // not the same place.
+  if (a.remote?.addressOmitted || b.remote?.addressOmitted) return false;
+  if (a.local?.argsOmitted || b.local?.argsOmitted) return false;
   return await secretIdentityHash(a) === await secretIdentityHash(b);
 }
 

@@ -149,7 +149,13 @@ export async function replaceConnectors(items, { revision } = {}) {
     assertRevision(record, revision);
     // Only the rows a read shows are kept, so a malformed one never reaches
     // the list and a hidden duplicate cannot come back.
-    record.items = keepFirst(items).map((entry) => entry.raw);
+    const kept = keepFirst(items).map((entry) => entry.raw);
+    // A connector the restore drops is removed like any other: its id and its
+    // slug are never given out again.
+    for (const old of record.items) {
+      if (old && !kept.some((entry) => entry?.id === old.id)) record.tombstones = addTombstone(record.tombstones, old);
+    }
+    record.items = kept;
     const saved = await writeRaw(record);
     return { revision: saved.revision, items: normalizeConnectors(record.items) };
   });
@@ -216,6 +222,11 @@ async function updateItem(id, patch, revision) {
     next.pinned = {};
   }
   if (patch.enabled !== undefined) next.enabled = patch.enabled === true;
+  // A connector restored without its arguments or its address is not ready:
+  // it cannot be switched on until the user gives them again.
+  if (next.enabled && (next.local?.argsOmitted || next.remote?.addressOmitted)) {
+    throw new ConnectorStoreError('This connector needs its address or arguments again before it is switched on.', { code: 'incomplete' });
+  }
   if (next.enabled && current.kind === 'local' && !LOCAL_CAN_RUN) {
     throw new ConnectorStoreError('A local connector needs the private build.', { code: 'inert' });
   }

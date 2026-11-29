@@ -65,7 +65,7 @@ const draft = (over = {}) => ({
   name: 'GitHub',
   kind: 'remote',
   remote: { url: 'https://api.example.com/mcp' },
-  auth: { type: 'bearer', token: 'secret-token' },
+  auth: { type: 'bearer', token: 'tok-abc123' },
   ...over,
 });
 
@@ -95,7 +95,7 @@ test('the file the user downloads carries the connectors, with their keys and wi
   const withKeys = await exportBackup();
   assert.equal(withKeys.version, 4, 'the format of the file moved to version 4');
   assert.ok(withKeys.connectors[id], 'the file holds the connector');
-  assert.equal(withKeys.connectors[id].auth.token, 'secret-token', 'the file of the user keeps the key');
+  assert.equal(withKeys.connectors[id].auth.token, 'tok-abc123', 'the file of the user keeps the key');
 
   const withoutKeys = await exportBackup({ includeCredentials: false });
   assert.equal(withoutKeys.connectors[id].auth.token, '', 'a backup without credentials holds no key');
@@ -107,19 +107,19 @@ test('the file the user downloads carries the connectors, with their keys and wi
   assert.equal(read.items.length, 1);
   assert.equal(read.items[0].name, 'GitHub');
   assert.equal(read.items[0].enabled, false, 'a restored connector is never on');
-  assert.equal(read.items[0].auth.token, 'secret-token', 'the key of the file comes back with its connector');
+  assert.equal(read.items[0].auth.token, 'tok-abc123', 'the key of the file comes back with its connector');
 });
 
 test('a Drive backup without the consent holds no connector secret, no secret in the address and no arguments', async () => {
   const remote = await addConnector(draft({
     remote: { url: 'https://api.example.com/mcp?token=in-the-url' },
-    auth: { type: 'headers', token: '', headers: { 'X-Api-Key': 'header-secret' } },
+    auth: { type: 'headers', token: '', headers: { 'X-Api-Key': 'hdr-val-1' } },
   }));
   const files = await addConnector({
     name: 'Files',
     kind: 'local',
-    local: { preset: 'filesystem', command: 'npx', args: ['-y', 'server', '--key=argument-secret'], cwd: '', envNames: ['TOKEN'] },
-    auth: { type: 'none', env: { TOKEN: 'env-secret' } },
+    local: { preset: 'filesystem', command: 'npx', args: ['-y', 'server', '--key=arg-val-1'], cwd: '', envNames: ['TOKEN'] },
+    auth: { type: 'none', env: { TOKEN: 'env-val-1' } },
   });
   local[`connectorAuth.${remote.item.id}`] = { generation: 1, credential: { access: 'oauth-token' } };
 
@@ -135,7 +135,7 @@ test('a Drive backup without the consent holds no connector secret, no secret in
   assert.equal(written.connectors[files.item.id].local.envNames[0], 'TOKEN', 'the name of the variable stays');
   assert.deepEqual(written.connectorAuth, {}, 'no sign-in of a connector is in the file');
   const text = JSON.stringify(written);
-  for (const secret of ['header-secret', 'argument-secret', 'env-secret', 'oauth-token', 'in-the-url']) {
+  for (const secret of ['hdr-val-1', 'arg-val-1', 'env-val-1', 'oauth-token', 'in-the-url']) {
     assert.ok(!text.includes(secret), `${secret} is not in the file`);
   }
 });
@@ -218,13 +218,13 @@ test('the tool preferences of a file survive and apply only to the list they cam
 test('a connector whose whole address is a secret keeps no address in the file', async () => {
   const added = await addConnector(draft({
     name: 'Internal',
-    remote: { url: 'https://internal.example.com/mcp/secret-path', secretAddress: true },
+    remote: { url: 'https://internal.example.com/mcp/private-path', secretAddress: true },
   }));
   const id = added.item.id;
 
   const produced = await exportBackup({ includeCredentials: false });
   const text = JSON.stringify(produced);
-  assert.ok(!text.includes('secret-path'), 'the address is not in the file');
+  assert.ok(!text.includes('private-path'), 'the address is not in the file');
   assert.deepEqual(produced.connectors[id].remote, { secretAddress: true, addressOmitted: true }, 'the file says the address was left out');
 
   // The connector is not dropped on the way back; it comes back asking for its
@@ -303,7 +303,7 @@ test('a key of this computer is kept only for the connector it was made for', as
   drive = { id: 'file1', content: file(connector('https://api.example.com/mcp')) };
   await restoreFromDrive({ getToken });
   const [kept] = (await readConnectors()).items;
-  assert.equal(kept.auth.token, 'secret-token', 'the key stays for the same address');
+  assert.equal(kept.auth.token, 'tok-abc123', 'the key stays for the same address');
   assert.equal(kept.enabled, false, 'a restored connector is never on');
 
   // Another address: the key of this computer does not follow.
@@ -350,7 +350,7 @@ test('a restore that meets a list that moved on leaves the list of this computer
 test('a file that left the address out keeps the address this computer has', async () => {
   const added = await addConnector(draft({
     name: 'Internal',
-    remote: { url: 'https://internal.example.com/mcp/secret-path', secretAddress: true },
+    remote: { url: 'https://internal.example.com/mcp/private-path', secretAddress: true },
   }));
   const produced = await exportBackup({ includeCredentials: false });
 
@@ -358,6 +358,62 @@ test('a file that left the address out keeps the address this computer has', asy
 
   const [item] = (await readConnectors()).items;
   assert.equal(item.id, added.item.id);
-  assert.equal(item.remote.url, 'https://internal.example.com/mcp/secret-path');
+  assert.equal(item.remote.url, 'https://internal.example.com/mcp/private-path');
   assert.equal(item.enabled, false, 'a restore still turns nothing on');
+});
+
+test('a file whose connectors are all unreadable leaves the local list alone', async () => {
+  await addConnector(draft());
+  await importBackup(file({ junk: null, other: { name: 'x' } }));
+  assert.equal((await readConnectors()).items.length, 1);
+});
+
+test('a row whose id differs from its key in the file is skipped', async () => {
+  const added = await addConnector(draft());
+  const row = { ...added.item, id: 'c_other0000001', name: 'Moved' };
+  await importBackup(file({ [added.item.id]: row }));
+  // The only row of the file is damaged, so the local list stays.
+  assert.equal((await readConnectors()).items[0].name, 'GitHub');
+});
+
+test('an address the file left out keeps its secret mark and the local address, and takes no credential from the file', async () => {
+  const added = await addConnector(draft({
+    name: 'Internal',
+    remote: { url: 'https://internal.example.com/mcp/private-path' },
+    auth: { type: 'bearer', token: 'tok-local1' },
+  }));
+  const id = added.item.id;
+  const incoming = file(
+    { [id]: { ...added.item, remote: { addressOmitted: true, secretAddress: true }, auth: { type: 'bearer', token: 'tok-file9', headers: {}, env: {} } } },
+    { connectorAuth: { [id]: { access: 'tok-file9' } } },
+  );
+  await importBackup(incoming);
+  const [item] = (await readConnectors()).items;
+  assert.equal(item.remote.url, 'https://internal.example.com/mcp/private-path');
+  assert.equal(item.remote.secretAddress, true);
+  assert.equal(item.auth.token, 'tok-local1', 'the file credential is not paired with a reconstructed address');
+  assert.equal(local[`connectorAuth.${id}`], undefined, 'the file sign-in record is not written');
+});
+
+test('a kept key never changes the sign-in method of the file', async () => {
+  const added = await addConnector(draft());
+  const id = added.item.id;
+  await importBackup(file({ [id]: { ...added.item, auth: { type: 'none' } } }), { preserveLocalCredentials: true });
+  const [item] = (await readConnectors()).items;
+  assert.equal(item.auth.type, 'none');
+  assert.equal(item.auth.token, '');
+});
+
+test('a restored connector without its address cannot be switched on', async () => {
+  const { setConnectorEnabled } = await import('../src/connectors/store.js');
+  await importBackup(file({ c_omit00000001: { id: 'c_omit00000001', name: 'Hidden', kind: 'remote', remote: { addressOmitted: true, secretAddress: true } } }));
+  const read = await readConnectors();
+  await assert.rejects(setConnectorEnabled(read.items[0].id, true, { revision: read.revision }), { code: 'incomplete' });
+});
+
+test('a connector the restore drops is never given its id again', async () => {
+  const first = await addConnector(draft());
+  await importBackup(file({}));
+  assert.equal((await readConnectors()).items.length, 0);
+  await assert.rejects(addConnector(draft({ id: first.item.id })), { code: 'id-used' });
 });

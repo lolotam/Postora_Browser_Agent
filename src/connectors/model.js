@@ -105,7 +105,8 @@ function safeKey(key) {
 
 /** True for an id the store hands out or accepts. */
 export function validId(value) {
-  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+  // `__proto__` is refused: it cannot be a key of a plain map.
+  return typeof value === 'string' && value !== '__proto__' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 }
 
 /** The connector of a list with this name, compared without case. */
