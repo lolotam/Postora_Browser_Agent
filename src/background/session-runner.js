@@ -9,7 +9,7 @@ import { createToolExecutor, toolDefinitions } from '../agent/tools.js';
 import { BrowserController } from '../browser/controller.js';
 import { Notebook } from '../agent/notebook.js';
 import { createFastLayer } from '../fast/fast-layer.js';
-import { AccessAuthority, ALLOW, ASK_FIRST, DENY, FULL_ACCESS } from '../permissions/policy.js';
+import { AccessAuthority, ALLOW, ASK_FIRST, DENY, FULL_ACCESS, isConnectorCall } from '../permissions/policy.js';
 import { estimateConversationTokens } from '../agent/trimming.js';
 import { projectToolArgs, redactSecretReadOutput, sanitizeSessionBody } from '../agent/redaction.js';
 import { isSidePanelSender } from '../permissions/panel-sender.js';
@@ -147,8 +147,18 @@ function safeLabel(label) {
  * target and how much text would be written; the text itself stays private.
  * Typing actions show the text to be typed, or a fixed mask when the target
  * field holds a secret.
+ *
+ * A connector call shows the connector it would reach, the tool that would be
+ * called and the arguments as the model sent them. The arguments are shown
+ * whole: a call with more arguments than a card can hold is refused before
+ * the card is asked for, so a card never cuts what the user approves.
  */
-function publicExecDetail(action, args, target = null) {
+function publicExecDetail(action, args, target = null, connector = null) {
+  // A connector call always shows what it would send, even when the
+  // connector it names is missing: the card is never empty.
+  if (isConnectorCall(action)) {
+    return publicConnectorDetail(connector && typeof connector === 'object' ? connector : {}, args, action);
+  }
   if (action === 'run_terminal' || action === 'project_run') {
     return Object.freeze({
       command: typeof args?.command === 'string' ? args.command : '',
@@ -189,6 +199,70 @@ function publicExecDetail(action, args, target = null) {
     }
   }
   return null;
+}
+
+/**
+ * The exact detail of a connector call: which connector, which tool and which
+ * arguments.
+ *
+ * Two connectors can offer a tool of the same name, so the card names the
+ * connector the user gave it, says whether it is remote or local, and shows
+ * the destination and the short id of it. Everything the server wrote is in
+ * the text rows of the card and nowhere else.
+ */
+function publicConnectorDetail(connector, args, action = '') {
+  // The meta-tool names its connector in its own arguments; if the registry
+  // gave none, that name is shown so the card is never anonymous.
+  const named = action === 'connector_call' && args && typeof args === 'object' && typeof args.connector === 'string' ? args.connector : '';
+  const name = typeof connector?.name === 'string' && connector.name ? connector.name : named;
+  const kind = connector?.kind === 'local' ? 'local' : 'remote';
+  const destination = maskedDestination(typeof connector?.destination === 'string' ? connector.destination : '');
+  // For the meta-tool the tool the card names is the one the call names, and
+  // the arguments are the ones that would be sent to it.
+  const viaMeta = action === 'connector_call' && args && typeof args === 'object' && !Array.isArray(args);
+  const tool = viaMeta && typeof args.tool === 'string' && args.tool
+    ? args.tool
+    : (typeof connector?.tool === 'string' && connector.tool ? connector.tool : String(action ?? ''));
+  const shortId = shortConnectorId(connector?.id);
+  return Object.freeze({
+    connectorName: name,
+    connectorKind: kind,
+    destination: destination && shortId ? `${destination} (${shortId})` : destination,
+    tool,
+    args: prettyJson(viaMeta && 'arguments' in args ? args.arguments : args),
+  });
+}
+
+/**
+ * The destination of a connector as the card shows it: a web address without
+ * its name, password, query and fragment, where a key can hide.
+ */
+function maskedDestination(value) {
+  try {
+    const url = new URL(value);
+    // Only a web address is cut to origin and path; a local destination (a
+    // program) is shown as it is.
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return value;
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return value;
+  }
+}
+
+/** The short id of a connector: the four characters its slug ends with. */
+function shortConnectorId(id) {
+  const hex = String(id ?? '').replace(/^c_/, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  return hex.slice(0, 4);
+}
+
+/** A value as the card shows it: the whole JSON, one line per row. */
+function prettyJson(value) {
+  if (value === undefined) return '';
+  try {
+    return JSON.stringify(value, null, 2) ?? '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -531,6 +605,12 @@ export class SessionRunner {
    * permit itself never belong in a preview that may be on screen. What is
    * left is the action, its kind, the site it happens on and the name the page
    * itself gave the target.
+   *
+   * A connector call is the one other thing the card shows in full: the
+   * connector it would reach, the tool it would call and the arguments the
+   * model sent. The destination and the short id of the connector are part of
+   * it, so two connectors with a tool of the same name never show the same
+   * card.
    */
   publicRequest(request) {
     const isNavigation = request.action === 'navigate' || request.action === 'open_tab';
@@ -540,7 +620,7 @@ export class SessionRunner {
     const origin = isNavigation
       ? safeUrlPreview(destination)
       : (safeUrlPreview(destination) ?? safeUrlPreview(request.target?.url));
-    const execDetail = publicExecDetail(request.action, request.args, request.target);
+    const execDetail = publicExecDetail(request.action, request.args, request.target, request.connector);
     return Object.freeze({
       id: request.id,
       sessionId: request.sessionId,

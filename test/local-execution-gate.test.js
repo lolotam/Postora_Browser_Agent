@@ -93,6 +93,39 @@ test('a click still gets a permit in Full access without a card', async () => {
   assert.equal(asked.length, 0);
 });
 
+test('the local tools keep the Full access shortcut, and only a connector write asks', async () => {
+  // The owner decided on 2026-11-29: the tools that were already there keep
+  // their behaviour. Only the calls of a connector ask in Full access.
+  const connector = {
+    id: 'c_0a1b2c3',
+    endpointHash: 'sha256:1111111111111111',
+    pinRevision: 1,
+    tool: 'search',
+    name: 'Acme',
+    kind: 'remote',
+    destination: 'https://acme.example/mcp',
+  };
+  const { authority, asked } = makeAuthority({ mode: FULL_ACCESS });
+  for (const action of LOCAL_ACTIONS) {
+    const answer = await authority.authorize({ action, args: {} });
+    assert.ok(answer.permit, `${action} did not receive a permit in Full access`);
+    assert.equal(answer.source, 'full-access', `${action} did not use the Full access shortcut`);
+  }
+  assert.equal(asked.length, 0, 'a local tool asked for a card');
+
+  const pending = authority.authorize({ action: 'mcp__acme_1a2b__search', args: { q: 'x' }, connector });
+  await tick();
+  assert.equal(asked.length, 1, 'a connector write asks in Full access');
+  assert.equal(asked[0].kind, 'connector-write');
+  authority.respondApproval({
+    id: asked[0].id,
+    sessionId: SESSION,
+    revision: asked[0].revision,
+    decision: DENY,
+  });
+  assert.equal((await pending).permit, null, 'a denied connector write got a permit');
+});
+
 test('a stored localExecution flag cannot grant local execution in Ask first', async () => {
   const { authority, asked } = makeAuthority({
     mode: ASK_FIRST,

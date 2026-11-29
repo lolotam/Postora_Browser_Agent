@@ -12,7 +12,7 @@
 
 import { NOTE_MAX_CHARS, NOTEBOOK_MAX_CHARS, quoteNotebookHeader } from './notebook.js';
 import { projectContextBlock } from './prompt.js';
-import { FULL_ACCESS } from '../permissions/policy.js';
+import { FULL_ACCESS, isConnectorCall, isConnectorToolName } from '../permissions/policy.js';
 import { WorkingTabClosedError, isWorkingTabClosed } from '../browser/working-tab.js';
 // @store-strip-start
 import { runNativeCommand, nativeRequest } from '../native/client.js';
@@ -192,10 +192,18 @@ export function createToolExecutor(rawBrowser, {
    * is paused during the approval wait and starts fresh once approval is
    * granted. The permit is bound to the per-invocation signal so any timeout or
    * stop revokes the permit immediately.
+   *
+   * A connector call carries the connector it would reach, so the permit is
+   * bound to that server, its destination, the revision of its pin, the name
+   * of the tool and the arguments of the call.
    */
-  const approve = async ({ action, args, tabId = null, target = null, describe = null }, ctx) => {
+  const approve = async ({ action, args, tabId = null, target = null, describe = null, connector = null }, ctx) => {
     if (!authority) throw new Error('This session has no access authority, so nothing was allowed.');
-    const operation = { action, args, tabId, target, describe };
+    const operation = { action, args, tabId, target, describe, connector };
+    // A connector call may be spent once: the permit is taken when the call
+    // is about to happen, so it can never carry a second call.
+    const oneCall = isConnectorCall(action);
+    let spent = false;
     ctx.pauseTimer();
     const approvalAbort = new AbortController();
     let approvalTimedOut = false;
@@ -241,7 +249,23 @@ export function createToolExecutor(rawBrowser, {
     const granted = () => {
       if (ctx.browser.workingTabLost?.()) throw new WorkingTabClosedError();
       if (ctx.signal?.aborted) throw makeExecutionAbortError(ctx);
+      // A connector call spends its permit: the check and the withdrawal
+      // happen together, so the permit cannot carry a second call. A later
+      // check inside the same call asks nothing, because the call is already
+      // allowed.
+      // A connector permit is spent: a second send under it needs a new
+      // approval, so a later check of the same call is refused.
+      if (spent) throw new Error('This connector call was already allowed once, and sending it again needs a new approval.');
       if (!authority.grantValid(permit, operation)) throw new Error('The approval for this action is no longer valid.');
+      if (oneCall) {
+        const taken = typeof authority.consumePermit === 'function'
+          ? authority.consumePermit(permit, operation)
+          : { ok: false, reason: 'no-consume' };
+        if (taken?.ok !== true) throw new Error('The approval for this action is no longer valid.');
+        // Marked spent only after the permit was really taken, so a refused
+        // spend can never make a later check pass.
+        spent = true;
+      }
     };
     const guard = async () => {
       granted();
@@ -879,6 +903,14 @@ export function createToolExecutor(rawBrowser, {
 
   /** `observe: false` marks an action that is not the last of its turn's batch. */
   const execute = async function execute(name, args, { observe: full = true, fast = false } = {}) {
+    // The fast layer never reaches a connector: it has no card of its own to
+    // show, and a call of a connector must never wait for one in the dark.
+    if (fast && isConnectorToolName(name)) {
+      return {
+        output: `Error: The fast layer cannot call "${name}": a connector tool needs the full task and a card of its own.`,
+        isError: true,
+      };
+    }
     // Only tools offered in this session run, even when restored history asks for another.
     const handler = !allowed || allowed.has(name) ? handlers[name] : null;
     if (!handler) return { output: `Unknown tool "${name}".`, isError: true };
@@ -1124,6 +1156,9 @@ function refusal(reason) {
     return 'The access mode changed while the question was open, so nothing was allowed. Check the current access mode and try again if it now allows this action.';
   }
   if (reason === 'unknown-action') return 'This session may not run that action.';
+  if (reason === 'too-large') {
+    return 'The arguments of this connector call are too large to show and approve, so nothing was allowed. Send smaller arguments.';
+  }
   return `This action was not allowed (${reason ?? 'no reason given'}).`;
 }
 

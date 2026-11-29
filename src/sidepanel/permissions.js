@@ -145,6 +145,13 @@ export function createPermissionUi({ container, t, getSessionId, getConnection, 
         size: Number.isInteger(detail.size) ? detail.size : null,
         text: typeof detail.text === 'string' ? detail.text : '',
         secret: detail.secret === true,
+        // The detail of a connector call: the connector, the tool it would
+        // call and the arguments as they were sent.
+        connectorName: typeof detail.connectorName === 'string' ? detail.connectorName : '',
+        connectorKind: detail.connectorKind === 'local' || detail.connectorKind === 'remote' ? detail.connectorKind : '',
+        destination: typeof detail.destination === 'string' ? detail.destination : '',
+        tool: typeof detail.tool === 'string' ? detail.tool : '',
+        args: typeof detail.args === 'string' ? detail.args : '',
       } : null,
     };
   }
