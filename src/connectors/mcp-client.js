@@ -172,21 +172,25 @@ export function createClient({
       active += 1;
       return;
     }
+    // The slot is handed over by freeSlot, which keeps the count as it is.
     await new Promise((resolve) => waiting.push(resolve));
-    active += 1;
   }
 
   /** Gives a slot back to the next call that waits for one. */
   function freeSlot() {
-    active -= 1;
     const next = waiting.shift();
-    if (next) next();
+    if (next) {
+      next();
+      return;
+    }
+    active -= 1;
   }
 
   /** Sends one message and gives the answer of the server. */
   async function send(message, { timeoutMs, nonStreamMs = 0, idleMs = 0, maxBytes, signal: ownSignal } = {}) {
     return transport.post(message, {
-      signal: ownSignal ?? signal,
+      // Both the signal of the client and the one of the call stop the request.
+      signal: ownSignal && signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, ownSignal]) : (ownSignal ?? signal),
       timeoutMs,
       nonStreamMs,
       // A stream that stays quiet for the whole time the request may take is
@@ -486,7 +490,12 @@ export function createClient({
       } catch (error) {
         if (error?.code === 'session-expired') {
           // The call may have run on the server, so the outcome is unknown and
-          // the call is not sent again.
+          // the call is not sent again. The session is gone, so the next call
+          // opens a new one instead of failing the same way.
+          connected = false;
+          transport.sessionId = '';
+          streamAbort?.abort();
+          streamAbort = null;
           throw new McpError('The session of this connector was lost during the call, so the outcome is unknown and the call was not sent again.', {
             code: 'session-expired',
             outcome: 'unknown',

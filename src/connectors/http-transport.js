@@ -370,7 +370,10 @@ export class HttpTransport {
         // The headers are in, so the quick limit no longer applies: a stream
         // may take the time the call was given.
         ctx.headersSeen();
+        let streamBytes = 0;
         for await (const event of readSse(response, ctx.signal, { idleMs, maxBytes })) {
+          // The bytes of a stream count toward the budget of a discovery too.
+          streamBytes += new TextEncoder().encode(event.data ?? '').byteLength;
           const received = parseJsonRpc(event.data);
           if (!received) continue;
           onMessage?.(received);
@@ -379,7 +382,7 @@ export class HttpTransport {
             break;
           }
         }
-        return { status, reply, bytes: 0 };
+        return { status, reply, bytes: streamBytes };
       }
       const { text, bytes } = await readText(response, maxBytes);
       const received = parseJsonRpc(text);

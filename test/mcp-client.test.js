@@ -507,3 +507,14 @@ test('the shared stream reader stops at the byte limit before it parses', async 
   assert.equal(events.length, 1);
   assert.equal(events[0].data.length, 1000);
 });
+
+test('after a lost session the next call opens a new one and works', async () => {
+  await withClient({ expireAfter: 2 }, {}, async ({ server, client }) => {
+    await client.listTools();
+    await assert.rejects(client.callTool('echo', { text: 'lost' }), { code: 'session-expired' });
+
+    const result = await client.callTool('echo', { text: 'again' });
+    assert.ok(result);
+    assert.equal(server.state.messages.filter((message) => message.method === 'initialize').length, 2);
+  });
+});
