@@ -59,3 +59,25 @@ test('a gateway prefix does not hide the model family', () => {
   assert.equal(contextWindowFor('moonshotai/kimi-k3'), 1048576);
   assert.equal(contextWindowFor('anthropic/'), 128000);
 });
+
+test('a size or version suffix does not borrow the window of the family it resembles', () => {
+  assert.equal(contextWindowFor('gpt-5.4-mini'), 400000);
+  assert.equal(contextWindowFor('gpt-5.4-nano'), 400000);
+  assert.equal(contextWindowFor('qwen3-8b'), 262144);
+  assert.equal(contextWindowFor('qwen3-7b'), 262144);
+  assert.equal(contextWindowFor('qwen3.7-max-2026-06-08'), 1000000);
+  assert.equal(contextWindowFor('grok-4.30'), 256000);
+  assert.equal(contextWindowFor('gpt-6-sol'), 1050000);
+  assert.equal(contextWindowFor('gpt-60'), 128000);
+  assert.equal(contextWindowFor('glm-6-flash'), 200000);
+  assert.equal(contextWindowFor('glm-5.3-air'), 200000);
+  assert.equal(contextWindowFor('claude-opus-5-5-20261101'), 1000000);
+  assert.equal(contextWindowFor('kimi-k30'), 256000);
+});
+
+test('families this table has no source for take the older bucket, not 1M', () => {
+  assert.equal(contextWindowFor('claude-opus-6'), 200000);
+  assert.equal(contextWindowFor('deepseek-v5'), 128000);
+  assert.equal(contextWindowFor('glm-6'), 200000);
+  assert.equal(contextWindowFor('qwen3.9-max'), 262144);
+});
