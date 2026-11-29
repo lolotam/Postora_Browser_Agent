@@ -40,6 +40,19 @@ export class StalledError extends Error {
 }
 
 /**
+ * The stream grew past the byte limit the caller gave. The bytes are counted
+ * while they arrive and the limit is checked before anything is parsed, so a
+ * huge stream never becomes a huge string.
+ */
+export class StreamTooLargeError extends Error {
+  constructor(maxBytes) {
+    super(`The stream was larger than ${maxBytes} bytes, so it was stopped.`);
+    this.name = 'StreamTooLargeError';
+    this.maxBytes = maxBytes;
+  }
+}
+
+/**
  * fetch for a model request that gives up when the response headers take longer
  * than `idleMs`. The caller's signal still stops it as before (AbortError).
  */
@@ -60,17 +73,27 @@ export async function fetchModel(url, init, idleMs = MODEL_IDLE_MS) {
  * Yields `{event, data}` objects from a fetch Response body; stops after `idleMs`
  * without an event. Keep-alive comments (": ping") are not events, so a provider
  * that only pings while the model is stuck still runs into the limit.
+ *
+ * `maxBytes` caps how many bytes the stream may carry. The limit is checked
+ * before the bytes are parsed, and the default is no limit, so the callers
+ * that do not ask for one keep the behaviour they had.
  */
-export async function* readSse(response, signal, { idleMs = MODEL_IDLE_MS } = {}) {
+export async function* readSse(response, signal, { idleMs = MODEL_IDLE_MS, maxBytes = Infinity } = {}) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let bytes = 0;
   let deadline = Date.now() + idleMs;
   try {
     while (true) {
       if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       const { value, done } = await readWithin(reader, Math.max(0, deadline - Date.now()), idleMs, signal);
       if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        reader.cancel().catch(() => {});
+        throw new StreamTooLargeError(maxBytes);
+      }
       buffer += decoder.decode(value, { stream: true });
       const { events, rest } = parseSseChunk(buffer);
       buffer = rest;
