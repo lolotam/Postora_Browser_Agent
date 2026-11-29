@@ -39,9 +39,9 @@ function msgFor(settings, key, vars) {
   return translateFor(lang, key, vars);
 }
 
-function createProviderSession(slot, settings, conversationId, notify = null, accessState = null) {
-  const tools = toolDefinitions(effectiveSettings(settings));
-  const systemPrompt = buildSystemPrompt(effectiveSettings(settings), { accessState });
+function createProviderSession(slot, settings, { conversationId, notify = null, accessState = null, connectorTools = [], connectorPrompt = '' } = {}) {
+  const tools = toolDefinitions(effectiveSettings(settings), { connectorTools });
+  const systemPrompt = buildSystemPrompt(effectiveSettings(settings), { accessState, connectorPrompt });
   if (slot.provider === 'chatgpt') {
     if (!slot.chatgpt.model) throw new Error(msgFor(settings, 'err.chooseChatgptModel'));
     return new ChatgptSession({ ...slot.chatgpt, systemPrompt, tools, notify });
@@ -81,7 +81,7 @@ const TEST_TIMEOUT_MS = 45000;
  * that rejects tools or the reasoning setting fails here and not in the first task.
  */
 export async function testProviderSlot(slot, settings, { timeoutMs = TEST_TIMEOUT_MS } = {}) {
-  const session = createProviderSession(slot, settings);
+  const session = createProviderSession(slot, settings, {});
   session.addUserMessage('Connection test: reply with the single word OK and do not call any tool.');
   const started = Date.now();
   const signal = AbortSignal.timeout(timeoutMs);
@@ -119,15 +119,15 @@ function slotLabel(slot) {
  * built later describes the mode that is in force then. Without a snapshot the
  * prompt says Ask first, the mode a session starts in.
  */
-export function createModelSession(settings, { notify, seed = null, conversationId, notebook = null, accessState = null, history = '' } = {}) {
-  const primary = createProviderSession(settings, settings, conversationId, notify, accessOf(accessState));
+export function createModelSession(settings, { notify, seed = null, conversationId, notebook = null, accessState = null, history = '', connectorTools = [], connectorPrompt = '' } = {}) {
+  const primary = createProviderSession(settings, settings, { conversationId, notify, accessState: accessOf(accessState), connectorTools, connectorPrompt });
   if (history) primary.addUserMessage(history);
   if (seed?.log?.task) primary.addUserMessage(handoffMessage(seed.log, seed.reason, notebook));
   const backupEnabled = settings.fallback.enabled;
   return new FallbackSession({
     primary,
-    createPrimary: (current = accessState) => createProviderSession(settings, settings, conversationId, notify, accessOf(current)),
-    createBackup: backupEnabled ? () => createProviderSession(settings.fallback, settings, conversationId, notify, accessOf(accessState)) : null,
+    createPrimary: (current = accessState) => createProviderSession(settings, settings, { conversationId, notify, accessState: accessOf(current), connectorTools, connectorPrompt }),
+    createBackup: backupEnabled ? () => createProviderSession(settings.fallback, settings, { conversationId, notify, accessState: accessOf(accessState), connectorTools, connectorPrompt }) : null,
     labels: { primary: slotLabel(settings), backup: backupEnabled ? slotLabel(settings.fallback) : '' },
     notify,
     log: seed?.log ?? emptyLog(),
@@ -144,7 +144,28 @@ export function createModelSession(settings, { notify, seed = null, conversation
  * The mode comes from the runtime snapshot only, normalized the same way the
  * policy normalizes it, so a missing or malformed snapshot is Ask first and
  * can never be anything else.
+ *
+ * The connectors are part of it as well: the session holds the tool list and
+ * the system prompt it was built with, so a connector that was switched on,
+ * off or changed has to build a new session at the next task. The key covers
+ * what the model sees of them: their names, their pins and the choices of the
+ * user for their tools.
  */
-export function modelSessionKey(settings, { accessState } = {}) {
-  return JSON.stringify([settings.provider, settings.connectionRoute, settings.chatgpt, settings.claude, settings.grok, settings.gemini, settings.kimi, settings.compatible, settings.fallback, settings.vision, settings.allowJavascript, settings.replyLanguage, normalizeMode(accessState?.mode)]);
+export function modelSessionKey(settings, { accessState, connectorState } = {}) {
+  return JSON.stringify([
+    settings.provider,
+    settings.connectionRoute,
+    settings.chatgpt,
+    settings.claude,
+    settings.grok,
+    settings.gemini,
+    settings.kimi,
+    settings.compatible,
+    settings.fallback,
+    settings.vision,
+    settings.allowJavascript,
+    settings.replyLanguage,
+    normalizeMode(accessState?.mode),
+    typeof connectorState?.key === 'string' ? connectorState.key : '',
+  ]);
 }

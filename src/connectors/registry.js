@@ -1,0 +1,662 @@
+// The registry of the connectors.
+//
+// The registry holds the connectors the user added, their clients and their
+// tool lists, and it is the only place that knows what a connector may do. It
+// lives in the worker and it rebuilds itself from the store every time a task
+// starts, so a connector that was switched on, off or removed in another panel
+// is seen at the next turn.
+//
+// The rules of the design:
+// - a tool is registered only when the permission gate is in place, so no
+//   build can put a connector tool in front of the model before the rules of
+//   the specification are enforced,
+// - a connector is connected when it is needed, not when the worker starts,
+// - the list of the tools is cached, and its fingerprint is compared on every
+//   fetch: a list that changed leaves every tool of that connector disabled
+//   until the user approves the new one,
+// - the approval of a list is what makes a tool callable; a connector that
+//   was never approved offers no tools at all,
+// - the answer the permission authority asks about a tool is "read" only for
+//   a remote tool the user marked "reads only" by hand.
+
+import { CONNECTORS_KEY, readConnectors, updateConnector } from './store.js';
+import { endpointHash, prefsForTools } from './model.js';
+import { createClient, LIST_MAX_AGE_MS } from './mcp-client.js';
+import { connectorGateReady } from '../permissions/policy.js';
+import { fingerprintTools, hashText, pinRevisionOf } from './fingerprint.js';
+import {
+  CONNECTOR_TOOL_BUDGET,
+  ToolBridge,
+  aliasFor,
+  asText,
+  cleanDescription,
+  cleanSchema,
+  cleanToolName,
+  scrubConnectorText,
+} from './tool-bridge.js';
+import { connectorPromptBlock } from '../agent/prompt.js';
+
+/** The prefix of the name a connector tool is called by. */
+const TOOL_PREFIX = 'mcp__';
+
+/** The name of the switch that makes a connector ask before every call. */
+const ASK_EVERY_CALL = 'askEveryCall';
+
+/**
+ * The registry of the connectors.
+ *
+ * It is built with `createConnectorRegistry`; the class is exported so a test
+ * can hold one of its own.
+ */
+export class ConnectorRegistry {
+  constructor({ fetch: fetchImpl, now = () => Date.now(), gate = connectorGateReady, listMaxAgeMs = LIST_MAX_AGE_MS } = {}) {
+    this.fetch = fetchImpl;
+    this.now = now;
+    this.gate = gate;
+    this.listMaxAgeMs = listMaxAgeMs;
+    /** The connectors, by their id. */
+    this.entries = new Map();
+    /** The secrets each client was built with, so a call is scrubbed with the ones it used. */
+    this.secretsByClient = new WeakMap();
+    /** The bridge between the tools and the executor. */
+    this.bridge = new ToolBridge({ registry: this });
+    /** The revision of the store the table was built from. */
+    this.revision = 0;
+    /** The connectors of the table, in the order the model sees them. */
+    this.built = [];
+    /** The ids the user attached to the chat of this task. */
+    this.attached = [];
+    /** The names of the built-in tools, so a connector never takes one of them. */
+    this.takenNames = [];
+  }
+
+  /**
+   * Reads the connectors from the store and builds the table of the tools.
+   *
+   * The list of the tools of every switched-on connector is fetched again when
+   * it is older than a minute, and the fingerprint is compared: a list that
+   * changed leaves the tools of that connector disabled until the user
+   * approves the new one. A connector that cannot be reached is remembered
+   * with its error; it never stops a task.
+   */
+  async refresh({ attached = [], takenNames = null, force = false } = {}) {
+    this.attached = Array.isArray(attached) ? attached.filter((id) => typeof id === 'string') : [];
+    if (Array.isArray(takenNames)) this.takenNames = takenNames;
+    const { revision, items } = await readConnectors();
+    this.revision = revision;
+    const flags = await this.readFlags();
+    const seen = new Set();
+    await Promise.all(items.map(async (item) => {
+      seen.add(item.id);
+      await this.loadEntry(item, flags, force);
+    }));
+    for (const [id, entry] of [...this.entries]) {
+      if (seen.has(id)) continue;
+      await this.closeEntry(entry);
+      this.entries.delete(id);
+    }
+    this.build();
+    return this.state();
+  }
+
+  /**
+   * One connector of the store, as the registry holds it.
+   *
+   * The client of a connector is built when it is first needed and kept until
+   * the connector is switched off or its destination changes.
+   */
+  async loadEntry(item, flags, force) {
+    let entry = this.entries.get(item.id);
+    if (!entry) {
+      entry = {
+        id: item.id,
+        client: null,
+        signature: '',
+        list: [],
+        listFingerprint: '',
+        listedAt: 0,
+        approved: false,
+        reviewId: '',
+        status: 'idle',
+        error: '',
+        lastUsedAt: 0,
+        number: 0,
+        tools: [],
+        skipped: [],
+        baseSkipped: [],
+      };
+      this.entries.set(item.id, entry);
+    }
+    entry.name = item.name;
+    entry.kind = item.kind;
+    entry.slug = item.slug;
+    entry.enabled = item.enabled === true;
+    entry.askEveryCall = flags[item.id] === true;
+    entry.endpointHash = await endpointHash(item);
+    entry.pinRevision = await pinRevisionOf(item.pinned);
+    entry.destination = destinationOf(item);
+    entry.pinned = item.pinned;
+    entry.toolPrefs = item.toolPrefs;
+
+    if (!entry.enabled) {
+      // The connector is off: its session is closed and its tools are gone.
+      await this.closeEntry(entry);
+      entry.list = [];
+      entry.listFingerprint = '';
+      entry.approved = false;
+      entry.reviewId = '';
+      entry.status = 'off';
+      entry.tools = [];
+      entry.skipped = [];
+      entry.baseSkipped = [];
+      return entry;
+    }
+
+    const signature = clientSignature(item, entry.endpointHash);
+    if (!entry.client || entry.signature !== signature) {
+      await this.closeEntry(entry);
+      entry.client = this.createClient(item);
+      entry.signature = signature;
+      this.secretsByClient.set(entry.client, secretsOf(item));
+    }
+
+    const stale = force || !entry.listedAt || (this.now() - entry.listedAt > this.listMaxAgeMs);
+    if (stale) {
+      try {
+        const list = await entry.client.listTools();
+        entry.list = Array.isArray(list) ? list : [];
+        entry.listFingerprint = await fingerprintTools(entry.list);
+        entry.listedAt = this.now();
+        entry.status = 'ready';
+        entry.error = '';
+      } catch (error) {
+        entry.list = [];
+        entry.listFingerprint = '';
+        entry.status = 'error';
+        entry.error = String(error?.message ?? 'The connector could not be reached.');
+      }
+    }
+
+    // The approval is what makes a tool callable: the list the user approved
+    // has to be the list the server shows now.
+    entry.approved = Boolean(entry.listFingerprint) && entry.pinned?.fingerprint === entry.listFingerprint;
+    if (entry.approved) {
+      entry.status = 'ready';
+      entry.reviewId = '';
+    } else if (entry.list.length) {
+      entry.status = 'review';
+      entry.reviewId = await this.issueReviewId(entry);
+    }
+    this.buildEntryTools(entry);
+    return entry;
+  }
+
+  /** The client of a connector, built with the key it has now. */
+  createClient(item) {
+    const entry = this.entries.get(item.id);
+    return createClient({
+      url: item.remote?.url ?? '',
+      auth: item.auth ?? {},
+      fetch: this.fetch,
+      onToolsChanged: ({ tools }) => {
+        // The server says its list changed: every tool of this connector is
+        // disabled until the user approves the new list.
+        void this.handleToolsChanged(entry, tools);
+      },
+    });
+  }
+
+  /** The list of a connector changed under the registry. */
+  async handleToolsChanged(entry, tools) {
+    if (!entry) return;
+    const fingerprint = await fingerprintTools(Array.isArray(tools) ? tools : []);
+    if (fingerprint === entry.listFingerprint) return;
+    entry.list = Array.isArray(tools) ? tools : [];
+    entry.listFingerprint = fingerprint;
+    entry.listedAt = this.now();
+    entry.approved = false;
+    entry.status = 'review';
+    entry.reviewId = await this.issueReviewId(entry);
+    this.buildEntryTools(entry);
+    this.build();
+  }
+
+  /**
+   * The tools of one connector, as the model and the executor see them.
+   *
+   * A tool the user did not enable is not in the table, and a tool without a
+   * usable name or without a usable schema is left out and reported as
+   * skipped.
+   */
+  buildEntryTools(entry) {
+    const tools = [];
+    const skipped = [];
+    const maxName = Math.max(0, 64 - TOOL_PREFIX.length - String(entry.slug ?? '').length - 2);
+    const names = (entry.list ?? []).map((tool) => asText(tool?.name));
+    const prefs = prefsForTools(entry.toolPrefs, names, entry.listFingerprint);
+    (entry.list ?? []).forEach((raw, index) => {
+      const protocolName = asText(raw?.name);
+      const modelName = cleanToolName(protocolName, maxName);
+      if (!modelName) {
+        skipped.push({ name: protocolName, reason: 'unusable-name' });
+        return;
+      }
+      const schema = cleanSchema(raw?.inputSchema);
+      if (!schema) {
+        skipped.push({ name: modelName, reason: 'unusable-schema' });
+        return;
+      }
+      const choice = prefs[protocolName] ?? entry.pinned?.tools?.[protocolName] ?? null;
+      tools.push({
+        connectorId: entry.id,
+        connectorNumber: entry.number,
+        protocolName,
+        modelName,
+        alias: aliasFor(entry.slug, modelName),
+        // The text of the server is scrubbed of the secrets of its own
+        // connector before the model reads it.
+        description: scrubConnectorText(cleanDescription(raw?.description), this.secretsByClient.get(entry.client) ?? []),
+        parameters: schema.schema,
+        simplified: schema.simplified,
+        access: choice?.access === 'read' ? 'read' : 'write',
+        enabled: choice ? choice.enabled === true : false,
+        number: index + 1,
+        eligible: false,
+        inTable: false,
+      });
+    });
+    entry.tools = tools;
+    entry.baseSkipped = skipped;
+  }
+
+  /** The table of the tools, in the order the model sees them. */
+  build() {
+    const order = this.orderedConnectors();
+    // Nothing of a connector is registered before the permission gate is in
+    // place: a build without it may not put a connector tool in front of the
+    // model.
+    const connectors = this.gate() === true ? order.map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      kind: entry.kind,
+      number: entry.number,
+      active: entry.enabled,
+      approved: entry.approved,
+      pinRevision: entry.pinRevision,
+      endpointHash: entry.endpointHash,
+      tools: entry.tools,
+      skipped: entry.skipped,
+    })) : [];
+    this.built = connectors;
+    this.bridge.build(connectors, { takenNames: this.takenNames });
+    // The tools the bridge left out are reported as skipped, so the page of
+    // the connector can say which ones were not offered and why.
+    for (const entry of this.entries.values()) {
+      // The number of the connector is the one the model sees, so the labels
+      // of the frames of a result name the same connector.
+      for (const tool of entry.tools) tool.connectorNumber = entry.number;
+      const dropped = this.bridge.dropped.filter((one) => one.connectorId === entry.id);
+      entry.skipped = [...(entry.baseSkipped ?? []), ...dropped.map((one) => ({ name: one.name, reason: one.reason }))];
+    }
+    return this.bridge;
+  }
+
+  /**
+   * The connectors in the order of the model: the ones the user attached for
+   * this task first, then the others by their most recent use.
+   */
+  orderedConnectors() {
+    const list = [...this.entries.values()];
+    const attached = new Set(this.attached);
+    const first = list.filter((entry) => attached.has(entry.id));
+    const rest = list
+      .filter((entry) => !attached.has(entry.id))
+      .sort((left, right) => right.lastUsedAt - left.lastUsedAt);
+    const order = [...first, ...rest];
+    order.forEach((entry, index) => {
+      entry.number = index + 1;
+    });
+    return order;
+  }
+
+  /** The state of the connectors, for the pages that show them. */
+  state() {
+    return {
+      revision: this.revision,
+      budget: CONNECTOR_TOOL_BUDGET,
+      tools: this.bridge.definitions.length,
+      connectors: [...this.entries.values()].map((entry) => ({
+        id: entry.id,
+        name: entry.name,
+        kind: entry.kind,
+        enabled: entry.enabled,
+        status: entry.status,
+        error: entry.error,
+        number: entry.number,
+        approved: entry.approved,
+        fingerprint: entry.listFingerprint,
+        reviewId: entry.reviewId,
+        askEveryCall: entry.askEveryCall,
+        tools: entry.tools.map((tool) => ({
+          name: tool.modelName,
+          alias: tool.alias,
+          description: tool.description,
+          access: tool.access,
+          enabled: tool.enabled,
+          eligible: tool.eligible === true,
+          inTable: tool.inTable === true,
+        })),
+        skipped: entry.skipped,
+      })),
+    };
+  }
+
+  /**
+   * What the model sees of the connectors: the tools of the table, the block
+   * of the prompt, and the key the model session is bound to.
+   *
+   * The key covers the ids of the connectors, their names, their pins and the
+   * choices of the user for their tools, so a change of any of them builds a
+   * new session at the next turn.
+   */
+  sessionState() {
+    const connectors = this.built;
+    const key = JSON.stringify([
+      connectors.map((connector) => [
+        connector.id,
+        connector.name,
+        connector.pinRevision,
+        connector.endpointHash,
+        connector.tools.map((tool) => [tool.alias, tool.access, tool.enabled === true, tool.inTable === true]),
+      ]),
+      this.attached,
+    ]);
+    return {
+      key,
+      tools: this.bridge.definitions,
+      prompt: connectorPromptBlock(connectors, this.attached),
+      connectors,
+    };
+  }
+
+  /** The definitions the model sees: the tools of the budget and the meta-tools. */
+  definitions() {
+    return this.bridge.definitions;
+  }
+
+  /** The names the executor accepts from the model. */
+  allowedNames() {
+    const names = new Set(this.bridge.tools.filter((tool) => tool.inTable).map((tool) => tool.alias));
+    if (this.bridge.hasConnectors) {
+      names.add('connector_tools');
+      names.add('connector_call');
+    }
+    return names;
+  }
+
+  /** The handler of a name of the connector layer, or nothing. */
+  handlerFor(name) {
+    return this.bridge.handlerFor(name);
+  }
+
+  /**
+   * The answer about a tool, for the permission authority.
+   *
+   * A tool is a read only when it is pinned, when the user marked it "reads
+   * only" by hand, when the connector does not ask before every call, and
+   * when it is a remote one. The hint of the server is never enough.
+   */
+  lookup({ action, args, connector, tool, connectorRef } = {}) {
+    const entry = this.findEntry(connector, connectorRef);
+    if (!entry) return { access: 'write', pinned: false, userMarked: false, askEveryCall: true };
+    const wanted = asText(connector?.tool) || asText(tool);
+    const found = (entry.tools ?? []).find((one) => one.protocolName === wanted || one.modelName === wanted);
+    if (!found) return { access: 'write', pinned: false, userMarked: false, askEveryCall: true };
+    const pinned = entry.approved === true && found.enabled === true;
+    const userMarked = found.access === 'read';
+    const askEveryCall = entry.askEveryCall === true;
+    const remote = entry.kind !== 'local';
+    return {
+      access: remote && pinned && userMarked && !askEveryCall ? 'read' : 'write',
+      pinned,
+      userMarked,
+      askEveryCall,
+    };
+  }
+
+  /** The connector of a snapshot or of a name the model gave. */
+  findEntry(connector, connectorRef) {
+    const id = asText(connector?.id);
+    if (id && this.entries.has(id)) return this.entries.get(id);
+    return this.findEntryByRef(asText(connectorRef));
+  }
+
+  /** The connector of an id or of a name. */
+  findEntryByRef(ref) {
+    const wanted = asText(ref);
+    if (!wanted) return null;
+    const lower = wanted.toLowerCase();
+    for (const entry of this.entries.values()) {
+      if (entry.id === wanted) return entry;
+    }
+    for (const entry of this.entries.values()) {
+      if (String(entry.name ?? '').toLowerCase() === lower) return entry;
+    }
+    return null;
+  }
+
+  /**
+   * The snapshot of a connector as it is now: its id, its destination, the
+   * revision of its pin and the tool of the call.
+   *
+   * The destination carries no key: only the origin and the path of a web
+   * address, and the program of a local one. A connector that was switched
+   * off has no snapshot, so a call to it is refused.
+   */
+  async snapshotFor(connectorId, toolName = '') {
+    const { items } = await readConnectors();
+    const item = items.find((one) => one.id === connectorId);
+    if (!item) return null;
+    if (item.enabled !== true) throw new Error('This connector is off.');
+    return {
+      id: item.id,
+      endpointHash: await endpointHash(item),
+      pinRevision: await pinRevisionOf(item.pinned),
+      tool: asText(toolName),
+      name: item.name,
+      kind: item.kind,
+      destination: destinationOf(item),
+    };
+  }
+
+  /**
+   * The call of one tool of a connector. The connector has to be on, and the
+   * result comes back with the secrets of the client that made the call, so
+   * a key that was rotated while the call ran is still taken out of it.
+   */
+  async callTool(connectorId, toolName, args, { signal } = {}) {
+    const { items } = await readConnectors();
+    const item = items.find((one) => one.id === connectorId);
+    if (!item) throw new Error('This connector is gone.');
+    if (item.enabled !== true) throw new Error('This connector is off.');
+    const entry = this.entries.get(connectorId);
+    if (!entry) throw new Error('This connector is gone.');
+    if (!entry.client) throw new Error('This connector is not connected.');
+    entry.lastUsedAt = this.now();
+    const secrets = this.secretsByClient.get(entry.client) ?? [];
+    try {
+      const result = await entry.client.callTool(toolName, args ?? {}, { signal });
+      return { result, secrets };
+    } catch (error) {
+      // The text of the error is scrubbed as well: a server may put the key of
+      // the connector into the message it refuses a call with.
+      const scrubbed = new Error(scrubConnectorText(String(error?.message ?? 'The connector could not be reached.'), secrets));
+      if (error?.code) scrubbed.code = error.code;
+      if (error?.outcome) scrubbed.outcome = error.outcome;
+      throw scrubbed;
+    }
+  }
+
+  /**
+   * The approval of the tool list of a connector.
+   *
+   * The list that is approved is the list the worker holds now, and a review
+   * id that the worker gave for that list has to come back with it: a list
+   * that changed in the meantime is not approved. The approval is written to
+   * the store, and only then the client is told that the calls may go on.
+   */
+  async approveList(connectorId, reviewId = null, choices = null) {
+    const entry = this.entries.get(connectorId);
+    if (!entry) throw new Error('This connector is gone.');
+    if (!entry.list.length) throw new Error('This connector has no tool list to approve.');
+    if (entry.reviewId && reviewId !== entry.reviewId) {
+      throw new Error('The tool list changed since it was shown; look at it again.');
+    }
+    const { revision, items } = await readConnectors();
+    const item = items.find((one) => one.id === connectorId);
+    if (!item) throw new Error('This connector is gone.');
+    const names = entry.list.map((tool) => asText(tool?.name));
+    const prefs = prefsForTools(item.toolPrefs, names, entry.listFingerprint);
+    const pinned = {};
+    const toolPrefs = {};
+    for (const name of names) {
+      const choice = choices?.[name] ?? prefs[name] ?? null;
+      const enabled = choice ? choice.enabled === true : true;
+      const access = choice?.access === 'read' ? 'read' : 'write';
+      pinned[name] = { enabled, access };
+      toolPrefs[name] = { enabled, access, reference: entry.listFingerprint };
+    }
+    await updateConnector(connectorId, {
+      pinned: { fingerprint: entry.listFingerprint, approvedAt: this.now(), tools: pinned },
+      toolPrefs,
+    }, { revision });
+    // The list is approved now, so the calls may go on.
+    entry.client?.acknowledgeToolsChange?.();
+    entry.approved = true;
+    entry.reviewId = '';
+    entry.status = 'ready';
+    await this.refresh({ attached: this.attached });
+    return this.state();
+  }
+
+  /**
+   * The id of the review of a list. It is bound to the connector, its
+   * destination, the fingerprint of the list that is shown and the revision of
+   * the store, and it is used once.
+   */
+  async issueReviewId(entry) {
+    const text = [entry.id, entry.endpointHash, entry.listFingerprint, String(this.revision)].join('|');
+    return `rv_${(await hashText(text)).slice(7, 31)}`;
+  }
+
+  /** The switch that makes a connector ask before every call. */
+  async readFlags() {
+    const flags = {};
+    try {
+      const stored = await chrome.storage.local.get(CONNECTORS_KEY);
+      const items = stored?.[CONNECTORS_KEY]?.items;
+      if (!Array.isArray(items)) return flags;
+      for (const item of items) {
+        if (!item || typeof item.id !== 'string') continue;
+        if (item[ASK_EVERY_CALL] === true) flags[item.id] = true;
+      }
+    } catch {
+      // The store cannot be read here: the connectors then ask every call.
+      for (const entry of this.entries.values()) flags[entry.id] = true;
+    }
+    return flags;
+  }
+
+  /** Closes the client of a connector and lets go of it. */
+  async closeEntry(entry) {
+    const client = entry.client;
+    entry.client = null;
+    entry.signature = '';
+    if (!client) return;
+    try {
+      await client.close();
+    } catch {
+      // The server may be gone; the client is closed here either way.
+    }
+  }
+
+  /** Closes every client of the registry. */
+  async close() {
+    for (const entry of [...this.entries.values()]) {
+      await this.closeEntry(entry);
+    }
+  }
+}
+
+/** The registry of the connectors of the worker. */
+export function createConnectorRegistry(options = {}) {
+  return new ConnectorRegistry(options);
+}
+
+/**
+ * What makes a client of a connector different from the one before it: the
+ * destination and the sign-in. A new one of either needs a new client.
+ */
+function clientSignature(item, endpointHash) {
+  const auth = item.auth ?? {};
+  return [
+    endpointHash,
+    String(auth.type ?? 'none'),
+    String(auth.token ?? ''),
+    JSON.stringify(auth.headers ?? {}),
+    JSON.stringify(auth.env ?? {}),
+  ].join('|');
+}
+
+/**
+ * The destination of a connector as a card may show it: the origin and the
+ * path of a web address, never its query or its fragment, and the program of
+ * a local one, never its arguments. An address the user called a secret shows
+ * its origin only.
+ */
+export function destinationOf(item) {
+  if (item?.kind === 'local') {
+    // The store build has no local connector, so it shows no program.
+    return [
+      // @store-strip-start
+      String(item.local?.command ?? ''),
+      // @store-strip-end
+      '',
+    ][0];
+  }
+  const url = item?.remote?.url ? safeUrl(item.remote.url) : null;
+  if (!url) return '';
+  if (item?.remote?.secretAddress === true) return url.origin;
+  return `${url.origin}${url.pathname}`;
+}
+
+/** The secrets of a connector: the key, the headers and the query. */
+export function secretsOf(item) {
+  const secrets = [];
+  const auth = item?.auth ?? {};
+  if (typeof auth.token === 'string' && auth.token.trim()) secrets.push(auth.token.trim());
+  for (const value of Object.values(auth.headers ?? {})) {
+    if (typeof value === 'string' && value) secrets.push(value);
+  }
+  for (const value of Object.values(auth.env ?? {})) {
+    if (typeof value === 'string' && value) secrets.push(value);
+  }
+  try {
+    const url = new URL(String(item?.remote?.url ?? ''));
+    for (const value of url.searchParams.values()) {
+      if (value) secrets.push(value);
+    }
+  } catch {
+    // an address that cannot be read has no query to take out
+  }
+  return secrets;
+}
+
+/** A web address as a URL, or nothing when it cannot be read. */
+function safeUrl(raw) {
+  try {
+    return new URL(String(raw));
+  } catch {
+    return null;
+  }
+}

@@ -68,10 +68,15 @@ const DEFINITIONS = [
   { name: 'done', description: 'Finish the task and give the user the final report in Markdown, written in the reply language your instructions set.', parameters: obj({ report: str('Final report: what was done and every piece of information collected, with source links'), success: { type: 'boolean', description: 'Whether the task was fully completed' } }, ['report', 'success']) },
 ];
 
-export function toolDefinitions({ vision, allowJavascript }) {
-  return DEFINITIONS
+export function toolDefinitions({ vision, allowJavascript }, { connectorTools = [] } = {}) {
+  const base = DEFINITIONS
     .filter((t) => (vision || !t.vision) && (allowJavascript || !t.javascript))
     .map(({ name, description, parameters }) => ({ name, description, parameters }));
+  // The tools of the connectors come after the built-in ones: the registry
+  // builds them, and it leaves out every name that would clash with one of
+  // the built-in tools.
+  const extra = Array.isArray(connectorTools) ? connectorTools : [];
+  return [...base, ...extra];
 }
 
 /** Formats a page snapshot as the text observation the model reads. */
@@ -100,6 +105,7 @@ export function createToolExecutor(rawBrowser, {
   allowed = null,
   access = null,
   getProject = () => null,
+  connectors = null,
   toolTimeoutMs = DEFAULT_TOOL_TIMEOUT_MS,
   approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS,
 } = {}) {
@@ -196,6 +202,10 @@ export function createToolExecutor(rawBrowser, {
    * A connector call carries the connector it would reach, so the permit is
    * bound to that server, its destination, the revision of its pin, the name
    * of the tool and the arguments of the call.
+   *
+   * The check of the grant may be given another operation: the connector is
+   * read again at the moment of the dispatch, and a connector that changed
+   * while the card was open must not keep its permit.
    */
   const approve = async ({ action, args, tabId = null, target = null, describe = null, connector = null }, ctx) => {
     if (!authority) throw new Error('This session has no access authority, so nothing was allowed.');
@@ -246,7 +256,7 @@ export function createToolExecutor(rawBrowser, {
     const permit = answer.permit;
     // The grant is asked again every time the browser is about to change
     // something: a mode change, a stop, a timeout or the end of the run withdraws it.
-    const granted = () => {
+    const granted = (freshOperation = null) => {
       if (ctx.browser.workingTabLost?.()) throw new WorkingTabClosedError();
       if (ctx.signal?.aborted) throw makeExecutionAbortError(ctx);
       // A connector call spends its permit: the check and the withdrawal
@@ -256,10 +266,13 @@ export function createToolExecutor(rawBrowser, {
       // A connector permit is spent: a second send under it needs a new
       // approval, so a later check of the same call is refused.
       if (spent) throw new Error('This connector call was already allowed once, and sending it again needs a new approval.');
-      if (!authority.grantValid(permit, operation)) throw new Error('The approval for this action is no longer valid.');
+      // The operation of the dispatch is the one the caller gives, when it
+      // read something again after the question was answered.
+      const op = freshOperation ?? operation;
+      if (!authority.grantValid(permit, op)) throw new Error('The approval for this action is no longer valid.');
       if (oneCall) {
         const taken = typeof authority.consumePermit === 'function'
-          ? authority.consumePermit(permit, operation)
+          ? authority.consumePermit(permit, op)
           : { ok: false, reason: 'no-consume' };
         if (taken?.ok !== true) throw new Error('The approval for this action is no longer valid.');
         // Marked spent only after the permit was really taken, so a refused
@@ -912,8 +925,20 @@ export function createToolExecutor(rawBrowser, {
       };
     }
     // Only tools offered in this session run, even when restored history asks for another.
-    const handler = !allowed || allowed.has(name) ? handlers[name] : null;
-    if (!handler) return { output: `Unknown tool "${name}".`, isError: true };
+    // The set may be a function, so a connector that was switched on or off
+    // while the task runs is seen at the next call.
+    const offered = typeof allowed === 'function' ? allowed() : allowed;
+    const connectorHandler = typeof connectors?.handlerFor === 'function' ? connectors.handlerFor(name) : null;
+    const handler = !offered || offered.has(name) ? (handlers[name] ?? connectorHandler) : null;
+    if (!handler) {
+      if (isConnectorToolName(name)) {
+        return {
+          output: `Error: This connector changed: "${name}" is not one of the tools of this task any more.`,
+          isError: true,
+        };
+      }
+      return { output: `Unknown tool "${name}".`, isError: true };
+    }
     const brief = !full && name !== 'read_page';
     if (rawBrowser.workingTabLost?.()) throw new WorkingTabClosedError();
 
@@ -961,7 +986,9 @@ export function createToolExecutor(rawBrowser, {
       throwIfStopped(signal);
       ctx.startTimer();
       ctx.at = brief ? await where(ctx) : null;
-      const result = await raceHandlerWithAbort(() => handler(args ?? {}, ctx), ctx);
+      // The handler of a connector gets the gate of the session, so a call of
+      // a server can never run without the permission it needs.
+      const result = await raceHandlerWithAbort(() => handler(args ?? {}, ctx, approve), ctx);
       const out = typeof result === 'string' ? { output: result } : result;
       const notes = ctx.notes ? notebook?.format() : '';
       const output = [quoteNotebookHeader(out.output ?? ''), notes].filter(Boolean).join('\n\n');
