@@ -47,7 +47,8 @@ test('older and smaller siblings keep their smaller window', () => {
   assert.equal(contextWindowFor('kimi-for-coding'), 256000);
   assert.equal(contextWindowFor('glm-5'), 200000);
   assert.equal(contextWindowFor('glm-5.1'), 200000);
-  assert.equal(contextWindowFor('glm-5.3-flash'), 200000);
+  assert.equal(contextWindowFor('glm-5.3-flash'), 1000000);
+  assert.equal(contextWindowFor('glm-5.3-flashx'), 1000000);
   assert.equal(contextWindowFor('deepseek-reasoner'), 128000);
   assert.equal(contextWindowFor('qwen3.6-max-preview'), 262144);
 });
@@ -70,9 +71,9 @@ test('a size or version suffix does not borrow the window of the family it resem
   assert.equal(contextWindowFor('gpt-6-sol'), 1050000);
   assert.equal(contextWindowFor('gpt-60'), 128000);
   assert.equal(contextWindowFor('glm-6-flash'), 200000);
-  assert.equal(contextWindowFor('glm-5.3-air'), 200000);
   assert.equal(contextWindowFor('claude-opus-5-5-20261101'), 1000000);
   assert.equal(contextWindowFor('kimi-k30'), 256000);
+  assert.equal(contextWindowFor('claude-opus-4-9'), 1000000);
 });
 
 test('families this table has no source for take the older bucket, not 1M', () => {

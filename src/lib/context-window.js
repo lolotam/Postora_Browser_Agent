@@ -20,7 +20,7 @@ const RULES = [
   // Anthropic: the 5 family (Opus, Sonnet, Haiku, Fable, Mythos) and Opus and
   // Sonnet 4.6 onward have a 1M window on the API; older 4.x models keep 200k.
   [/^claude-(?:opus|sonnet|haiku|fable|mythos)-5(?!\d)/i, 1000000],
-  [/^claude-(?:opus|sonnet)-4[-.][6-8](?!\d)/i, 1000000],
+  [/^claude-(?:opus|sonnet)-4[-.][6-9](?!\d)/i, 1000000],
   [/^claude-(opus|sonnet|haiku|fable|mythos)/i, 200000],
   [/^gemini/i, 1000000],
   // xAI: Grok 4.3 lists 1M, Grok 4.4 to 4.9 list 500k, older Grok 3 and 4 256k.
@@ -30,8 +30,7 @@ const RULES = [
   // Moonshot: Kimi K3 is 1M; K2 and the coding endpoint stay at 256k.
   [/^kimi-k3(?!\d)/i, 1048576],
   [/^kimi-/i, 256000],
-  // Z.ai: GLM-5.2 to 5.9 are 1M, except the small Flash and Air variants.
-  [/^glm-\S*-(?:flash|air)/i, 200000],
+  // Z.ai: GLM-5.2 to 5.9 are 1M, Flash and FlashX included; earlier GLM is 200k.
   [/^glm-5[-.][2-9](?!\d)/i, 1000000],
   [/^glm/i, 200000],
   [/^minimax/i, 1000000],
