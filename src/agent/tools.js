@@ -256,11 +256,13 @@ export function createToolExecutor(rawBrowser, {
       if (spent) return;
       if (!authority.grantValid(permit, operation)) throw new Error('The approval for this action is no longer valid.');
       if (oneCall) {
-        spent = true;
         const taken = typeof authority.consumePermit === 'function'
           ? authority.consumePermit(permit, operation)
           : { ok: false, reason: 'no-consume' };
         if (taken?.ok !== true) throw new Error('The approval for this action is no longer valid.');
+        // Marked spent only after the permit was really taken, so a refused
+        // spend can never make a later check pass.
+        spent = true;
       }
     };
     const guard = async () => {

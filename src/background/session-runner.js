@@ -154,8 +154,10 @@ function safeLabel(label) {
  * the card is asked for, so a card never cuts what the user approves.
  */
 function publicExecDetail(action, args, target = null, connector = null) {
-  if (connector && typeof connector === 'object' && isConnectorCall(action)) {
-    return publicConnectorDetail(connector, args);
+  // A connector call always shows what it would send, even when the
+  // connector it names is missing: the card is never empty.
+  if (isConnectorCall(action)) {
+    return publicConnectorDetail(connector && typeof connector === 'object' ? connector : {}, args, action);
   }
   if (action === 'run_terminal' || action === 'project_run') {
     return Object.freeze({
@@ -208,11 +210,11 @@ function publicExecDetail(action, args, target = null, connector = null) {
  * the destination and the short id of it. Everything the server wrote is in
  * the text rows of the card and nowhere else.
  */
-function publicConnectorDetail(connector, args) {
+function publicConnectorDetail(connector, args, action = '') {
   const name = typeof connector?.name === 'string' ? connector.name : '';
   const kind = connector?.kind === 'local' ? 'local' : 'remote';
   const destination = typeof connector?.destination === 'string' ? connector.destination : '';
-  const tool = typeof connector?.tool === 'string' ? connector.tool : '';
+  const tool = typeof connector?.tool === 'string' && connector.tool ? connector.tool : String(action ?? '');
   const shortId = shortConnectorId(connector?.id);
   return Object.freeze({
     connectorName: name,

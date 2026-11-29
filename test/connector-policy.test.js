@@ -623,3 +623,9 @@ test('the fast layer never reaches a connector', async () => {
     assert.match(out.output, /fast layer/i, `${name} has no clear reason`);
   }
 });
+
+test('a connector call without a connector still shows its tool and arguments', () => {
+  const detail = shown({ action: 'mcp__acme_1a2b__search', args: { q: 'weather' }, connector: null }).execDetail;
+  assert.equal(detail.tool, 'mcp__acme_1a2b__search');
+  assert.match(detail.args, /weather/);
+});
