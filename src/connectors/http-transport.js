@@ -1,0 +1,453 @@
+// The Streamable HTTP transport of an MCP server.
+//
+// One endpoint takes the JSON-RPC messages as POST requests and answers with
+// a JSON body or with an event stream. This module owns the parts of the
+// wire that are not the protocol: the rules of the address, the headers the
+// user may set by hand, the redirect that never carries a credential, the
+// size and the time limits of a reply, and the session id.
+//
+// The rules come from the design of the connectors:
+// - the address is https, or http on the computer itself, and it carries
+//   neither a name and a password nor a # part,
+// - a request that carries a credential or a payload is never redirected, and
+//   a credential never leaves the origin and the path it belongs to,
+// - a reply over 2 MB is stopped,
+// - an error never carries a secret.
+
+import { readSse } from '../lib/sse.js';
+import { requestJson } from '../lib/json.js';
+import { AUTH_TYPES } from './model.js';
+
+/** The largest reply the client reads. A bigger one is stopped. */
+export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+/** How many redirects a request without a credential may follow. */
+export const MAX_REDIRECTS = 3;
+
+/** The hosts the address may be plain http on: the computer itself. */
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** The characters a header name may hold. */
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * The headers the extension sets itself, and the ones a user may never set.
+ * Host, Content-Length and Cookie are refused by the design, and the rest
+ * are the headers that would change what the request is.
+ */
+const RESERVED_HEADERS = new Set([
+  'host',
+  'content-length',
+  'cookie',
+  'content-type',
+  'accept',
+  'authorization',
+  'mcp-session-id',
+  'mcp-protocol-version',
+]);
+
+/** A failure the caller can act on. Its message never holds a secret. */
+export class McpError extends Error {
+  constructor(message, { code = 'error', outcome = '' } = {}) {
+    super(message);
+    this.name = 'McpError';
+    this.code = code;
+    if (outcome) this.outcome = outcome;
+  }
+}
+
+/**
+ * The address of a connector, checked against the rules of the design. The
+ * address is returned as a URL; an address that breaks a rule is refused with
+ * a code the panel can explain.
+ */
+export function validateConnectorUrl(raw) {
+  let url;
+  try {
+    url = new URL(String(raw ?? '').trim());
+  } catch {
+    throw new McpError('This connector address is not a valid URL.', { code: 'invalid-url' });
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname.toLowerCase()))) {
+    throw new McpError('A connector address must use https, or http on the computer itself.', { code: 'invalid-url' });
+  }
+  if (url.username || url.password) {
+    throw new McpError('A connector address cannot carry a name and a password.', { code: 'invalid-url' });
+  }
+  if (url.hash) {
+    throw new McpError('A connector address cannot carry a # part.', { code: 'invalid-url' });
+  }
+  return url;
+}
+
+/**
+ * One header the user set by hand, checked against the rules of the design:
+ * a real header name, no line break and no other control character in the
+ * value, and none of the headers the extension sets itself.
+ */
+export function validateHeader(name, value) {
+  const key = String(name ?? '').trim();
+  if (!HEADER_NAME.test(key)) {
+    throw new McpError(`The header name "${key}" is not a usable header name.`, { code: 'invalid-header' });
+  }
+  const lower = key.toLowerCase();
+  if (RESERVED_HEADERS.has(lower) || lower.startsWith('sec-') || lower.startsWith('proxy-')) {
+    throw new McpError(`The header "${key}" cannot be set by hand.`, { code: 'invalid-header' });
+  }
+  const text = String(value ?? '');
+  if (/[\r\n]/.test(text)) {
+    throw new McpError(`The header "${key}" cannot hold a line break.`, { code: 'invalid-header' });
+  }
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(text)) {
+    throw new McpError(`The header "${key}" cannot hold a control character.`, { code: 'invalid-header' });
+  }
+  return { name: key, value: text };
+}
+
+/**
+ * The credential of a connector: the headers it adds to every request, and
+ * the secret values that must never show up in a message. The oauth method
+ * has no token here yet; the sign-in task supplies it.
+ */
+function buildAuth(auth) {
+  const type = AUTH_TYPES.includes(auth?.type) ? auth.type : 'none';
+  const headers = [];
+  const secrets = [];
+  if (type === 'bearer') {
+    const token = typeof auth?.token === 'string' ? auth.token.trim() : '';
+    if (token) {
+      headers.push({ name: 'Authorization', value: `Bearer ${token}` });
+      secrets.push(token);
+    }
+  }
+  if (type === 'headers') {
+    for (const [name, value] of Object.entries(auth?.headers ?? {})) {
+      if (typeof value !== 'string') continue;
+      const header = validateHeader(name, value);
+      headers.push(header);
+      if (header.value) secrets.push(header.value);
+    }
+  }
+  return { type, headers, secrets };
+}
+
+/** The content type of a reply, in lower case. */
+function contentType(response) {
+  return (response.headers.get('content-type') ?? '').toLowerCase();
+}
+
+/** True for a reply that asks for another address. */
+function isRedirect(response) {
+  return (response.status >= 300 && response.status < 400) || response.type === 'opaqueredirect';
+}
+
+/** The failure of a reply that is not a good one. */
+function statusError(status, hadSession) {
+  if (status === 404 && hadSession) {
+    return new McpError('The session of this connector expired.', { code: 'session-expired' });
+  }
+  if (status === 401) return new McpError('The connector refused the key of this connector.', { code: 'unauthorized' });
+  if (status === 403) return new McpError('The connector refused the request.', { code: 'forbidden' });
+  return new McpError(`The connector answered with ${status}.`, { code: 'http' });
+}
+
+/** The failure of a request that never got a reply. */
+function requestFailure(error, signal) {
+  if (signal?.aborted) return new McpError('The call was cancelled.', { code: 'cancelled' });
+  if (error instanceof McpError) return error;
+  if (error?.name === 'AbortError') return new McpError('The connector did not answer in time.', { code: 'timeout' });
+  if (error?.name === 'StalledError') return new McpError('The connector did not answer in time.', { code: 'timeout' });
+  if (error?.name === 'StreamTooLargeError') return new McpError('The connector answered with too much.', { code: 'too-large' });
+  return new McpError('The connector could not be reached.', { code: 'network' });
+}
+
+/** One JSON-RPC message out of a text, or null when the text is not one. */
+function parseJsonRpc(text) {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The text of a reply, read in pieces so that a body over the limit is
+ * stopped before it is held in memory.
+ */
+async function readText(response, maxBytes) {
+  const body = response.body;
+  if (!body) return { text: '', bytes: 0 };
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new McpError(`The connector answered with more than ${maxBytes} bytes.`, { code: 'too-large' });
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return { text: text + decoder.decode(), bytes };
+  } finally {
+    reader.releaseLock?.();
+  }
+}
+
+/**
+ * The transport of one remote connector. It speaks the Streamable HTTP
+ * transport of the MCP specification and keeps the session the server gave.
+ */
+export class HttpTransport {
+  #url;
+  #auth;
+  #fetch;
+  #secrets;
+
+  /** The session the server gave. It goes with every later request. */
+  sessionId = '';
+
+  /** The protocol version the handshake agreed on. */
+  protocolVersion = '';
+
+  constructor({ url, auth, fetch: fetchImpl } = {}) {
+    this.#url = validateConnectorUrl(url);
+    this.#auth = buildAuth(auth);
+    this.#fetch = fetchImpl ?? globalThis.fetch;
+    this.#secrets = this.#auth.secrets;
+  }
+
+  /** The address as it may be shown: the origin and the path, without the query. */
+  get safeUrl() {
+    return `${this.#url.origin}${this.#url.pathname}`;
+  }
+
+  /** True when a request of this transport carries a credential. */
+  get hasCredential() {
+    return this.#auth.headers.length > 0 || Boolean(this.sessionId);
+  }
+
+  /**
+   * A text with the secrets of this connector taken out of it: the key, the
+   * values of the headers and the query of the address never survive. The
+   * address goes first, because the key may be part of the query.
+   */
+  scrub(text) {
+    let out = String(text ?? '');
+    if (this.#url.href) out = out.split(this.#url.href).join(this.safeUrl);
+    if (this.#url.search) out = out.split(this.#url.search).join('');
+    for (const secret of this.#secrets) {
+      if (secret.length >= 4) out = out.split(secret).join('[redacted]');
+    }
+    return out;
+  }
+
+  /** The headers of one request: the ones of the credential, the session and the version. */
+  #headers(extra = {}) {
+    const headers = { ...extra };
+    for (const { name, value } of this.#auth.headers) headers[name] = value;
+    if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
+    if (this.protocolVersion) headers['MCP-Protocol-Version'] = this.protocolVersion;
+    return headers;
+  }
+
+  /**
+   * One request to the server, with the timers that bound it. The `read`
+   * callback gets the reply and reads it; it tells the transport when the
+   * headers are in, so a stream may run longer than the quick limit.
+   */
+  async #send(method, { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect }, read) {
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    const overall = timeoutMs > 0
+      ? setTimeout(() => controller.abort(new McpError('The connector did not answer in time.', { code: 'timeout' })), timeoutMs)
+      : null;
+    const quick = nonStreamMs > 0
+      ? setTimeout(() => controller.abort(new McpError('The connector did not answer in time.', { code: 'timeout' })), nonStreamMs)
+      : null;
+    const hadSession = Boolean(this.sessionId);
+    try {
+      let response = await this.#fetch(this.#url, {
+        method,
+        headers,
+        body,
+        signal: controller.signal,
+        // The browser never follows the redirect on its own: the client looks
+        // at it, because a credential or a payload must never travel to
+        // another address.
+        redirect: 'manual',
+        credentials: 'omit',
+        cache: 'no-store',
+      });
+      response = await this.#redirects(response, { method, body, headers, controller, allowRedirect });
+      const given = response.headers.get('mcp-session-id');
+      if (given) this.sessionId = given;
+      return await read(response, {
+        signal: controller.signal,
+        hadSession,
+        headersSeen: () => {
+          if (quick) clearTimeout(quick);
+        },
+      });
+    } catch (error) {
+      throw requestFailure(error, signal);
+    } finally {
+      if (overall) clearTimeout(overall);
+      if (quick) clearTimeout(quick);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /**
+   * The redirects of one reply. A request that carries a credential or a
+   * payload is never redirected; a request without either may follow a
+   * redirect to the same origin, up to three times.
+   */
+  async #redirects(response, { method, body, headers, controller, allowRedirect }) {
+    let current = response;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      if (!isRedirect(current)) return current;
+      if (!allowRedirect) {
+        throw new McpError('The connector asked for a redirect, which is not followed when a credential or a payload is sent.', { code: 'redirect' });
+      }
+      if (current.type === 'opaqueredirect') {
+        throw new McpError('The connector asked for a redirect, and the browser does not let this client see where to.', { code: 'redirect' });
+      }
+      const location = current.headers.get('location');
+      if (!location) {
+        throw new McpError('The connector asked for a redirect without saying where to.', { code: 'redirect' });
+      }
+      let target;
+      try {
+        target = new URL(location, this.#url);
+      } catch {
+        throw new McpError('The connector asked for a redirect to an address that cannot be read.', { code: 'redirect' });
+      }
+      if (target.origin !== this.#url.origin) {
+        throw new McpError('The connector asked for a redirect to another site, which is not followed.', { code: 'redirect' });
+      }
+      if (hop === MAX_REDIRECTS) {
+        throw new McpError('The connector asked for too many redirects.', { code: 'redirect' });
+      }
+      current = await this.#fetch(target, {
+        method: current.status === 303 ? 'GET' : method,
+        headers,
+        body: current.status === 303 ? undefined : body,
+        signal: controller.signal,
+        redirect: 'manual',
+        credentials: 'omit',
+        cache: 'no-store',
+      });
+    }
+    return current;
+  }
+
+  /**
+   * Sends one JSON-RPC message and reads the answer. The answer is a JSON
+   * body or an event stream; both are read here. A notification has no id and
+   * the server answers it with 202 and no body.
+   */
+  async post(message, { signal, timeoutMs = 60_000, nonStreamMs = 0, idleMs = 60_000, maxBytes = MAX_RESPONSE_BYTES, onMessage } = {}) {
+    const body = requestJson(message);
+    const headers = this.#headers({
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    });
+    const id = message?.id;
+    let reply = null;
+    const read = async (response, ctx) => {
+      const status = response.status;
+      if (status === 202 || status === 204) return { status, reply: null, bytes: 0 };
+      if (status < 200 || status >= 300) throw statusError(status, ctx.hadSession);
+      if (contentType(response).includes('text/event-stream')) {
+        // The headers are in, so the quick limit no longer applies: a stream
+        // may take the time the call was given.
+        ctx.headersSeen();
+        for await (const event of readSse(response, ctx.signal, { idleMs, maxBytes })) {
+          const received = parseJsonRpc(event.data);
+          if (!received) continue;
+          onMessage?.(received);
+          if (reply === null && id !== undefined && received.id === id && ('result' in received || 'error' in received)) {
+            reply = received;
+            break;
+          }
+        }
+        return { status, reply, bytes: 0 };
+      }
+      const { text, bytes } = await readText(response, maxBytes);
+      const received = parseJsonRpc(text);
+      if (received) {
+        onMessage?.(received);
+        if (id !== undefined && received.id === id) reply = received;
+      }
+      return { status, reply, bytes };
+    };
+    // A payload is never redirected.
+    return this.#send('POST', { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect: false }, read);
+  }
+
+  /**
+   * The optional event stream of the server, opened with a GET. The server
+   * answers 405 when it has no stream, which is not a failure.
+   */
+  async *openStream({ signal, idleMs = 600_000, maxBytes = MAX_RESPONSE_BYTES } = {}) {
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    const headers = this.#headers({ accept: 'text/event-stream' });
+    try {
+      let response = await this.#fetch(this.#url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+        redirect: 'manual',
+        credentials: 'omit',
+        cache: 'no-store',
+      });
+      response = await this.#redirects(response, {
+        method: 'GET',
+        body: undefined,
+        headers,
+        controller,
+        // The session id is a credential of its own, so it never travels to
+        // another address.
+        allowRedirect: !this.hasCredential,
+      });
+      if (response.status === 405) return;
+      if (response.status < 200 || response.status >= 300) throw statusError(response.status, Boolean(this.sessionId));
+      if (!contentType(response).includes('text/event-stream')) {
+        await response.body?.cancel?.().catch(() => {});
+        return;
+      }
+      for await (const event of readSse(response, controller.signal, { idleMs, maxBytes })) {
+        const received = parseJsonRpc(event.data);
+        if (!received) continue;
+        yield received;
+      }
+    } catch (error) {
+      throw requestFailure(error, signal);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /**
+   * Closes the session of the server. The server may answer 405, which means
+   * it does not let the client close the session.
+   */
+  async deleteSession({ signal } = {}) {
+    if (!this.sessionId) return false;
+    const headers = this.#headers();
+    const read = async (response) => ({ status: response.status, reply: null, bytes: 0 });
+    await this.#send('DELETE', { headers, signal, timeoutMs: 10_000, nonStreamMs: 0, allowRedirect: false }, read);
+    return true;
+  }
+}
