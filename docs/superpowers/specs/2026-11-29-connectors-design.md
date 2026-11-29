@@ -749,3 +749,66 @@ section it changes.
     fetch is older than 60 seconds. A change disables the connector's tools as
     in "Trust and pinning". The stream is closed when the connector is turned
     off.
+
+### Debate round with Codex (gpt-6.2-astra, 2026-11-29)
+
+One debate round on this document produced eight more rules. They were all
+accepted.
+
+28. **Approving a tool list approves the list the user saw.** The worker gives
+    the panel a single-use review id with the tool list it shows. The id is
+    bound to the connector id, `endpointHash`, the fingerprint of the shown
+    list and the store revision. "Approve" sends that id; if the worker's list
+    or the record changed since (another panel ran Test connection and got a
+    different list, a tool kept its name and changed its description), the
+    save is refused and the changes are shown again. A tool's "reads only" mark
+    is saved only together with the fingerprint it was given for.
+29. **Names are data, never frame text.** A connector's name and a tool's name
+    can come from an imported file or a server, so they may contain line
+    breaks or the frame markers. The connector block of the prompt and every
+    result heading use a fixed, extension-written label ("Result from
+    connector 3, tool 2") and put the names inside the protected data body,
+    after the same marker escaping and line-break removal that `untrustedDataBlock`
+    applies to its text. Names are also cut to 64 characters and stripped of
+    control characters when they are saved. `untrustedDataBlock` escapes the
+    text but prints its `label` as given, so the label must never carry a name.
+    `projectRule` sits inside `@store-strip` (`src/agent/prompt.js`), so the
+    connector rule is written outside that block and both builds are tested.
+30. **OAuth discovery is checked address by address.** The address the user
+    approved is only the first one. Every address found later (the
+    protected-resource metadata, the authorization server, its token and
+    registration endpoints) passes the same URL rules as a connector address,
+    including the private-network confirmation, before any request goes to it.
+    The resource and issuer must match the connector's resource, and each
+    request carries only what its own destination needs. The authorization and
+    token requests send the `resource` parameter the MCP authorization
+    specification requires, so a token is issued for this resource. The
+    exact parameter rules are read from the specification when the OAuth task
+    starts (unverified here).
+31. **A secret can be the whole address.** Some services use a secret path.
+    The add dialog has a "this address is secret" choice, on by default when a
+    path segment looks like a key. A credential-free backup omits the whole
+    address of such a connector, and a restore asks for it again. The test
+    reads the produced file, not the code.
+32. **A path is not the program.** The local start approval is bound to the
+    resolved path **and** a hash of the program file (or of the `.cmd` shim),
+    checked again before every start. A replaced file needs a new start card.
+    This does not vouch for packages the program loads later, and the card
+    says so.
+33. **Native messages from the host stay under Chrome's limit.** Chrome allows
+    at most 1 MB for one message from the native host. The host frames at most
+    768 KB per message (after UTF-8 encoding) and returns a short error for a
+    larger JSON-RPC message; the client treats an over-limit list as "too
+    large" and refuses to pin it. This is tested at, and above, the limit through
+    `connectNative` in a real Chrome (unverified until T9).
+34. **Discovery has a total budget.** One discovery has a single time budget
+    (30 seconds), a page cap (20 pages), a byte cap (2 MB in all), and rejects a
+    repeated cursor. A server that returns empty pages with new cursors hits the
+    page or time cap. When any cap is reached the partial list is dropped and
+    nothing is pinned.
+35. **Restored aliases are re-derived.** A restored `toolPrefs` entry never
+    carries a trusted alias. The runnable name is derived again from the
+    connector id and the tool name, and its uniqueness is checked against the
+    whole tool table, including built-in tools and other connectors; a clash
+    drops the tool and lists it as skipped. Tests cover a clash with a
+    built-in tool and a clash between two restored connectors.

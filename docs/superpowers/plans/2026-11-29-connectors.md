@@ -39,7 +39,7 @@ T9 local connectors (needs T4, T5, T8)      T10 import (needs T6)      T11 docs 
 First usable release = T0 to T8 and T11 (remote connectors, store-compatible).
 Local connectors (T9) are part of the same feature and ship as the next private
 build right after it; the ready list and the custom command arrive together
-in T9. The specification's rules 1 to 27 apply to every task.
+in T9. The specification's rules 1 to 35 apply to every task.
 
 **Order rule (from review).** The permission change (T5) merges **before** any
 task that can put a connector tool in front of the model (T4). T4 registers
@@ -47,7 +47,7 @@ tools only when `connectorGateReady()` says the gate exists, so no
 intermediate `main` can call a connector without the rules of the
 specification. The diagram below shows the order; T5 sits before T4.
 
-The specification's "Amendments after review" section (rules 1 to 27) is part
+The specification's "Amendments after review" section (rules 1 to 35) is part
 of every task below. Each task's tests cover the rules that touch it.
 
 ## T0 — Approval card rows (prerequisite)
@@ -97,7 +97,8 @@ safe layout, so it comes first.
   `src/background/service-worker.js` (the storage-change listener),
   `src/sidepanel/messages.js` (consent text), `test/backup-connectors.test.js`,
   existing backup tests.
-- **Do:** backup `VERSION` 3 to 4 with top-level `connectors` and
+- **Do:** the "this address is secret" choice and its omission in a
+  credential-free backup (rule 31); backup `VERSION` 3 to 4 with top-level `connectors` and
   `connectorAuth` maps; strip tokens, header values, env values, the URL query
   and fragment, and a local connector's `args` in a credential-free backup;
   on restore set every connector `enabled: false`, clear `pin` and any local
@@ -111,7 +112,9 @@ safe layout, so it comes first.
   triggers an upload; a connector-only profile is not fresh; a version-3 file
   loads; a tampered file with an enabled, pinned local connector comes back
   off and un-pinned; `toolPrefs` survive and apply only to a matching list; a
-  store build reading a local item.
+  connector whose address is marked secret has no address in the
+  credential-free file (the test reads the produced file); restored aliases
+  are re-derived; a store build reading a local item.
 - **Done when:** a downloaded file and a Drive backup both carry the connector
   list, and no restore starts or enables anything.
 
@@ -122,8 +125,9 @@ safe layout, so it comes first.
   `src/lib/sse.js`.
 - **Do:** JSON-RPC 2.0 request/response with ids; the handshake; session
   expiry recovery that retries discovery and reads once and **never resends a
-  `tools/call`**; pagination, with more than 500 tools or repeated names
-  refused instead of cut; `redirect: "manual"` for requests with credentials
+  `tools/call`**; discovery with one budget (30 s, 20 pages, 2 MB, repeated cursor
+  rejected) and more than 500 tools or repeated names refused instead of cut;
+  a byte limit on the shared SSE reader (`src/lib/sse.js`) before parsing; `redirect: "manual"` for requests with credentials
   or payloads; the optional `GET` event stream for server messages, and a fresh list
   fetch and fingerprint compare at the start of each task and before a call
   when the last fetch is older than 60 s; the worker keep-alive while a call
@@ -162,9 +166,13 @@ safe layout, so it comes first.
   the fast layer (`ctx.fast`), or whose permit no longer matches the
   connector id, `endpointHash`, pin revision, tool name and arguments hash;
   include the connector state in `modelSessionKey` and read the tool list and
-  the prompt block at the start of each turn; cancel in-flight calls with the
-  task.
-- **Tests:** naming and budget; two tools that clean to one name are both
+  the prompt block at the start of each turn; fixed extension-written labels
+  with names only inside the protected data body (rule 29); re-derived
+  aliases checked for uniqueness against the whole tool table (rule 35);
+  cancel in-flight calls with the task.
+- **Tests:** a connector or tool name with line breaks or frame markers
+  cannot reach the prompt or a result heading, in the store and the private
+  build; naming and budget; two tools that clean to one name are both
   dropped; fingerprint change disables; a result that echoes a stored secret,
   even split by the cut, reaches the model scrubbed; a result containing the
   frame markers cannot close the frame; inactive refusal; the fast layer is
@@ -211,9 +219,12 @@ safe layout, so it comes first.
   switch; the connector page with the tool list (switch and "reads only" mark per tool, the server's hint shown as a
   suggestion), Test connection, last error, Remove; the add dialog (website
   tab now; the other tabs appear with T9 and T10); the review screen of the
-  first tool list that creates the pin; switches apply at once.
+  first tool list that creates the pin, with the single-use review id
+  (rule 28); switches apply at once.
 - **Do not:** put secrets in the DOM after saving; show a stored key.
-- **Tests:** add, edit, remove, switch, review-and-pin, "tools changed" state;
+- **Tests:** two panels: panel B's Test connection returns a different list
+  while panel A reviews, and A's approval is refused; add, edit, remove,
+  switch, review-and-pin, "tools changed" state;
   Arabic layout; focus handling; no key shown after save.
 - **Done when:** a user can add the fake server, review its tools, and switch it
   on and off.
@@ -243,14 +254,18 @@ safe layout, so it comes first.
   queue, same shape as `src/providers/account-auth.js`), `src/sidepanel/connectors.js`
   (sign-in controls), `test/connector-auth.test.js`.
 - **Do:** Bearer and header keys applied by the worker only; header-name
-  validation; OAuth records bound to resource URL, issuer and client id
+  validation; every discovered OAuth address passes the URL rules (rule 30);
+  OAuth records bound to resource URL, issuer and client id
   (checked on use and refresh; an edit deletes the record and drops a refresh
   in flight); OAuth: discovery, registration or a user-supplied client id, PKCE,
   `chrome.identity.launchWebAuthFlow`, token storage, refresh under a queue,
   "sign in again" state, single-use state; sign-out and Remove delete tokens.
   The first step is reading the MCP authorization specification and writing the
   exact steps into the specification's "Sign-in" section.
-- **Tests:** against a fake authorization server: discovery, PKCE challenge,
+- **Tests:** a public resource whose metadata points at an internal address
+  is stopped before any request; the `resource` parameter is sent in both the
+  authorization and the token request; against a fake authorization server:
+  discovery, PKCE challenge,
   wrong `state`, an expired token refreshed once with two concurrent calls,
   a failed refresh does not loop, no token in logs, history or any definition.
 - **Done when:** a fake OAuth server signs in, calls a tool, refreshes, and
@@ -269,7 +284,9 @@ safe layout, so it comes first.
   started only from the user's action in Settings, never by the agent; the
   executable rule (a short allow-list of bare names resolved to an absolute
   path, or an absolute path to an existing file; no metacharacters; the
-  resolved path is part of the identity hash); spawn without a shell and the
+  resolved path is part of the identity hash, and the start approval is
+  bound to a hash of the program file or `.cmd` shim, checked before every
+  start); a 768 KB cap per message from the host; spawn without a shell and the
   `.cmd` rule with the argument character set; minimal base
   environment plus the listed variables; working-directory check; start on first
   use, stop on idle, off-switch, Stop and channel loss; last 8 KB of standard
@@ -279,7 +296,9 @@ safe layout, so it comes first.
   its package registry when added; verify in a real browser that an open native
   port keeps the worker alive, and add the reconnect-on-next-call fallback if
   it does not.
-- **Tests:** a fake stdio server through the real host; an argument with `&`
+- **Tests:** a program replaced in the same path needs a new start card; a
+  message at and above the 768 KB cap through `connectNative` in a real
+  Chrome; a fake stdio server through the real host; an argument with `&`
   is refused; a changed command loses its approval; the program is gone when
   the channel closes; the store artifact has no `connector-open`, no preset
   list and no local tab (`npm run package` check and a packaging test).
