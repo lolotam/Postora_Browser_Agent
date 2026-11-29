@@ -36,8 +36,10 @@ T1 data model ─┬─▶ T3 MCP client ─────────────
 T9 local connectors (needs T4, T5, T8)      T10 import (needs T6)      T11 docs (last)
 ```
 
-First usable release = T0 to T8 and T11 (remote connectors). Local connectors
-(T9) ship as the next private build.
+First usable release = T0 to T8 and T11 (remote connectors, store-compatible).
+Local connectors (T9) are part of the same feature and ship as the next private
+build right after it; the ready list and the custom command arrive together
+in T9. The specification's rules 1 to 27 apply to every task.
 
 **Order rule (from review).** The permission change (T5) merges **before** any
 task that can put a connector tool in front of the model (T4). T4 registers
@@ -45,7 +47,7 @@ tools only when `connectorGateReady()` says the gate exists, so no
 intermediate `main` can call a connector without the rules of the
 specification. The diagram below shows the order; T5 sits before T4.
 
-The specification's "Amendments after review" section (rules 1 to 26) is part
+The specification's "Amendments after review" section (rules 1 to 27) is part
 of every task below. Each task's tests cover the rules that touch it.
 
 ## T0 — Approval card rows (prerequisite)
@@ -122,7 +124,10 @@ safe layout, so it comes first.
   expiry recovery that retries discovery and reads once and **never resends a
   `tools/call`**; pagination, with more than 500 tools or repeated names
   refused instead of cut; `redirect: "manual"` for requests with credentials
-  or payloads; the worker keep-alive while a call is in flight (verified in a
+  or payloads; the optional `GET` event stream for server messages, and a fresh list
+  fetch and fingerprint compare at the start of each task and before a call
+  when the last fetch is older than 60 s; the worker keep-alive while a call
+  is in flight (verified in a
   real browser; until then non-stream calls are capped at 25 s); JSON and event-stream replies;
   cancellation (`notifications/cancelled` plus abort); timeouts, size and
   concurrency limits; URL rules and redirect rules; header validation; error

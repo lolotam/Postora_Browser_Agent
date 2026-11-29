@@ -736,3 +736,16 @@ section it changes.
     first one. A tool call that names a tool no longer allowed is refused with
     "this connector changed".
 
+
+### Server notifications and list freshness
+
+27. **Do not rely on notifications.** After the handshake the client opens the
+    optional `GET` event stream (with the session id) when the server allows
+    it, to receive `notifications/tools/list_changed` and other server
+    messages; a `405` means the server has no stream, and that is fine. A
+    server may also omit list-change notifications or change a tool silently,
+    so the client **fetches the list again and compares the fingerprint** at
+    the start of each task, and before dispatching a tool call when the last
+    fetch is older than 60 seconds. A change disables the connector's tools as
+    in "Trust and pinning". The stream is closed when the connector is turned
+    off.
