@@ -363,6 +363,15 @@ function namedConnector(action, args) {
   return typeof named?.connector === 'string' ? named.connector : '';
 }
 
+/** The size in bytes of a value as a card shows it: indented, one line per row. */
+function shownSize(value) {
+  try {
+    return new TextEncoder().encode(JSON.stringify(value, null, 2) ?? '').length;
+  } catch {
+    return Infinity;
+  }
+}
+
 /** The size of a value in bytes, as it is written. */
 function jsonSize(value) {
   return new TextEncoder().encode(canonicalJson(value)).length;
@@ -818,15 +827,15 @@ export class AccessAuthority {
     if (op.kind === OBSERVE) {
       return { permit: this.#issuePermit(op, 'observation', signal), reason: null, source: 'observation' };
     }
+    if (isConnectorKind(op.kind) && op.argsBytes > CONNECTOR_ARGS_MAX_BYTES) {
+      // Too large to show and approve, a read as much as a write: the whole
+      // envelope of the call counts, and a card never cuts what is approved.
+      return { permit: null, reason: 'too-large', source: null };
+    }
     if (op.kind === CONNECTOR_READ) {
       // The user marked this tool "reads only" by hand, and the call is
       // small: it runs without a card in every mode.
       return { permit: this.#issuePermit(op, 'connector-read', signal), reason: null, source: 'connector-read' };
-    }
-    if (isConnectorKind(op.kind) && op.argsBytes > CONNECTOR_ARGS_MAX_BYTES) {
-      // Too large to show and approve. A card never cuts what the user
-      // approves, so the call is refused and no card is asked for.
-      return { permit: null, reason: 'too-large', source: null };
     }
     if (this.#mode === FULL_ACCESS && op.kind !== CONNECTOR_WRITE) {
       return { permit: this.#issuePermit(op, 'full-access', signal), reason: null, source: 'full-access' };
@@ -879,6 +888,9 @@ export class AccessAuthority {
     if (record.revision !== this.#revision) return false;
     if (grant.sessionId !== record.sessionId) return false;
     if (grant.revision !== record.revision) return false;
+    // A permit for a connector is only valid for the operation it was issued
+    // for, so the operation has to be named.
+    if (isConnectorKind(record.kind) && (operation === null || operation === undefined)) return false;
     if (operation !== null && operation !== undefined) {
       let op;
       try {
@@ -915,6 +927,9 @@ export class AccessAuthority {
     if (record.revision !== this.#revision) return { ok: false, reason: 'stale-revision' };
     if (grant.sessionId !== record.sessionId) return { ok: false, reason: 'wrong-session' };
     if (grant.revision !== record.revision) return { ok: false, reason: 'stale-revision' };
+    if (isConnectorKind(record.kind) && (operation === null || operation === undefined)) {
+      return { ok: false, reason: 'operation-required' };
+    }
     if (operation !== null && operation !== undefined) {
       let op;
       try {
@@ -947,7 +962,9 @@ export class AccessAuthority {
       kind: ofConnector ? this.#connectorKind(action, kind, args, connector) : kind,
       args,
       argsHash: ofConnector ? argsHash(args) : null,
-      argsBytes: ofConnector ? jsonSize(args) : 0,
+      // The size of what the card would show: the indented JSON, not the
+      // compact one, so the limit bounds the rows the panel draws.
+      argsBytes: ofConnector ? shownSize(args) : 0,
       tabId,
       target,
       connector,

@@ -629,3 +629,30 @@ test('a connector call without a connector still shows its tool and arguments', 
   assert.equal(detail.tool, 'mcp__acme_1a2b__search');
   assert.match(detail.args, /weather/);
 });
+
+test('a connector permit cannot be spent or checked without naming the operation', async () => {
+  const { authority, asked } = authorityFor();
+  const operation = { action: 'mcp__acme_1a2b__search', args: { q: 'weather' }, connector: CONNECTOR };
+  const permit = await approvedWrite(authority, asked, operation);
+  assert.equal(authority.grantValid(permit), false);
+  assert.equal(authority.consumePermit(permit).ok, false);
+  assert.equal(authority.consumePermit(permit, operation).ok, true, 'the named operation still spends it');
+});
+
+test('the destination on the card has no password, query or fragment', () => {
+  const detail = shown({
+    action: 'mcp__acme_1a2b__search',
+    args: {},
+    connector: { ...CONNECTOR, destination: 'https://u:pw@acme.example/mcp?key=abc#frag' },
+  }).execDetail;
+  assert.equal(detail.destination.includes('pw'), false);
+  assert.equal(detail.destination.includes('abc'), false);
+  assert.equal(detail.destination.includes('frag'), false);
+});
+
+test('a call with a big envelope is refused with no card', async () => {
+  const { authority, asked } = authorityFor();
+  const big = { action: 'mcp__acme_1a2b__search', args: { q: 'x'.repeat(70000) }, connector: CONNECTOR };
+  assert.equal((await authority.authorize(big)).reason, 'too-large');
+  assert.equal(asked.length, 0);
+});

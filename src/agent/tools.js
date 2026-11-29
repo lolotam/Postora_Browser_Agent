@@ -253,7 +253,9 @@ export function createToolExecutor(rawBrowser, {
       // happen together, so the permit cannot carry a second call. A later
       // check inside the same call asks nothing, because the call is already
       // allowed.
-      if (spent) return;
+      // A connector permit is spent: a second send under it needs a new
+      // approval, so a later check of the same call is refused.
+      if (spent) throw new Error('This connector call was already allowed once, and sending it again needs a new approval.');
       if (!authority.grantValid(permit, operation)) throw new Error('The approval for this action is no longer valid.');
       if (oneCall) {
         const taken = typeof authority.consumePermit === 'function'

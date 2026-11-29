@@ -213,16 +213,34 @@ function publicExecDetail(action, args, target = null, connector = null) {
 function publicConnectorDetail(connector, args, action = '') {
   const name = typeof connector?.name === 'string' ? connector.name : '';
   const kind = connector?.kind === 'local' ? 'local' : 'remote';
-  const destination = typeof connector?.destination === 'string' ? connector.destination : '';
-  const tool = typeof connector?.tool === 'string' && connector.tool ? connector.tool : String(action ?? '');
+  const destination = maskedDestination(typeof connector?.destination === 'string' ? connector.destination : '');
+  // For the meta-tool the tool the card names is the one the call names, and
+  // the arguments are the ones that would be sent to it.
+  const viaMeta = action === 'connector_call' && args && typeof args === 'object' && !Array.isArray(args);
+  const tool = viaMeta && typeof args.tool === 'string' && args.tool
+    ? args.tool
+    : (typeof connector?.tool === 'string' && connector.tool ? connector.tool : String(action ?? ''));
   const shortId = shortConnectorId(connector?.id);
   return Object.freeze({
     connectorName: name,
     connectorKind: kind,
     destination: destination && shortId ? `${destination} (${shortId})` : destination,
     tool,
-    args: prettyJson(args),
+    args: prettyJson(viaMeta && 'arguments' in args ? args.arguments : args),
   });
+}
+
+/**
+ * The destination of a connector as the card shows it: a web address without
+ * its name, password, query and fragment, where a key can hide.
+ */
+function maskedDestination(value) {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return value;
+  }
 }
 
 /** The short id of a connector: the four characters its slug ends with. */
