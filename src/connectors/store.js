@@ -32,6 +32,9 @@ import {
 /** The storage key the list of connectors lives under. */
 export const CONNECTORS_KEY = 'connectors';
 
+/** The prefix of the storage key a connector sign-in lives under. */
+export const CONNECTOR_AUTH_PREFIX = 'connectorAuth.';
+
 /** The shape of the record in that key. */
 export const CONNECTORS_VERSION = 1;
 
@@ -133,6 +136,31 @@ export async function removeConnector(id, { revision } = {}) {
   });
 }
 
+/**
+ * Replaces the whole list, as a restore of a backup does. It goes through the
+ * same writer as every other change and moves the revision on, so the list
+ * has one revision contract. The revision the caller read has to be the one
+ * that is stored now: a change made while a file was coming down is not
+ * overwritten.
+ */
+export async function replaceConnectors(items, { revision } = {}) {
+  return serial(async () => {
+    const record = await readRaw();
+    assertRevision(record, revision);
+    // Only the rows a read shows are kept, so a malformed one never reaches
+    // the list and a hidden duplicate cannot come back.
+    const kept = keepFirst(items).map((entry) => entry.raw);
+    // A connector the restore drops is removed like any other: its id and its
+    // slug are never given out again.
+    for (const old of record.items) {
+      if (old && !kept.some((entry) => entry?.id === old.id)) record.tombstones = addTombstone(record.tombstones, old);
+    }
+    record.items = kept;
+    const saved = await writeRaw(record);
+    return { revision: saved.revision, items: normalizeConnectors(record.items) };
+  });
+}
+
 /** The stored record, as it is, without cleaning it. */
 async function readRaw() {
   const stored = await chrome.storage.local.get(CONNECTORS_KEY);
@@ -194,12 +222,18 @@ async function updateItem(id, patch, revision) {
     next.pinned = {};
   }
   if (patch.enabled !== undefined) next.enabled = patch.enabled === true;
+  // A connector restored without its arguments or its address is not ready:
+  // it cannot be switched on until the user gives them again.
+  if (next.enabled && (next.local?.argsOmitted || next.remote?.addressOmitted)) {
+    throw new ConnectorStoreError('This connector needs its address or arguments again before it is switched on.', { code: 'incomplete' });
+  }
   if (next.enabled && current.kind === 'local' && !LOCAL_CAN_RUN) {
     throw new ConnectorStoreError('A local connector needs the private build.', { code: 'inert' });
   }
   // The alias of a tool is derived again, so one that came from a file is
-  // never trusted.
-  if (patch.toolPrefs !== undefined) next.toolPrefs = normalizeToolPrefs(patch.toolPrefs, current.slug);
+  // never trusted. The list a preference came from is kept, so a change of
+  // one tool does not drop the mark of the others.
+  if (patch.toolPrefs !== undefined) next.toolPrefs = normalizeToolPrefs(patch.toolPrefs, current.slug, current.toolPrefs);
   // A change that leaves the connector incomplete is refused, so a broken
   // item never reaches the list.
   const clean = normalizeConnector(next);
@@ -235,7 +269,7 @@ function buildItem(draft, record) {
     name,
     kind,
     enabled: false,
-    remote: kind === 'remote' ? { url: draft?.remote?.url } : null,
+    remote: kind === 'remote' ? remoteBody(draft?.remote) : null,
     local: kind === 'local' ? { ...draft?.local } : null,
     auth: draft?.auth ?? {},
     // A new connector is never approved: the user approves its tools.
@@ -246,6 +280,16 @@ function buildItem(draft, record) {
   });
   if (!item) throw new ConnectorStoreError('This connector is not complete.', { code: 'invalid' });
   return item;
+}
+
+/**
+ * The address of a new connector, with the mark of the user that the whole
+ * address is a secret.
+ */
+function remoteBody(remote) {
+  const body = { url: remote?.url };
+  if (remote?.secretAddress === true) body.secretAddress = true;
+  return body;
 }
 
 /** The id of a new connector: one that is free, and one that was never used. */
