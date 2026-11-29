@@ -33,6 +33,8 @@ import {
   cleanSchema,
   cleanToolName,
   scrubConnectorText,
+  removeConnectorSecrets,
+  scrubSchemaStrings,
 } from './tool-bridge.js';
 import { connectorPromptBlock } from '../agent/prompt.js';
 
@@ -104,9 +106,16 @@ export class ConnectorRegistry {
         if (done === 'slow') {
           const entry = this.entries.get(item.id);
           if (entry) {
+            // A connector that did not answer is not trusted with the old
+            // state: its tools are off until it answers.
+            entry.loadSeq += 1;
             entry.status = 'error';
             entry.error = 'The connector did not answer in time.';
-            this.buildEntryTools?.(entry);
+            entry.approved = false;
+            entry.list = [];
+            entry.listFingerprint = '';
+            entry.listedAt = 0;
+            entry.tools = [];
           }
         }
       } finally {
@@ -147,9 +156,13 @@ export class ConnectorRegistry {
         tools: [],
         skipped: [],
         baseSkipped: [],
+        loadSeq: 0,
       };
       this.entries.set(item.id, entry);
     }
+    // A later load makes an earlier one that is still running void: it may not
+    // write over the state of the later one.
+    const seq = ++entry.loadSeq;
     entry.name = item.name;
     entry.kind = item.kind;
     entry.slug = item.slug;
@@ -169,6 +182,7 @@ export class ConnectorRegistry {
       entry.approved = false;
       entry.reviewId = '';
       entry.status = 'off';
+      entry.listedAt = 0;
       entry.tools = [];
       entry.skipped = [];
       entry.baseSkipped = [];
@@ -180,6 +194,11 @@ export class ConnectorRegistry {
       await this.closeEntry(entry);
       entry.client = this.createClient(item);
       entry.signature = signature;
+      // A new client has not listed anything: what the old one listed is not
+      // the list of this one.
+      entry.listedAt = 0;
+      entry.list = [];
+      entry.listFingerprint = '';
       this.secretsByClient.set(entry.client, secretsOf(item));
     }
 
@@ -187,12 +206,14 @@ export class ConnectorRegistry {
     if (stale) {
       try {
         const list = await entry.client.listTools();
+        if (seq !== entry.loadSeq) return entry;
         entry.list = Array.isArray(list) ? list : [];
         entry.listFingerprint = await fingerprintTools(entry.list);
         entry.listedAt = this.now();
         entry.status = 'ready';
         entry.error = '';
       } catch (error) {
+        if (seq !== entry.loadSeq) return entry;
         entry.list = [];
         entry.listFingerprint = '';
         entry.status = 'error';
@@ -206,11 +227,14 @@ export class ConnectorRegistry {
     if (entry.approved) {
       entry.status = 'ready';
       entry.reviewId = '';
-    } else if (entry.list.length) {
+    }
+    this.buildEntryTools(entry);
+    // The review id covers the hints of the tools that are shown, so it is
+    // issued after the tools were built.
+    if (!entry.approved && entry.list.length) {
       entry.status = 'review';
       entry.reviewId = await this.issueReviewId(entry);
     }
-    this.buildEntryTools(entry);
     return entry;
   }
 
@@ -221,17 +245,28 @@ export class ConnectorRegistry {
       url: item.remote?.url ?? '',
       auth: item.auth ?? {},
       fetch: this.fetch,
-      onToolsChanged: ({ tools }) => {
+      onToolsChanged: ({ tools, reason }) => {
         // The server says its list changed: every tool of this connector is
         // disabled until the user approves the new list.
-        void this.handleToolsChanged(entry, tools);
+        void this.handleToolsChanged(entry, tools, reason);
       },
     });
   }
 
   /** The list of a connector changed under the registry. */
-  async handleToolsChanged(entry, tools) {
+  async handleToolsChanged(entry, tools, reason = 'changed') {
     if (!entry) return;
+    if (reason === 'notification') {
+      // The server says its list changed, and the client has only its old
+      // copy: the tools of this connector are off until the list is fetched
+      // again and compared.
+      entry.approved = false;
+      entry.listedAt = 0;
+      entry.tools = [];
+      this.build();
+      void this.refresh({ attached: this.attached, force: true }).catch(() => {});
+      return;
+    }
     const fingerprint = await fingerprintTools(Array.isArray(tools) ? tools : []);
     if (fingerprint === entry.listFingerprint) return;
     entry.list = Array.isArray(tools) ? tools : [];
@@ -239,8 +274,8 @@ export class ConnectorRegistry {
     entry.listedAt = this.now();
     entry.approved = false;
     entry.status = 'review';
-    entry.reviewId = await this.issueReviewId(entry);
     this.buildEntryTools(entry);
+    entry.reviewId = await this.issueReviewId(entry);
     this.build();
   }
 
@@ -264,7 +299,8 @@ export class ConnectorRegistry {
         skipped.push({ name: protocolName, reason: 'unusable-name' });
         return;
       }
-      const schema = cleanSchema(raw?.inputSchema);
+      const secrets = this.secretsByClient.get(entry.client) ?? [];
+      const schema = cleanSchema(scrubSchemaStrings(raw?.inputSchema, secrets));
       if (!schema) {
         skipped.push({ name: modelName, reason: 'unusable-schema' });
         return;
@@ -278,7 +314,7 @@ export class ConnectorRegistry {
         alias: aliasFor(entry.slug, modelName),
         // The text of the server is scrubbed of the secrets of its own
         // connector before the model reads it.
-        description: scrubConnectorText(cleanDescription(raw?.description), this.secretsByClient.get(entry.client) ?? []),
+        description: scrubConnectorText(cleanDescription(removeConnectorSecrets(raw?.description, secrets)), secrets),
         parameters: schema.schema,
         simplified: schema.simplified,
         access: choice?.access === 'read' ? 'read' : 'write',
@@ -293,6 +329,16 @@ export class ConnectorRegistry {
     });
     entry.tools = tools;
     entry.baseSkipped = skipped;
+  }
+
+  /** Takes every tool away: nothing of a connector is offered until it is read again. */
+  clearTools() {
+    for (const entry of this.entries.values()) {
+      entry.approved = false;
+      entry.tools = [];
+      entry.baseSkipped = [];
+    }
+    return this.build();
   }
 
   /** The table of the tools, in the order the model sees them. */
@@ -394,6 +440,8 @@ export class ConnectorRegistry {
         connector.name,
         connector.pinRevision,
         connector.endpointHash,
+        connector.active === true,
+        connector.approved === true,
         connector.tools.map((tool) => [tool.alias, tool.access, tool.enabled === true, tool.inTable === true]),
       ]),
       this.attached,
@@ -509,6 +557,21 @@ export class ConnectorRegistry {
     const entry = this.entries.get(connectorId);
     if (!entry) throw new Error('This connector is gone.');
     if (!entry.client) throw new Error('This connector is not connected.');
+    // What the call is sent with has to be what the permission was decided on:
+    // the destination, the sign-in, the pin, the choice for this tool and the
+    // "ask every call" switch are read again now, and a change since the table
+    // was built means the call is refused and the next task starts clean.
+    const now = await this.liveState(item, toolName);
+    const built = {
+      signature: entry.signature,
+      pinRevision: entry.pinRevision,
+      access: (entry.tools ?? []).find((tool) => tool.protocolName === toolName)?.access ?? 'write',
+      enabled: (entry.tools ?? []).find((tool) => tool.protocolName === toolName)?.enabled === true,
+      askEveryCall: entry.askEveryCall === true,
+    };
+    if (JSON.stringify(now) !== JSON.stringify(built)) {
+      throw new Error('This connector changed since the task started, so nothing was called; start the call again.');
+    }
     entry.lastUsedAt = this.now();
     const secrets = this.secretsByClient.get(entry.client) ?? [];
     try {
@@ -522,6 +585,21 @@ export class ConnectorRegistry {
       if (error?.outcome) scrubbed.outcome = error.outcome;
       throw scrubbed;
     }
+  }
+
+  /** The state of a connector as the store has it now, in the shape the table was built in. */
+  async liveState(item, toolName) {
+    const flags = await this.readFlags();
+    const names = (this.entries.get(item.id)?.list ?? []).map((tool) => asText(tool?.name));
+    const prefs = prefsForTools(item.toolPrefs, names, this.entries.get(item.id)?.listFingerprint ?? '');
+    const choice = prefs[toolName] ?? item.pinned?.tools?.[toolName] ?? null;
+    return {
+      signature: clientSignature(item, await endpointHash(item)),
+      pinRevision: await pinRevisionOf(item.pinned),
+      access: choice?.access === 'read' ? 'read' : 'write',
+      enabled: choice ? choice.enabled === true : false,
+      askEveryCall: flags[item.id] === true,
+    };
   }
 
   /**
@@ -539,9 +617,18 @@ export class ConnectorRegistry {
     if (entry.reviewId && reviewId !== entry.reviewId) {
       throw new Error('The tool list changed since it was shown; look at it again.');
     }
+    const shownFingerprint = entry.listFingerprint;
+    const shownHash = entry.endpointHash;
+    const shownList = entry.list;
     const { revision, items } = await readConnectors();
     const item = items.find((one) => one.id === connectorId);
     if (!item) throw new Error('This connector is gone.');
+    // The list and the destination the user looked at have to be the ones
+    // that are written: anything that moved during the read starts over.
+    if (entry.listFingerprint !== shownFingerprint || entry.list !== shownList
+      || (await endpointHash(item)) !== shownHash || entry.reviewId !== reviewId && entry.reviewId) {
+      throw new Error('The tool list or the address changed since it was shown; look at it again.');
+    }
     const names = entry.list.map((tool) => asText(tool?.name));
     const prefs = prefsForTools(item.toolPrefs, names, entry.listFingerprint);
     const pinned = {};
@@ -630,6 +717,9 @@ function clientSignature(item, endpointHash) {
   const auth = item.auth ?? {};
   return [
     endpointHash,
+    // The whole address, query included: a key or a resource in the query is
+    // part of what the client talks to.
+    String(item.remote?.url ?? ''),
     String(auth.type ?? 'none'),
     String(auth.token ?? ''),
     JSON.stringify(auth.headers ?? {}),

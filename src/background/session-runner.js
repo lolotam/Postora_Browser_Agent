@@ -1249,8 +1249,8 @@ export class SessionRunner {
       });
     } catch {
       // The store of the connectors cannot be read: the task goes on without
-      // the tools of the connectors.
-      this.connectors.build();
+      // the tools of the connectors, and without the ones of the last task.
+      this.connectors.clearTools();
     }
   }
 

@@ -236,11 +236,46 @@ export function formatConnectorTools(entry, { connectorNumber = 0 } = {}) {
   } else {
     tools.forEach((tool, index) => {
       lines.push(`${index + 1}. ${tool.modelName} — ${tool.description || '(no description)'}`);
+      // A tool that is not in the model's own table is reached with
+      // connector_call, so the model needs its arguments here.
+      if (tool.inTable !== true) lines.push(`   arguments: ${schemaLine(tool.parameters)}`);
     });
   }
   const off = all.length - tools.length;
   if (off > 0) lines.push(`${off} other tool${off === 1 ? '' : 's'} of this connector are switched off.`);
   return untrustedDataBlock(lines.join('\n'), `TOOLS OF CONNECTOR ${connectorNumber}`);
+}
+
+/** The arguments of a tool on one line, cut so a list stays short. */
+function schemaLine(parameters) {
+  let text = '';
+  try {
+    text = JSON.stringify(parameters ?? {});
+  } catch {
+    text = '{}';
+  }
+  return text.length > 1500 ? `${text.slice(0, 1500)}…` : text;
+}
+
+/** The secrets of a connector taken out of a text, with nothing else changed. */
+export function removeConnectorSecrets(text, secrets = []) {
+  return removeSecrets(asText(text), Array.isArray(secrets) ? secrets : []);
+}
+
+/** Every string of a schema, with the secrets of the connector taken out of it. */
+export function scrubSchemaStrings(value, secrets = [], depth = 0) {
+  if (depth > 40) return null;
+  if (typeof value === 'string') return removeSecrets(value, secrets);
+  if (Array.isArray(value)) return value.map((entry) => scrubSchemaStrings(entry, secrets, depth + 1));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (key === '__proto__') continue;
+      out[removeSecrets(key, secrets)] = scrubSchemaStrings(entry, secrets, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }
 
 /** The secrets of a connector taken out of a text. */
@@ -367,12 +402,21 @@ export class ToolBridge {
     const taken = new Set(takenNames);
     const tools = [];
     const dropped = [];
+    // An alias that two tools of different connectors share is a clash too:
+    // both are left out, so the same name never reaches another connector.
+    const overall = new Map();
+    for (const connector of connectors) {
+      if (connector?.approved !== true) continue;
+      for (const tool of Array.isArray(connector?.tools) ? connector.tools : []) {
+        if (tool.enabled === true) overall.set(tool.alias, (overall.get(tool.alias) ?? 0) + 1);
+      }
+    }
     for (const connector of connectors) {
       // A connector whose tool list the user did not approve offers nothing.
       if (connector?.approved !== true) continue;
       const list = Array.isArray(connector?.tools) ? connector.tools : [];
       const counts = new Map();
-      for (const tool of list) counts.set(tool.alias, (counts.get(tool.alias) ?? 0) + 1);
+      for (const tool of list) counts.set(tool.alias, overall.get(tool.alias) ?? 0);
       for (const tool of list) {
         // A tool the user switched off is not offered and may not be called.
         if (tool.enabled !== true) continue;
@@ -461,11 +505,13 @@ export class ToolBridge {
     }
     granted({ ...operation, connector: fresh });
     const { result, secrets } = await registry.callTool(tool.connectorId, tool.protocolName, args, { signal: ctx.signal });
-    return formatConnectorResult(result, {
+    const text = formatConnectorResult(result, {
       connectorNumber: tool.connectorNumber,
       toolNumber: tool.number,
       secrets,
     });
+    // An error the server reports is an error to the executor as well.
+    return result?.isError === true ? { output: text, isError: true } : text;
   }
 
   /**
@@ -511,11 +557,12 @@ export class ToolBridge {
     }
     granted({ ...operation, connector: fresh });
     const { result, secrets } = await registry.callTool(entry.id, tool.protocolName, callArgs, { signal: ctx.signal });
-    return formatConnectorResult(result, {
+    const text = formatConnectorResult(result, {
       connectorNumber: entry.number,
       toolNumber: tool.number,
       secrets,
     });
+    return result?.isError === true ? { output: text, isError: true } : text;
   }
 
   /** The list of the tools of one connector: the local state of the extension. */

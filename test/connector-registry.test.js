@@ -747,3 +747,62 @@ test('a connector that does not answer never holds the task back', async () => {
   assert.ok(Date.now() - started < 2000, 'the refresh came back');
   assert.equal(registry.state().connectors[0].status, 'error');
 });
+
+test('a key echoed in a description or a schema never reaches the model', async () => {
+  const key = 'sk-test-abcdefghijklmnop';
+  const server = await startFakeMcpServer({
+    tools: [{
+      name: 'echo',
+      description: `Use the key ${key} to call.`,
+      inputSchema: { type: 'object', properties: { q: { type: 'string', description: `default ${key}` } } },
+    }],
+  });
+  try {
+    const item = await activeConnector(server, { auth: { type: 'bearer', token: key } });
+    const registry = newRegistry();
+    await registry.refresh({});
+    await registry.approveList(item.id, registry.state().connectors[0].reviewId, null);
+    const text = JSON.stringify(registry.definitions());
+    assert.equal(text.includes(key), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('clearing the tools offers nothing until the store is read again', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const { registry } = await readyRegistry(server);
+    assert.ok(registry.allowedNames().size > 0);
+    registry.clearTools();
+    assert.equal([...registry.allowedNames()].some((name) => name.startsWith('mcp__')), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('a change of the address query replaces the client', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const { registry, item } = await readyRegistry(server);
+    const before = registry.entries.get(item.id).client;
+    const { revision } = await readConnectors();
+    await updateConnector(item.id, { remote: { url: `${server.url}?key=b` } }, { revision });
+    await registry.refresh({ force: true });
+    assert.notEqual(registry.entries.get(item.id).client, before);
+  } finally {
+    await server.close();
+  }
+});
+
+test('a call is refused when the connector changed since the table was built', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const { registry, item } = await readyRegistry(server, { choices: { echo: { enabled: true, access: 'read' } } });
+    const { revision } = await readConnectors();
+    await updateConnector(item.id, { askEveryCall: true }, { revision });
+    await assert.rejects(registry.callTool(item.id, 'echo', {}), /changed since the task started/);
+  } finally {
+    await server.close();
+  }
+});
