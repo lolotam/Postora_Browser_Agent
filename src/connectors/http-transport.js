@@ -130,9 +130,10 @@ export function validateHeader(name, value) {
 /**
  * The credential of a connector: the headers it adds to every request, and
  * the secret values that must never show up in a message. The oauth method
- * has no token here yet; the sign-in task supplies it.
+ * has no token here yet; the sign-in module supplies it through the auth
+ * provider, so the token never sits in the list of the connectors.
  */
-function buildAuth(auth) {
+export function buildAuth(auth) {
   const type = AUTH_TYPES.includes(auth?.type) ? auth.type : 'none';
   const headers = [];
   const secrets = [];
@@ -151,7 +152,7 @@ function buildAuth(auth) {
       if (header.value) secrets.push(header.value);
     }
   }
-  return { type, headers, secrets };
+  return { type, headers, secrets, needsProvider: type === 'oauth' };
 }
 
 /** The content type of a reply, in lower case. */
@@ -239,6 +240,10 @@ export class HttpTransport {
   #auth;
   #fetch;
   #secrets;
+  #baseSecrets;
+  #authProvider;
+  #connector;
+  #credentialHeaders = [];
 
   /** The session the server gave. It goes with every later request. */
   sessionId = '';
@@ -246,7 +251,7 @@ export class HttpTransport {
   /** The protocol version the handshake agreed on. */
   protocolVersion = '';
 
-  constructor({ url, auth, fetch: fetchImpl } = {}) {
+  constructor({ url, auth, fetch: fetchImpl, authProvider = null, connector = null } = {}) {
     this.#url = validateConnectorUrl(url);
     this.#auth = buildAuth(auth);
     // The browser's fetch needs its own global object as `this`: a call that
@@ -254,10 +259,18 @@ export class HttpTransport {
     // request never leaves the browser. The wrapper keeps the call legal in
     // the browser and in Node.
     this.#fetch = fetchImpl ?? ((...args) => globalThis.fetch(...args));
-    this.#secrets = [...this.#auth.secrets];
-    // A key that travels in the query is a secret like any other.
+    this.#authProvider = authProvider;
+    this.#connector = connector;
+    this.#baseSecrets = [...this.#auth.secrets];
+    this.#secrets = [...this.#baseSecrets];
+    this.#credentialHeaders = [...this.#auth.headers];
+    // A key that travels in the query is a secret like any other, and it
+    // stays one when the credential is read again.
     for (const value of this.#url.searchParams.values()) {
-      if (value) this.#secrets.push(value);
+      if (value) {
+        this.#baseSecrets.push(value);
+        this.#secrets.push(value);
+      }
     }
   }
 
@@ -268,7 +281,28 @@ export class HttpTransport {
 
   /** True when a request of this transport carries a credential. */
   get hasCredential() {
-    return this.#auth.headers.length > 0 || Boolean(this.sessionId);
+    return this.#credentialHeaders.length > 0 || Boolean(this.sessionId);
+  }
+
+  /**
+   * The credential of this connector, as the headers of a request. A
+   * sign-in made with OAuth is asked of the auth provider, which keeps the
+   * token out of the list of the connectors and refreshes it when it is at
+   * the end of its life.
+   */
+  async credential() {
+    if (!this.#auth.needsProvider) return this.#auth;
+    // A sign-in that is missing stops the request here: nothing is sent to a
+    // server that would only be asked to refuse it.
+    if (!this.#authProvider) throw new McpError('This connector needs you to sign in.', { code: 'unauthorized' });
+    const result = await this.#authProvider.credential(this.#connector);
+    const headers = Array.isArray(result?.headers) ? result.headers : [];
+    const secrets = Array.isArray(result?.secrets) ? result.secrets : [];
+    if (!headers.length) throw new McpError('This connector needs you to sign in.', { code: 'unauthorized' });
+    this.#credentialHeaders = headers;
+    // The token is a secret like any other: it never shows up in a message.
+    this.#secrets = [...this.#baseSecrets, ...secrets];
+    return { headers, secrets };
   }
 
   /**
@@ -287,12 +321,26 @@ export class HttpTransport {
   }
 
   /** The headers of one request: the ones of the credential, the session and the version. */
-  #headers(extra = {}) {
+  async #headers(extra = {}) {
     const headers = { ...extra };
-    for (const { name, value } of this.#auth.headers) headers[name] = value;
+    const credential = await this.credential();
+    for (const { name, value } of credential.headers) headers[name] = value;
     if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
     if (this.protocolVersion) headers['MCP-Protocol-Version'] = this.protocolVersion;
     return headers;
+  }
+
+  /**
+   * The server refused the credential of this connector. A sign-in that was
+   * made with OAuth is over then: the page of the connector says so.
+   */
+  async #refused() {
+    if (!this.#auth.needsProvider || !this.#authProvider) return;
+    try {
+      await this.#authProvider.invalidate?.(this.#connector);
+    } catch {
+      // the record stays as it is; the state of the sign-in is read again
+    }
   }
 
   /**
@@ -397,7 +445,7 @@ export class HttpTransport {
    */
   async post(message, { signal, timeoutMs = 60_000, nonStreamMs = 0, idleMs = 60_000, maxBytes = MAX_RESPONSE_BYTES, onMessage } = {}) {
     const body = requestJson(message);
-    const headers = this.#headers({
+    const headers = await this.#headers({
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
     });
@@ -411,6 +459,7 @@ export class HttpTransport {
       }
       if (status < 200 || status >= 300) {
         await response.body?.cancel?.().catch(() => {});
+        if (status === 401) await this.#refused();
         throw statusError(status, ctx.hadSession);
       }
       if (contentType(response).includes('text/event-stream')) {
@@ -452,7 +501,7 @@ export class HttpTransport {
     const onAbort = () => controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
     if (signal?.aborted) onAbort();
     else signal?.addEventListener('abort', onAbort, { once: true });
-    const headers = this.#headers({ accept: 'text/event-stream' });
+    const headers = await this.#headers({ accept: 'text/event-stream' });
     try {
       let response = await this.#fetch(this.#url, {
         method: 'GET',
@@ -495,7 +544,7 @@ export class HttpTransport {
    */
   async deleteSession({ signal } = {}) {
     if (!this.sessionId) return false;
-    const headers = this.#headers();
+    const headers = await this.#headers();
     const read = async (response) => ({ status: response.status, reply: null, bytes: 0 });
     await this.#send('DELETE', { headers, signal, timeoutMs: 10_000, nonStreamMs: 0, allowRedirect: false }, read);
     return true;

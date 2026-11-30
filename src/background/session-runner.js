@@ -10,6 +10,7 @@ import { BrowserController } from '../browser/controller.js';
 import { Notebook } from '../agent/notebook.js';
 import { createFastLayer } from '../fast/fast-layer.js';
 import { createConnectorRegistry } from '../connectors/registry.js';
+import { sharedAuthProvider } from '../connectors/auth.js';
 import { AccessAuthority, ALLOW, ASK_FIRST, DENY, FULL_ACCESS, isConnectorCall } from '../permissions/policy.js';
 import { estimateConversationTokens } from '../agent/trimming.js';
 import { projectToolArgs, redactSecretReadOutput, sanitizeSessionBody } from '../agent/redaction.js';
@@ -352,7 +353,7 @@ export class SessionRunner {
     // worker.
     // The registry of the connectors comes first: the authority asks it about
     // every tool of a connector.
-    this.connectors = createConnectorRegistry();
+    this.connectors = createConnectorRegistry({ authProvider: sharedAuthProvider() });
     this.access = new AccessAuthority({
       sessionId: this.id,
       initialMode: initialAccessMode,
