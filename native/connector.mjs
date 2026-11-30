@@ -56,6 +56,13 @@ const SHELL_CHARACTERS = /[&|<>^%!"'`$*?{}[\];\r\n\t]/;
  */
 export const SAFE_ARGUMENT = /^[A-Za-z0-9@/:._\-=,]+$/;
 
+/**
+ * The variables that change which code a program runs or where it looks for
+ * it. A key or a token is a value the user lists; these are settings of the
+ * system, and a connector may not set them.
+ */
+const EXECUTION_VARIABLES = /^(NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|PATH|PATHEXT|COMSPEC|SYSTEMROOT|WINDIR|LD_[A-Z_]+|DYLD_[A-Z_]+|PYTHON[A-Z_]*|PERL5?(LIB|OPT)|RUBY(LIB|OPT)|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|CLASSPATH|BASH_ENV|ENV|PSMODULEPATH)$/i;
+
 /** The name of an environment variable is a name and nothing else. */
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -100,7 +107,9 @@ export function programHash(program) {
   } catch (error) {
     throw new ConnectorError(`The program ${program} could not be read: ${error.message}`, { code: 'missing-program' });
   }
-  return hashText(bytes);
+  // The bytes go straight into the digest: turning them into text first
+  // would give two different files with invalid sequences the same hash.
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
 /**
@@ -175,6 +184,9 @@ export function planConnector(spec = {}, { env = process.env, platform = process
   for (const name of envNames) {
     if (!ENVIRONMENT_NAME.test(name)) {
       throw new ConnectorError(`"${name}" is not a usable name for an environment variable.`, { code: 'invalid-env' });
+    }
+    if (EXECUTION_VARIABLES.test(name)) {
+      throw new ConnectorError(`"${name}" changes which code runs, so a connector may not set it.`, { code: 'invalid-env' });
     }
   }
   // A `.cmd` shim is read by a shell: the path of the program itself may not
@@ -273,6 +285,11 @@ export function startConnector(plan, {
   let stderr = '';
   let line = '';
   let closed = false;
+  // The program is trusted only after the file was read again once it was
+  // running. The host waits for this before it says ready.
+  let settleVerified = () => {};
+  const verified = new Promise((resolve) => { settleVerified = resolve; });
+  if (!expected) settleVerified(true);
 
   child.stdout?.setEncoding('utf8');
   child.stdout?.on('data', (chunk) => {
@@ -306,6 +323,7 @@ export function startConnector(plan, {
   });
 
   child.once('error', (error) => {
+    settleVerified(false);
     onError?.(error);
   });
 
@@ -313,24 +331,31 @@ export function startConnector(plan, {
     // The file is read again right after the start: a program that was
     // replaced in the moment between the check and the start is stopped.
     if (!expected) return;
-    let now;
+    let now = '';
     try {
       now = programHash(plan.program);
     } catch {
+      // A file that cannot be read now is not the file that was approved.
+    }
+    if (now === expected) {
+      settleVerified(true);
       return;
     }
-    if (now === expected) return;
+    settleVerified(false);
     void killTree(child.pid);
     onError?.(new ConnectorError('The program of this local connector was replaced while it started, so it was stopped.', { code: 'program-changed' }));
   });
 
   child.once('close', (code, signal) => {
     closed = true;
+    settleVerified(false);
     onClosed?.({ code: code ?? -1, signal: signal ?? '', stderr });
   });
 
   return {
     pid: child.pid,
+    /** Resolves true when the program was checked again after the start, false when it may not be trusted. */
+    verified,
     /** True while the program is running. */
     get running() {
       return !closed;
@@ -396,7 +421,17 @@ export function killTree(pid) {
       }
       resolve();
     });
-    killer.once('close', () => resolve());
+    killer.once('close', (code) => {
+      if (code !== 0) {
+        // The tree was not ended: the process itself is stopped at least.
+        try {
+          process.kill(pid);
+        } catch {
+          // the process is gone already
+        }
+      }
+      resolve();
+    });
   });
 }
 

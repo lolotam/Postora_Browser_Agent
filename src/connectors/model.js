@@ -359,8 +359,9 @@ function endpointIdentity(item) {
     // The program the host resolved is the program that runs, so it is part
     // of the identity. Before the first look the command itself stands for
     // it.
-    const program = String(local.program ?? '') || String(local.command ?? '');
-    return JSON.stringify(['local', program, stringList(local.args), String(local.cwd ?? ''), names]);
+    // The command is part of it as well: editing the command while the old
+    // resolved program stays does not keep the identity.
+    return JSON.stringify(['local', String(local.command ?? ''), String(local.program ?? ''), stringList(local.args), String(local.cwd ?? ''), names]);
   }
   const url = parseUrl(item?.remote?.url);
   return JSON.stringify(['remote', url?.origin ?? '', url?.pathname ?? '']);

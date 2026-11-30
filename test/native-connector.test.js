@@ -771,3 +771,22 @@ test('only an absolute folder of the PATH is searched, and a .cmd program with a
   const { resolveProgram } = await import('../native/connector.mjs');
   assert.throws(() => resolveProgram('node', { env: { PATH: '.;relative\dir', PATHEXT: '.EXE' }, platform: 'win32' }), { code: 'missing-program' });
 });
+
+test('a program hash covers the exact bytes, not a decoded text', () => {
+  const { directory, file } = batchFile();
+  try {
+    fs.writeFileSync(file, Buffer.from([0xff, 0xfe, 0x41]));
+    const one = programHash(file);
+    fs.writeFileSync(file, Buffer.from([0xfe, 0xff, 0x41]));
+    assert.notEqual(programHash(file), one, 'two files with different invalid bytes differ');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a variable that changes which code runs is refused by name', () => {
+  for (const name of ['NODE_OPTIONS', 'PATH', 'LD_PRELOAD', 'PYTHONPATH', 'COMSPEC']) {
+    assert.throws(() => planConnector({ command: process.execPath, envNames: [name] }), /changes which code runs/);
+  }
+  assert.doesNotThrow(() => planConnector({ command: process.execPath, envNames: ['API_TOKEN'] }));
+});

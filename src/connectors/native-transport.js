@@ -119,6 +119,8 @@ export class NativeTransport {
   #pending = new Map();
   #epoch = 0;
   #opening = null;
+  /** True while the client says who it is on a channel that was just opened. */
+  #inHandshake = false;
   #ready = null;
   #onMessage = null;
   #queue = [];
@@ -181,7 +183,14 @@ export class NativeTransport {
    */
   async post(message, { signal = null, timeoutMs = 60_000, maxBytes = MAX_RESPONSE_BYTES, onMessage = null } = {}) {
     if (onMessage) this.#onMessage = onMessage;
-    await this.#ensureChannel();
+    // A call that was cancelled before it started is never sent.
+    if (signal?.aborted) throw new McpError('The call was cancelled.', { code: 'cancelled' });
+    // The messages of the handshake of a new channel go through the channel
+    // that is being made; every other call waits until it is ready.
+    const ownHandshake = this.#inHandshake
+      && (message?.method === 'initialize' || message?.method === 'notifications/initialized');
+    if (!ownHandshake) await this.#ensureChannel();
+    if (signal?.aborted) throw new McpError('The call was cancelled.', { code: 'cancelled' });
     if (!this.#port) throw new McpError('This local connector is not running.', { code: 'not-started' });
     const id = message?.id;
     if (id === undefined || id === null) {
@@ -275,6 +284,12 @@ export class NativeTransport {
 
   /** Opens the channel, when it is not open. */
   async #ensureChannel() {
+    // A channel that is still opening is not ready: a second call waits for
+    // the first one to finish the handshake.
+    if (this.#opening) {
+      await this.#opening;
+      return;
+    }
     if (this.#port) return;
     if (!this.allowStart) {
       throw new McpError('This local connector is not running. Open it in Settings and press Test connection.', { code: 'not-started' });
@@ -335,7 +350,12 @@ export class NativeTransport {
     // A channel that replaced another one is a new program: the client has
     // to say who it is again before the next call goes out.
     if (this.#epoch > 1 && typeof this.onNewChannel === 'function') {
-      await this.onNewChannel();
+      this.#inHandshake = true;
+      try {
+        await this.onNewChannel();
+      } finally {
+        this.#inHandshake = false;
+      }
     }
   }
 

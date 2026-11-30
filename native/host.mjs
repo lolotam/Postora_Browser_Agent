@@ -216,6 +216,12 @@ async function startConnectorMode(firstMessage, { stdin, stdout, rest }) {
     return async () => {};
   }
 
+  // The program is said to be ready only after the file was read again once it
+  // was running: a program that was replaced while it started never answers.
+  if (!(await handle.verified)) {
+    await handle.stop();
+    return async () => {};
+  }
   sendBounded({ type: 'connector-ready', program: plan.program, programHash: plan.programHash, commandHash: plan.commandHash });
 
   let stopped = false;
