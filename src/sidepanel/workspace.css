@@ -213,6 +213,13 @@ html[dir="rtl"] body { letter-spacing: 0; }
 .connector-tabs [role="tab"][aria-selected="true"] { border-color: var(--accent); color: var(--accent-text); }
 .connector-tabs [role="tab"][disabled] { opacity: .55; cursor: not-allowed; }
 .connector-dialog { max-height: 85vh; overflow-y: auto; }
+.connectors-actions { flex-wrap: wrap; }
+.connector-import-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.connector-import-row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-card); }
+.connector-import-row strong { display: block; font-size: 12.5px; }
+.connector-import-row small { display: block; font-size: 11px; overflow-wrap: anywhere; }
+.connector-import-row.refused { opacity: .8; }
+.connector-import-problem { color: var(--text-2); }
 .key-saved-text { flex: 1; min-width: 0; }
 :root[data-ui-theme="classic"] {
   --bg: #ffffff; --surface: #f9f9f9; --surface-2: #f0f0f0;

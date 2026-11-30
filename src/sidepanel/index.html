@@ -765,8 +765,9 @@
     <div class="settings-page" id="page-connectors" hidden>
       <h2 tabindex="-1" data-i18n="head.connectors"></h2>
       <p class="section-desc muted" data-i18n="sec.connectorsDesc"></p>
-      <div class="row">
+      <div class="row connectors-actions">
         <button type="button" class="primary" id="connectorsAdd" data-i18n="connector.add"></button>
+        <button type="button" id="connectorsImport" data-i18n="connector.importAction"></button>
       </div>
       <div id="connectorsList" class="connector-list"></div>
       <p class="muted" id="connectorsEmpty" hidden data-i18n="connector.empty"></p>
@@ -1016,6 +1017,28 @@
     <div class="row end">
       <button type="button" id="connectorRemoveCancel" data-i18n="common.cancel"></button>
       <button type="button" class="primary" id="connectorRemoveConfirm" data-i18n="connector.removeConfirm"></button>
+    </div>
+  </dialog>
+
+  <!-- The import of an mcp.json file. The text is read, shown for review and
+       thrown away: it never stays in the page. -->
+  <dialog id="connectorImportDialog" class="access-warning connector-dialog" aria-labelledby="connectorImportTitle">
+    <h2 id="connectorImportTitle" data-i18n="connector.importTitle"></h2>
+    <p class="muted" data-i18n="connector.importDesc"></p>
+    <label class="field">
+      <span data-i18n="connector.importPaste"></span>
+      <textarea id="connectorImportText" rows="6" dir="ltr" autocomplete="off" spellcheck="false"></textarea>
+    </label>
+    <label class="field">
+      <span data-i18n="connector.importFile"></span>
+      <input id="connectorImportFile" type="file" accept="application/json,.json" />
+    </label>
+    <button type="button" id="connectorImportPreview" data-i18n="connector.importPreview"></button>
+    <div id="connectorImportList" class="connector-import-list"></div>
+    <p class="error" id="connectorImportError" role="status" hidden></p>
+    <div class="row end">
+      <button type="button" id="connectorImportCancel" data-i18n="common.cancel"></button>
+      <button type="button" class="primary" id="connectorImportCommit" data-i18n="connector.importAction" disabled></button>
     </div>
   </dialog>
 

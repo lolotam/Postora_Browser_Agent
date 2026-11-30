@@ -21,6 +21,8 @@ import {
 } from '../connectors/store.js';
 import { createConnectorRegistry } from '../connectors/registry.js';
 import { validateConnectorUrl, addressNeedsConfirmation } from '../connectors/http-transport.js';
+import { freeName, parseImport } from '../connectors/import.js';
+import { nameKey } from '../connectors/model.js';
 
 /** The sign-in methods a connector can use. */
 const AUTH_TYPES = new Set(['none', 'bearer', 'headers', 'oauth']);
@@ -170,6 +172,67 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
     // with a stale revision is refused and loses nothing.
     if (next.auth || next.remote) await dropSignIn(wanted);
     return list();
+  }
+
+  /**
+   * The preview of an import.
+   *
+   * The file is read here, in the worker, so the page never holds a
+   * credential of it. The page shows the entries and their problems, and it
+   * sends back the ones the user chose.
+   */
+  async function importPreview(text) {
+    const parsed = parseImport(text);
+    return { entries: parsed.entries, refused: parsed.refused };
+  }
+
+  /**
+   * Saves the entries of an import the user chose.
+   *
+   * Every entry goes through the store, so it is inactive, un-pinned, and it
+   * has a name no other connector has. An entry the store refuses is reported
+   * and the rest of the file is saved.
+   */
+  async function importCommit(text, keys) {
+    const parsed = parseImport(text);
+    // Only whole numbers count: a null or a blank is not the first entry.
+  const wanted = new Set((Array.isArray(keys) ? keys : []).filter((key) => Number.isInteger(key) && key >= 0));
+    const { items } = await readConnectors();
+    const taken = new Set(items.map((item) => nameKey(item.name)));
+    const imported = [];
+    for (let index = 0; index < parsed.entries.length; index += 1) {
+      if (!wanted.has(index)) continue;
+      const draft = parsed.connectors.get(index);
+      if (!draft) continue;
+      imported.push(await saveImported(draft, taken));
+    }
+    return { ...(await list()), imported };
+  }
+
+  /**
+   * One entry of an import, saved through the store.
+   *
+   * The name has to be free. Another panel may have taken it in the
+   * meantime, so a name the store refuses is tried again with the next one.
+   */
+  async function saveImported(draft, taken) {
+    for (let tries = 0; tries < 5; tries += 1) {
+      const name = freeName(draft.name, taken);
+      try {
+        const { item } = await addConnector({ ...draft, name });
+        taken.add(nameKey(item.name));
+        return { name: item.name, kind: item.kind, saved: true };
+      } catch (error) {
+        if (error?.code !== 'duplicate-name') {
+          return { name, kind: draft.kind, saved: false, problem: error?.code ?? 'error' };
+        }
+        // Another panel took the name: the list is read again, and the next
+        // free name is tried.
+        const { items: now } = await readConnectors();
+        for (const item of now) taken.add(nameKey(item.name));
+      }
+    }
+    return { name: draft.name, kind: draft.kind, saved: false, problem: 'duplicate-name' };
   }
 
   /** Removes a connector, and the sign-in that belonged to it. */
@@ -329,7 +392,7 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
     }
   }
 
-  return { list, add, update, remove, test, review, approve, registry };
+  return { list, add, update, remove, test, review, approve, importPreview, importCommit, registry };
 }
 
 /**

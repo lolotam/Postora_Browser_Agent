@@ -70,8 +70,18 @@
 //   connector.errAddressChanged  the address changed; look again
 //   connector.errAlreadyApproved  the list was approved already
 //   connector.errDuplicateName   another connector has this name
+//   connector.kindRemote         the word of a remote connector
+//   connector.kindLocal          the word of a local connector
+//   connector.importAction       the button that imports a file
+//   connector.importTitle        the heading of the import dialog
+//   connector.importDesc         what the import does
+//   connector.importPaste        the field of the pasted text
+//   connector.importFile         the field of the chosen file
+//   connector.importPreview      the button that shows the entries
+//   connector.import.*           the words of the problems of an import
 
 import { addressNeedsConfirmation } from '../connectors/http-transport.js';
+import { MAX_IMPORT_BYTES } from '../connectors/import.js';
 
 /** The failures of the worker, and the words the page says for them. */
 const ERROR_WORDS = {
@@ -774,6 +784,268 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       show(el.detailError, messageOf(error));
     }
   }
+
+  // --- the import of an mcp.json file ---------------------------------------
+  //
+  // This block stands on its own on purpose: the + menu of the composer
+  // (another task) has a file of its own, and the two do not touch each other.
+  //
+  // The file is read by the worker, which sends back the entries without any
+  // secret. The page shows them for review, the user chooses the ones to
+  // keep, and the worker saves them: inactive, un-pinned, and with a name no
+  // other connector has.
+  //
+  // The text of the file never stays in the page: it is thrown away when the
+  // dialog closes.
+
+  const importButton = $('connectorsImport');
+  const importDialog = $('connectorImportDialog');
+  const importText = $('connectorImportText');
+  const importFile = $('connectorImportFile');
+  const importPreviewButton = $('connectorImportPreview');
+  const importList = $('connectorImportList');
+  const importError = $('connectorImportError');
+  const importCancel = $('connectorImportCancel');
+  const importCommitButton = $('connectorImportCommit');
+  /** The text of the file, while the dialog is open. */
+  let importSource = '';
+  /** The entries the worker sent, and the ones that may not be saved. */
+  let importEntries = [];
+  let importRefused = [];
+  /** The entries the user chose, by their number in the list. */
+  const importChosen = new Set();
+  /** The number of the current import: an older answer is dropped. */
+  let importRun = 0;
+  /** True while the entries are being saved. */
+  let importing = false;
+
+  /** The words of a failure of the import. */
+  const IMPORT_ERROR_WORDS = {
+    empty: 'connector.import.empty',
+    'not-json': 'connector.import.notJson',
+    'not-object': 'connector.import.notObject',
+    'no-servers': 'connector.import.noServers',
+    'too-large': 'connector.import.tooLarge',
+    'too-many': 'connector.import.tooMany',
+    'prototype-key': 'connector.import.prototypeKey',
+  };
+
+  /** Opens the dialog of the import. */
+  function openImport() {
+    state.opener = importButton;
+    clearImport();
+    hide(importError);
+    openDialog(importDialog, importText);
+  }
+
+  /** Throws the file away: nothing of it stays in the page. */
+  function clearImport() {
+    importRun += 1;
+    importSource = '';
+    importEntries = [];
+    importRefused = [];
+    importChosen.clear();
+    if (importText) importText.value = '';
+    if (importFile) importFile.value = '';
+    if (importList) importList.replaceChildren();
+    if (importCommitButton) importCommitButton.disabled = true;
+  }
+
+  /** Asks the worker what the file holds, and draws the entries. */
+  async function previewImport() {
+    hide(importError);
+    const text = importText?.value ?? importSource;
+    if (!text.trim()) {
+      show(importError, t('connector.import.empty'));
+      return;
+    }
+    importSource = text;
+    const run = ++importRun;
+    try {
+      const answer = await ask('connectors-import-preview', { text: importSource });
+      if (run !== importRun) return;
+      importEntries = Array.isArray(answer?.entries) ? answer.entries : [];
+      importRefused = Array.isArray(answer?.refused) ? answer.refused : [];
+      importChosen.clear();
+      renderImport();
+    } catch (error) {
+      if (run !== importRun) return;
+      show(importError, importMessageOf(error));
+    }
+  }
+
+  /** Draws the entries of the file: a box for each, and its problems. */
+  function renderImport() {
+    if (!importList) return;
+    const rows = importEntries.map((entry, index) => importRow(entry, index));
+    for (const entry of importRefused) rows.push(refusedRow(entry));
+    importList.replaceChildren(...rows);
+    if (importCommitButton) importCommitButton.disabled = importing || importChosen.size === 0;
+  }
+
+  /**
+   * One entry of the file: the box, the name, the address and the problems.
+   *
+   * The box of an address that needs the user's yes starts unticked: the box
+   * is the confirmation the design asks for.
+   */
+  function importRow(entry, index) {
+    const row = doc.createElement('div');
+    row.className = 'connector-import-row';
+    const box = doc.createElement('input');
+    box.type = 'checkbox';
+    box.dataset.index = String(index);
+    box.checked = !hasProblem(entry, 'connector.import.needsConfirmation');
+    if (box.checked) importChosen.add(index);
+    box.addEventListener('change', () => {
+      if (box.checked) importChosen.add(index);
+      else importChosen.delete(index);
+      if (importCommitButton) importCommitButton.disabled = importing || importChosen.size === 0;
+    });
+    // The box is named by the connector it chooses.
+    box.setAttribute('aria-label', entry.name ?? '');
+    const text = doc.createElement('span');
+    text.className = 'grow';
+    const name = doc.createElement('strong');
+    name.textContent = entry.name;
+    const meta = doc.createElement('small');
+    meta.className = 'muted';
+    meta.textContent = `${kindWord(entry.kind)} · ${kindWord(entry.authKind)}`;
+    const address = doc.createElement('small');
+    address.className = 'muted';
+    address.dir = 'ltr';
+    address.textContent = entry.address ?? '';
+    text.append(name, meta, address);
+    for (const problem of entry.problems ?? []) text.append(problemLine(problem));
+    row.append(box, text);
+    return row;
+  }
+
+  /** An entry that may not be saved: its name and the reason. */
+  function refusedRow(entry) {
+    const row = doc.createElement('div');
+    row.className = 'connector-import-row refused';
+    const text = doc.createElement('span');
+    text.className = 'grow';
+    const name = doc.createElement('strong');
+    name.textContent = entry.name ?? '';
+    text.append(name);
+    for (const problem of entry.problems ?? []) text.append(problemLine(problem));
+    row.append(text);
+    return row;
+  }
+
+  /** One problem of an entry, in the language of the page. */
+  function problemLine(problem) {
+    const line = doc.createElement('small');
+    line.className = 'muted connector-import-problem';
+    line.textContent = t(problem);
+    return line;
+  }
+
+  /** The word of a kind of connector, or of a sign-in. */
+  function kindWord(kind) {
+    if (kind === 'remote') return t('connector.kindRemote');
+    if (kind === 'local') return t('connector.kindLocal');
+    if (kind === 'bearer') return t('connector.authBearer');
+    if (kind === 'headers') return t('connector.authHeaders');
+    return t('connector.authNone');
+  }
+
+  /** Whether an entry of the file has a problem. */
+  function hasProblem(entry, problem) {
+    return (entry?.problems ?? []).includes(problem);
+  }
+
+  /** Saves the entries the user chose. */
+  async function commitImport() {
+    hide(importError);
+    if (!importSource) {
+      show(importError, t('connector.import.empty'));
+      return;
+    }
+    if (importing) return;
+    importing = true;
+    if (importCommitButton) importCommitButton.disabled = true;
+    try {
+      const answer = await ask('connectors-import-commit', { text: importSource, keys: [...importChosen] });
+      take(answer);
+      renderList();
+      renderDetail();
+      // An entry the store could not save is said, and the file stays so the
+      // user can try again.
+      const failed = (Array.isArray(answer?.imported) ? answer.imported : []).filter((one) => one?.saved === false);
+      if (failed.length) {
+        show(importError, `${t('connector.errFailed')} ${failed.map((one) => one.name).join(', ')}`);
+        // What was saved is not offered again: only the entries that failed
+        // stay selected, so a retry never saves a connector twice.
+        const saved = new Set((answer.imported ?? []).map((one, position) => (one?.saved === true ? position : -1)).filter((n) => n >= 0));
+        const keys = [...importChosen];
+        keys.forEach((key, position) => { if (saved.has(position)) importChosen.delete(key); });
+        renderImport();
+        return;
+      }
+      clearImport();
+      closeDialog(importDialog);
+    } catch (error) {
+      show(importError, importMessageOf(error));
+    } finally {
+      importing = false;
+      if (importCommitButton) importCommitButton.disabled = importChosen.size === 0;
+    }
+  }
+
+  /** The words of a failure of the import. */
+  function importMessageOf(error) {
+    const key = IMPORT_ERROR_WORDS[error?.code ?? ''];
+    if (key) return t(key);
+    return messageOf(error);
+  }
+
+  importButton?.addEventListener('click', () => { openImport(); });
+  importCancel?.addEventListener('click', () => { clearImport(); closeDialog(importDialog); });
+  importPreviewButton?.addEventListener('click', () => { previewImport(); });
+  importCommitButton?.addEventListener('click', () => { commitImport(); });
+  importText?.addEventListener('input', () => {
+    importSource = importText.value ?? '';
+    // The entries on the screen belong to the text that was read: a new text
+    // has to be read again before anything is saved.
+    importRun += 1;
+    importEntries = [];
+    importRefused = [];
+    importChosen.clear();
+    if (importList) importList.replaceChildren();
+    if (importCommitButton) importCommitButton.disabled = true;
+  });
+  // The dialog may also be closed with the Escape key: the text of the file
+  // goes with it.
+  importDialog?.addEventListener('close', () => { clearImport(); });
+  importFile?.addEventListener('change', async () => {
+    const file = importFile.files?.[0];
+    if (!file) return;
+    // The entries on the screen belong to the file before: they go at once,
+    // and an older read that ends later is dropped.
+    importRun += 1;
+    importEntries = [];
+    importRefused = [];
+    importChosen.clear();
+    if (importList) importList.replaceChildren();
+    if (importCommitButton) importCommitButton.disabled = true;
+    if (file.size > MAX_IMPORT_BYTES) {
+      show(importError, t('connector.import.tooLarge'));
+      return;
+    }
+    try {
+      const run = importRun;
+      const text = await file.text();
+      if (run !== importRun) return;
+      importSource = text;
+      if (importText) importText.value = text;
+      await previewImport();
+    } catch {
+      show(importError, t('connector.errFailed'));
+    }
+  });
 
   // --- the wiring -----------------------------------------------------------
 
