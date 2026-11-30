@@ -495,6 +495,10 @@ async function handleRequest(msg, sender) {
       return connectorService.review(msg.id);
     case 'connectors-approve':
       return connectorService.approve(msg.id, msg.reviewId, msg.choices);
+    case 'connectors-import-preview':
+      return connectorService.importPreview(msg.text ?? '');
+    case 'connectors-import-commit':
+      return connectorService.importCommit(msg.text ?? '', msg.keys ?? []);
     case 'tab-session':
       return sessionForTab(await chrome.tabs.get(msg.tabId));
     case 'bind-tab':
