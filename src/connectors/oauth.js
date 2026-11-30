@@ -125,6 +125,13 @@ function isPrivateIpv6(host) {
   if (text === '::1' || text === '::') return true;
   const mapped = text.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
   if (mapped) return isPrivateIpv4(mapped[1]);
+  // The same address as two groups of hexadecimal, the form a URL gives it.
+  const hexMapped = text.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMapped) {
+    const high = parseInt(hexMapped[1], 16);
+    const low = parseInt(hexMapped[2], 16);
+    return isPrivateIpv4(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+  }
   const head = text.split(':')[0] ?? '';
   if (/^f[cd][0-9a-f]{0,2}$/.test(head)) return true;
   if (/^fe[89ab][0-9a-f]?$/.test(head)) return true;
@@ -388,19 +395,19 @@ export function sameIssuer(left, right) {
  */
 export async function registerClient({ endpoint, redirectUri, clientName = CLIENT_NAME, fetch: fetchImpl, confirm = null }) {
   const url = await checkDiscoveredAddress(endpoint, { confirm, reason: 'the registration of the client' });
-  const body = new URLSearchParams({
+  // RFC 7591: the registration is a JSON document.
+  const body = JSON.stringify({
     client_name: clientName,
-    redirect_uris: redirectUri,
-    grant_types: 'authorization_code refresh_token',
-    response_types: 'code',
+    redirect_uris: [redirectUri],
+    grant_types: ['authorization_code', 'refresh_token'],
+    response_types: ['code'],
     token_endpoint_auth_method: 'none',
-    code_challenge_methods_supported: 'S256',
   });
   const { response, text } = await request(url, {
     fetch: fetchImpl,
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-    body: body.toString(),
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body,
     timeoutMs: TOKEN_TIMEOUT_MS,
   });
   const document = asJson(text);

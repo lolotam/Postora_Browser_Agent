@@ -472,3 +472,10 @@ test('the token is in no log line', async () => {
   assert.ok(token, 'the sign-in gave a token');
   assert.ok(!lines.join('\n').includes(token), 'the token is in no log line');
 });
+
+test('a private address written as a mapped IPv6 in hexadecimal is still private', async () => {
+  const { privateAddressKind } = await import('../src/connectors/oauth.js');
+  assert.notEqual(privateAddressKind(new URL('https://[::ffff:127.0.0.1]/').hostname), '');
+  assert.notEqual(privateAddressKind(new URL('https://[::ffff:10.0.0.5]/').hostname), '');
+  assert.equal(privateAddressKind('example.com'), '');
+});

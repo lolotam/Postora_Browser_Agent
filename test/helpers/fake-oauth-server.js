@@ -195,12 +195,18 @@ export async function startFakeOAuthServer(options = {}) {
     }
     // The registration of a client.
     if (url.pathname === '/register' && req.method === 'POST') {
-      const form = formOf(body);
+      let form = {};
+      try {
+        form = JSON.parse(body);
+      } catch {
+        sendJson(res, 400, { error: 'invalid_client_metadata' });
+        return;
+      }
       state.registrations.push(form);
       sendJson(res, 201, {
         client_id: 'client_of_the_test',
         client_id_issued_at: 1,
-        redirect_uris: String(form.redirect_uris ?? '').split(/\s+/).filter(Boolean),
+        redirect_uris: Array.isArray(form.redirect_uris) ? form.redirect_uris : [],
         token_endpoint_auth_method: 'none',
       });
       return;
