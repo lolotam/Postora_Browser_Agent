@@ -1,4 +1,8 @@
 // Inline autocomplete above the composer for `/` commands and `@` project files.
+//
+// The `@` also names the connectors that are on: choosing one writes its name
+// into the draft and attaches it to this chat. Attaching is a hint for the
+// agent, and the name is enough for it to find the connector on its own.
 
 export const SLASH_COMMANDS = [
   { id: '/compact', label: '/compact', insert: '/compact ', descriptionKey: 'chat.compactHint' },
@@ -41,17 +45,20 @@ export function parseAutocompleteTrigger(text, cursor = text.length) {
   return null;
 }
 
-export function createComposerAutocomplete({ input, list, getSessionId, getProject, request, t, resize }) {
+export function createComposerAutocomplete({ input, list, getSessionId, getProject, getConnectors, onAttachConnector, request, t, resize }) {
   let items = [];
   let activeIndex = 0;
   let trigger = null;
   let loadSeq = 0;
+  /** How many of the items are connectors: the `@` of a connector is its own. */
+  let connectorCount = 0;
 
   function hide() {
     loadSeq += 1;
     items = [];
     activeIndex = 0;
     trigger = null;
+    connectorCount = 0;
     if (list) {
       list.hidden = true;
       list.replaceChildren();
@@ -123,12 +130,36 @@ export function createComposerAutocomplete({ input, list, getSessionId, getProje
     input.setSelectionRange?.(nextCursor, nextCursor);
     resize?.();
     input.focus?.();
+    // A connector that was chosen is attached to this chat: the name in the
+    // draft is a hint for the agent, and the chip above the text box shows it.
+    item.onPick?.();
     if (item.keepOpen) {
       void update();
     } else {
       hide();
     }
     return true;
+  }
+
+  /**
+   * The connectors that the `@` offers: the ones that are on, and whose name
+   * holds what was typed after the `@`.
+   */
+  function connectorItems(nextTrigger) {
+    const list = getConnectors?.();
+    if (!Array.isArray(list)) return [];
+    const needle = String(nextTrigger.query ?? '').toLowerCase();
+    return list
+      .filter((connector) => connector && typeof connector.name === 'string' && connector.name)
+      .filter((connector) => !needle || connector.name.toLowerCase().includes(needle))
+      .slice(0, 8)
+      .map((connector) => ({
+        id: `connector:${connector.id}`,
+        label: connector.name,
+        insert: `@${connector.name} `,
+        description: t ? t(connector.kind === 'local' ? 'composer.connectorLocal' : 'composer.connectorRemote') : '',
+        onPick: () => { onAttachConnector?.(connector.id); },
+      }));
   }
 
   async function update() {
@@ -152,24 +183,29 @@ export function createComposerAutocomplete({ input, list, getSessionId, getProje
       render();
       return;
     }
-    // `@` file autocomplete: only when a project is linked and a non-empty query is typed
-    // (a bare `@` opens the project file chooser dialog in project.js).
+    // `@`: the connectors that are on come first, then the files of the
+    // project. A bare `@` opens the project file chooser dialog (project.js),
+    // so the files need a query of their own.
+    const connectors = connectorItems(nextTrigger);
     const project = getProject?.();
-    if (!project || !nextTrigger.query) {
+    const wantsFiles = Boolean(project) && Boolean(nextTrigger.query);
+    if (!connectors.length && !wantsFiles) {
       hide();
       return;
     }
     trigger = nextTrigger;
-    items = [];
+    items = connectors;
+    connectorCount = connectors.length;
     activeIndex = 0;
     render();
+    if (!wantsFiles) return;
     const sessionId = getSessionId?.();
     try {
       const data = await request('project-list-ui', { sessionId, path: nextTrigger.directory });
       if (seq !== loadSeq || sessionId !== getSessionId?.()) return;
       const needle = nextTrigger.prefix.toLowerCase();
       const entries = Array.isArray(data?.entries) ? data.entries : [];
-      items = entries
+      const files = entries
         .filter((entry) => !needle || String(entry.name ?? '').toLowerCase().includes(needle))
         .slice(0, 8)
         .map((entry) => {
@@ -182,10 +218,12 @@ export function createComposerAutocomplete({ input, list, getSessionId, getProje
             keepOpen: Boolean(entry.directory),
           };
         });
+      items = [...connectors, ...files];
       activeIndex = 0;
       render();
     } catch {
-      if (seq === loadSeq) hide();
+      // The files did not come: the connectors that are on are still offered.
+      if (seq === loadSeq && !items.length) hide();
     }
   }
 
@@ -228,6 +266,8 @@ export function createComposerAutocomplete({ input, list, getSessionId, getProje
     hide,
     isOpen: () => Boolean(list && !list.hidden && items.length > 0),
     items: () => [...items],
+    /** Whether the list offers a connector: the `@` of the project then waits. */
+    hasConnectorItems: () => connectorCount > 0,
     pickIndex: (index) => (items[index] ? applyItem(items[index]) : false),
   };
 }

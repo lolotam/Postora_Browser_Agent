@@ -126,6 +126,29 @@ html[dir="rtl"] body { letter-spacing: 0; }
   display: flex; flex-direction: column; gap: 2px; max-width: calc(100vw - 24px);
 }
 .plus-popover { inline-size: 250px; }
+/* The connectors of the `+` menu: a checkbox that attaches one to this chat
+   and the switch that turns it on. The list is inside the same popover. */
+.plus-popover:has(#connectorsMenu:not([hidden])) { inline-size: 280px; }
+.connector-menu-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; max-height: 40vh; overflow-y: auto; }
+.connector-menu-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 10px; }
+.connector-menu-row:hover { background: var(--surface-2); }
+.connector-menu-attach {
+  display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; text-align: start;
+  border: 0; background: transparent; padding: 4px 2px; cursor: pointer; color: inherit; font: inherit;
+}
+.connector-menu-attach strong { display: block; font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.connector-menu-attach small { display: block; font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.connector-menu-check {
+  flex: none; width: 16px; height: 16px; border: 1px solid var(--border-strong); border-radius: 5px;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 11px; color: transparent;
+}
+.connector-menu-attach[aria-checked="true"] .connector-menu-check { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.connector-menu-note { margin: 4px 6px; font-size: 11px; line-height: 1.4; }
+.connector-menu-ask { margin: 4px 6px; padding: 8px; border: 1px solid var(--border); border-radius: 10px; display: flex; flex-direction: column; gap: 6px; }
+.connector-menu-ask strong { font-size: 12.5px; }
+.connector-menu-ask p { margin: 0; font-size: 11.5px; line-height: 1.4; }
+.connector-menu-ask-buttons { gap: 6px; }
+.connector-menu-ask-buttons .menu-row { padding: 6px 8px; font-size: 12px; }
 .access-popover { inline-size: 300px; padding: 8px; gap: 4px; }
 .access-popover-header { font-size: 12px; color: var(--muted); font-weight: 500; padding: 4px 8px 2px; }
 .access-option {
