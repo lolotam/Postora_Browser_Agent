@@ -97,9 +97,6 @@ export function createConfirmChannel({ timeoutMs = CONFIRM_TIMEOUT_MS, isTrusted
         waiting.delete(id);
         resolve(false);
       }, timeoutMs);
-      // The worker may not hold the process open for a question nobody
-      // answers, so the timer does not keep it alive.
-      timer?.unref?.();
       waiting.set(id, { port, resolve, timer });
       try {
         port.postMessage(question);
