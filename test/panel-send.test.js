@@ -19,7 +19,7 @@ const chatSource = source.slice(source.indexOf('function closeVoice('), source.i
 const finishTaskSource = source.slice(source.indexOf('function finishVoiceTask('), source.indexOf('\nfunction cancelVoiceTask('));
 const connectSource = source.slice(source.indexOf('function connect('), source.indexOf('\n// Picking the session'));
 
-function panel({ postMessage = () => {}, picking = null } = {}) {
+function panel({ postMessage = () => {}, picking = null, attached = [] } = {}) {
   const elements = new Map();
   const context = vm.createContext({
     Promise, DOMException, speechLocale,
@@ -33,6 +33,8 @@ function panel({ postMessage = () => {}, picking = null } = {}) {
     },
     t: (key) => key, renderFiles() {}, resizeComposer() {}, connect() {}, showTabSession: async () => {},
     packFiles: (text) => ({ task: text, display: text, images: [] }),
+    // The connectors the user attached to this chat travel with the task.
+    connectorsMenu: { attachedIds: () => attached },
   });
   vm.runInContext(`${send}\n${composer}\n${questionSource}\n${chatSource}`, context);
   return context;
@@ -41,6 +43,17 @@ function panel({ postMessage = () => {}, picking = null } = {}) {
 test('composer submission returns the real send failure instead of claiming success', async () => {
   const app = panel({ postMessage: () => { throw new Error('port disconnected'); } });
   await assert.rejects(app.submitComposer('voice task'), /port disconnected/);
+});
+
+test('the task carries the connectors the user attached to this chat', async () => {
+  const posted = [];
+  const app = panel({ postMessage: (message) => posted.push(message), attached: ['c_1', 'c_2'] });
+  await app.submitComposer('a task');
+  assert.deepEqual(posted[0].attachedConnectors, ['c_1', 'c_2']);
+  const none = [];
+  const other = panel({ postMessage: (message) => none.push(message) });
+  await other.submitComposer('a task');
+  assert.equal(none[0].attachedConnectors, undefined, 'a chat without attached connectors names none');
 });
 
 test('a voice submission cancelled while picking a session never reaches the port', async () => {

@@ -175,20 +175,50 @@
     <form id="composer">
       <ul id="pending" class="pending" hidden></ul>
       <ul id="fileChips" class="file-chips" hidden></ul>
+      <!-- The connectors the user attached to this chat. They are a hint for
+           the agent, and they belong to this chat alone. -->
+      <ul id="connectorChips" class="connector-chips" hidden></ul>
       <div id="projectChip" class="project-chip" hidden></div>
       <ul id="composerSuggest" class="composer-suggest" role="listbox" hidden></ul>
       <div class="composer-box" id="composerBox">
         <div id="composerPlusMenu" class="composer-popover plus-popover" role="menu" hidden>
-          <button type="button" class="menu-row" id="uploadFilesBtn" role="menuitem">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.82-2.83l8.48-8.48" /></svg>
-            <span class="grow" data-i18n="composer.uploadFiles"></span>
-            <kbd class="menu-shortcut" dir="ltr">Ctrl+U</kbd>
-          </button>
-          <button type="button" class="menu-row" id="projectBtn" role="menuitem" aria-haspopup="dialog" data-i18n-title="project.link">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2-3h9v16H3z" /><path d="M8 4h8" /></svg>
-            <span class="grow" data-i18n="project.addToProject"></span>
-            <svg class="submenu-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
-          </button>
+          <div id="composerPlusMain" role="group">
+            <button type="button" class="menu-row" id="uploadFilesBtn" role="menuitem">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.82-2.83l8.48-8.48" /></svg>
+              <span class="grow" data-i18n="composer.uploadFiles"></span>
+              <kbd class="menu-shortcut" dir="ltr">Ctrl+U</kbd>
+            </button>
+            <button type="button" class="menu-row" id="projectBtn" role="menuitem" aria-haspopup="dialog" data-i18n-title="project.link">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2-3h9v16H3z" /><path d="M8 4h8" /></svg>
+              <span class="grow" data-i18n="project.addToProject"></span>
+              <svg class="submenu-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+            </button>
+            <button type="button" class="menu-row" id="connectorsMenuBtn" role="menuitem" aria-haspopup="menu" aria-expanded="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 13.5a4 4 0 0 0 6 .5l2-2a4 4 0 0 0-6-6l-1 1" /><path d="M13.5 10.5a4 4 0 0 0-6-.5l-2 2a4 4 0 0 0 6 6l1-1" /></svg>
+              <span class="grow" data-i18n="composer.connectors"></span>
+              <svg class="submenu-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+            </button>
+          </div>
+          <!-- The connectors of the menu: a checkbox that attaches one to this
+               chat, and the switch that turns it on everywhere. -->
+          <div id="connectorsMenu" role="group" hidden>
+            <div class="access-popover-header" data-i18n="composer.connectorsTitle"></div>
+            <ul id="connectorsMenuList" class="connector-menu-list" role="none"></ul>
+            <p id="connectorsMenuEmpty" class="muted connector-menu-note" hidden data-i18n="composer.connectorsEmpty"></p>
+            <p id="connectorsMenuHint" class="muted connector-menu-note" hidden data-i18n="composer.connectorsHint"></p>
+            <p id="connectorsMenuError" class="connector-review-warning" hidden></p>
+            <div id="connectorsMenuAsk" class="connector-menu-ask" hidden>
+              <strong id="connectorsMenuAskTitle"></strong>
+              <p id="connectorsMenuAskText" class="muted"></p>
+              <div class="row connector-menu-ask-buttons">
+                <button type="button" class="menu-row" id="connectorsMenuAskOn" data-i18n="composer.connectorAskOn"></button>
+                <button type="button" class="menu-row" id="connectorsMenuAskNo" data-i18n="composer.connectorAskNo"></button>
+              </div>
+            </div>
+            <button type="button" class="menu-row" id="connectorsMenuManage" role="menuitem">
+              <span class="grow" data-i18n="composer.connectorsManage"></span>
+            </button>
+          </div>
         </div>
         <div id="accessMenu" class="composer-popover access-popover" role="menu" hidden>
           <div class="access-popover-header" data-i18n="access.menuTitle"></div>
@@ -360,6 +390,11 @@
         <button type="button" class="settings-row" data-section="language" data-search="language interface reply arabic english" id="settingsRowLanguage">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h12M9 3v2M5 5c0 6 6 10 9 11M13 5c0 6-6 10-10 11M14 21l4-11 4 11M16 17h4" /></svg>
           <span class="grow"><strong data-i18n="sec.language"></strong><small id="sumLanguage"></small></span>
+          <svg class="chev-forward" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
+        </button>
+        <button type="button" class="settings-row" data-section="connectors" data-search="connectors mcp server tools keys" id="settingsRowConnectors">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5M15 3v5M6 8h12v5a6 6 0 0 1-12 0zM12 19v-3" /></svg>
+          <span class="grow"><strong data-i18n="sec.connectors"></strong><small id="sumConnectors"></small></span>
           <svg class="chev-forward" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
         </button>
         <button type="button" class="settings-row" data-section="account" data-search="account google drive backup restore sign in" id="settingsRowAccount">
@@ -727,6 +762,58 @@
       </div>
     </div>
 
+    <div class="settings-page" id="page-connectors" hidden>
+      <h2 tabindex="-1" data-i18n="head.connectors"></h2>
+      <p class="section-desc muted" data-i18n="sec.connectorsDesc"></p>
+      <div class="row connectors-actions">
+        <button type="button" class="primary" id="connectorsAdd" data-i18n="connector.add"></button>
+        <button type="button" id="connectorsImport" data-i18n="connector.importAction"></button>
+      </div>
+      <div id="connectorsList" class="connector-list"></div>
+      <p class="muted" id="connectorsEmpty" hidden data-i18n="connector.empty"></p>
+      <p class="error" id="connectorsError" role="status" hidden></p>
+    </div>
+
+    <!-- The page of one connector: its name, its address, its sign-in, the
+         list of its tools and what the last test found. -->
+    <div class="settings-page" id="page-connector" hidden>
+      <h2 tabindex="-1" data-i18n="head.connector"></h2>
+      <div class="card">
+        <div class="row between">
+          <strong id="connectorName"></strong>
+          <label class="check switch"><input type="checkbox" id="connectorEnabled" role="switch" data-i18n-title="connector.active" /></label>
+        </div>
+        <p class="muted" id="connectorAddress" dir="ltr" hidden></p>
+        <p class="muted" id="connectorSignIn"></p>
+        <div class="row" id="connectorSignInRow" hidden>
+          <button type="button" id="connectorSignInBtn" disabled data-i18n="connector.signInAction"></button>
+          <small class="muted" data-i18n="connector.signInNote"></small>
+        </div>
+        <p class="muted" id="connectorStatus"></p>
+        <p class="error" id="connectorLastError" role="status" hidden></p>
+        <div class="row">
+          <button type="button" id="connectorTest" data-i18n="connector.test"></button>
+          <button type="button" id="connectorEdit" data-i18n="connector.edit"></button>
+          <button type="button" id="connectorRemove" data-i18n="connector.remove"></button>
+        </div>
+        <p class="error" id="connectorError" role="status" hidden></p>
+      </div>
+      <div class="card">
+        <label class="switch-row">
+          <span class="grow"><strong data-i18n="connector.askEveryCall"></strong><small class="muted" data-i18n="connector.askEveryCallDesc"></small></span>
+          <input type="checkbox" id="connectorAskEveryCall" role="switch" />
+        </label>
+      </div>
+      <div class="card">
+        <div class="row between">
+          <strong data-i18n="connector.tools"></strong>
+          <button type="button" id="connectorReview" data-i18n="connector.review"></button>
+        </div>
+        <div id="connectorTools" class="connector-tools"></div>
+        <p class="muted" id="connectorToolsNote"></p>
+      </div>
+    </div>
+
     <div class="settings-page" id="page-account" hidden>
       <h2 tabindex="-1" data-i18n="head.account"></h2>
       <p class="section-desc muted" data-i18n="sec.accountDesc"></p>
@@ -847,6 +934,114 @@
     <p id="projectDirectory" class="muted" dir="ltr"></p>
     <div id="projectFiles" class="project-files"></div>
   </dialog>
+  <!-- The dialog that adds a connector and the one that changes it. Only the
+       website tab works for now: a local connector and an import come later,
+       and their tabs say so instead of pretending. The key fields take the
+       keys; the address never does. -->
+  <dialog id="connectorDialog" class="access-warning connector-dialog" aria-labelledby="connectorDialogTitle">
+    <h2 id="connectorDialogTitle" data-i18n="connector.addTitle"></h2>
+    <div class="connector-tabs" role="tablist">
+      <button type="button" role="tab" id="connectorTabWebsite" aria-selected="true" data-i18n="connector.tabWebsite"></button>
+      <button type="button" role="tab" id="connectorTabLocal" aria-selected="false" disabled data-i18n="connector.tabLocal" data-i18n-title="connector.tabLater"></button>
+      <button type="button" role="tab" id="connectorTabImport" aria-selected="false" disabled data-i18n="connector.tabImport" data-i18n-title="connector.tabLater"></button>
+    </div>
+    <div class="fields">
+      <label class="field">
+        <span data-i18n="connector.name"></span>
+        <input id="connectorNameInput" type="text" autocomplete="off" />
+      </label>
+      <label class="field">
+        <span data-i18n="connector.address"></span>
+        <input id="connectorAddressInput" type="url" dir="ltr" autocomplete="off" />
+      </label>
+      <label class="field">
+        <span data-i18n="connector.signIn"></span>
+        <select id="connectorAuthType">
+          <option value="none" data-i18n="connector.authNone"></option>
+          <option value="bearer" data-i18n="connector.authBearer"></option>
+          <option value="headers" data-i18n="connector.authHeaders"></option>
+          <option value="oauth" data-i18n="connector.authOauth"></option>
+        </select>
+      </label>
+      <label class="field" id="connectorTokenField" hidden>
+        <span data-i18n="connector.token"></span>
+        <input id="connectorTokenInput" type="password" dir="ltr" autocomplete="off" />
+      </label>
+      <div class="fields" id="connectorHeadersField" hidden>
+        <p class="muted" data-i18n="connector.headersHint"></p>
+        <label class="field">
+          <span data-i18n="connector.headerName"></span>
+          <input id="connectorHeaderName" type="text" dir="ltr" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span data-i18n="connector.headerValue"></span>
+          <input id="connectorHeaderValue" type="password" dir="ltr" autocomplete="off" />
+        </label>
+      </div>
+      <label class="check connector-confirm" id="connectorConfirmField" hidden>
+        <input type="checkbox" id="connectorConfirm" />
+        <span data-i18n="connector.confirmAddress"></span>
+      </label>
+      <p class="muted" id="connectorConfirmNote" data-i18n="connector.confirmAddressNote" hidden></p>
+      <label class="check">
+        <input type="checkbox" id="connectorSecretAddress" />
+        <span data-i18n="connector.secretAddress"></span>
+      </label>
+      <p class="muted" data-i18n="connector.keyHint"></p>
+      <p class="error" id="connectorDialogError" role="status" hidden></p>
+    </div>
+    <div class="row end">
+      <button type="button" id="connectorDialogCancel" data-i18n="common.cancel"></button>
+      <button type="button" class="primary" id="connectorDialogSave" data-i18n="common.save"></button>
+    </div>
+  </dialog>
+
+  <!-- The review of the list of the tools. The text of the tools is the text
+       of the server, and the page says so before the user approves it. -->
+  <dialog id="connectorReviewDialog" class="access-warning connector-review" aria-labelledby="connectorReviewTitle">
+    <h2 id="connectorReviewTitle" tabindex="-1" data-i18n="connector.reviewTitle"></h2>
+    <p class="muted" data-i18n="connector.reviewDesc"></p>
+    <p class="connector-review-warning" data-i18n="connector.serverTextWarning"></p>
+    <div id="connectorReviewTools" class="connector-tools"></div>
+    <p class="error" id="connectorReviewError" role="status" hidden></p>
+    <div class="row end">
+      <button type="button" id="connectorReviewCancel" data-i18n="common.cancel"></button>
+      <button type="button" class="primary" id="connectorReviewApprove" data-i18n="connector.approve"></button>
+    </div>
+  </dialog>
+
+  <!-- The removal of a connector asks first: its keys go with it. -->
+  <dialog id="connectorRemoveDialog" class="access-warning" aria-labelledby="connectorRemoveTitle">
+    <h2 id="connectorRemoveTitle" data-i18n="connector.removeTitle"></h2>
+    <p id="connectorRemoveText" class="muted"></p>
+    <div class="row end">
+      <button type="button" id="connectorRemoveCancel" data-i18n="common.cancel"></button>
+      <button type="button" class="primary" id="connectorRemoveConfirm" data-i18n="connector.removeConfirm"></button>
+    </div>
+  </dialog>
+
+  <!-- The import of an mcp.json file. The text is read, shown for review and
+       thrown away: it never stays in the page. -->
+  <dialog id="connectorImportDialog" class="access-warning connector-dialog" aria-labelledby="connectorImportTitle">
+    <h2 id="connectorImportTitle" data-i18n="connector.importTitle"></h2>
+    <p class="muted" data-i18n="connector.importDesc"></p>
+    <label class="field">
+      <span data-i18n="connector.importPaste"></span>
+      <textarea id="connectorImportText" rows="6" dir="ltr" autocomplete="off" spellcheck="false"></textarea>
+    </label>
+    <label class="field">
+      <span data-i18n="connector.importFile"></span>
+      <input id="connectorImportFile" type="file" accept="application/json,.json" />
+    </label>
+    <button type="button" id="connectorImportPreview" data-i18n="connector.importPreview"></button>
+    <div id="connectorImportList" class="connector-import-list"></div>
+    <p class="error" id="connectorImportError" role="status" hidden></p>
+    <div class="row end">
+      <button type="button" id="connectorImportCancel" data-i18n="common.cancel"></button>
+      <button type="button" class="primary" id="connectorImportCommit" data-i18n="connector.importAction" disabled></button>
+    </div>
+  </dialog>
+
   <script type="module" src="panel.js"></script>
 </body>
 </html>

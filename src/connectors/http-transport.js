@@ -81,6 +81,29 @@ export function validateConnectorUrl(raw) {
 }
 
 /**
+ * Whether an address needs the user to say that they know it.
+ *
+ * An address that is not https travels in the clear, and an address that
+ * points into a network of the user's own may be a machine nobody else may
+ * reach. Both are asked about in the add dialog, with the address shown.
+ */
+export function addressNeedsConfirmation(raw) {
+  let url = null;
+  try {
+    url = new URL(String(raw ?? '').trim());
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:') return true;
+  const host = url.hostname.toLowerCase();
+  // A literal address, a name of the local network and a name with one part
+  // all point at something the user knows and the world cannot name.
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) return true;
+  if (host === 'localhost' || host.endsWith('.local')) return true;
+  return !host.includes('.');
+}
+
+/**
  * One header the user set by hand, checked against the rules of the design:
  * a real header name, no line break and no other control character in the
  * value, and none of the headers the extension sets itself.
@@ -231,7 +254,11 @@ export class HttpTransport {
   constructor({ url, auth, fetch: fetchImpl, authProvider = null, connector = null } = {}) {
     this.#url = validateConnectorUrl(url);
     this.#auth = buildAuth(auth);
-    this.#fetch = fetchImpl ?? globalThis.fetch;
+    // The browser's fetch needs its own global object as `this`: a call that
+    // carries the transport as `this` is an illegal invocation, and the
+    // request never leaves the browser. The wrapper keeps the call legal in
+    // the browser and in Node.
+    this.#fetch = fetchImpl ?? ((...args) => globalThis.fetch(...args));
     this.#authProvider = authProvider;
     this.#connector = connector;
     this.#baseSecrets = [...this.#auth.secrets];

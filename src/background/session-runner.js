@@ -48,6 +48,29 @@ const SECRET_PREVIEW = '••••••••';
 const UUID_SEGMENT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_TOKEN_SEGMENT = /^[0-9a-f]{16,}$/i;
 const DIGIT_TOKEN_SEGMENT = /^\d{12,}$/;
+// How many connectors one task may name as attached. It is a hint for the
+// model, not a permission, and the list of the connectors is short anyway.
+const ATTACHED_LIMIT = 32;
+
+/**
+ * The ids of the connectors a panel named as attached to its chat.
+ *
+ * They come from the panel of the user, and they only decide which connectors
+ * the block of the prompt lists first. An id that the store does not know is
+ * ignored later, when the list of the connectors is read.
+ */
+export function attachedConnectorIds(value) {
+  if (!Array.isArray(value)) return [];
+  const ids = [];
+  for (const id of value) {
+    if (typeof id !== 'string') continue;
+    const wanted = id.trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(wanted)) continue;
+    if (!ids.includes(wanted)) ids.push(wanted);
+    if (ids.length >= ATTACHED_LIMIT) break;
+  }
+  return ids;
+}
 
 /**
  * True when a URL path segment looks like an opaque token or credential rather
@@ -382,6 +405,10 @@ export class SessionRunner {
       // the user. The agent never starts one.
       askStart: (detail) => this.askLocalStart(detail),
     });
+    // The connectors the user attached to this chat, as the last task named
+    // them. They are a hint for the model: the ones that are attached are
+    // listed first in the block of the prompt.
+    this.attachedConnectors = [];
     this.access = new AccessAuthority({
       sessionId: this.id,
       initialMode: initialAccessMode,
@@ -479,8 +506,8 @@ export class SessionRunner {
     // /compact is a command to this worker, never a task or a message for the model.
     const command = msg.type === 'run' || msg.type === 'steer' ? parseCompactCommand(msg.text) : null;
     if (command) this.requestCompact(command.focus, msg.mode);
-    else if (msg.type === 'run') this.start(msg.text, { display: msg.display, images: msg.images, tabId: msg.tabId, voiceLanguage: msg.voiceLanguage });
-    else if (msg.type === 'steer') this.steer(msg.text, msg.mode, { display: msg.display, images: msg.images });
+    else if (msg.type === 'run') this.start(msg.text, { display: msg.display, images: msg.images, tabId: msg.tabId, voiceLanguage: msg.voiceLanguage, attached: msg.attachedConnectors });
+    else if (msg.type === 'steer') this.steer(msg.text, msg.mode, { display: msg.display, images: msg.images, attached: msg.attachedConnectors });
     else if (msg.type === 'steer-now') this.sendNow(msg.id);
     else if (msg.type === 'steer-cancel') this.dropMessage(msg.id);
     else if (msg.type === 'stop') this.stop();
@@ -870,16 +897,16 @@ export class SessionRunner {
    * next turn; "interrupt": its current turn is cut short to read it now; "queue":
    * it waits for the task to finish and then starts the follow-up task.
    */
-  steer(text, mode = 'next-step', { display, images } = {}) {
+  steer(text, mode = 'next-step', { display, images, attached } = {}) {
     const clean = String(text ?? '').trim();
     if (!clean) return;
     const shown = display || clean;
-    const attached = Array.isArray(images) ? images : [];
+    const attachedImages = Array.isArray(images) ? images : [];
     if (!this.running) {
-      this.start(clean, { display: shown, images: attached });
+      this.start(clean, { display: shown, images: attachedImages, attached });
       return;
     }
-    this.enqueue({ id: crypto.randomUUID(), text: shown, model: clean, images: attached, mode: ['interrupt', 'queue'].includes(mode) ? mode : 'next-step', now: mode === 'interrupt' });
+    this.enqueue({ id: crypto.randomUUID(), text: shown, model: clean, images: attachedImages, attached, mode: ['interrupt', 'queue'].includes(mode) ? mode : 'next-step', now: mode === 'interrupt' });
   }
 
   /** A message or /compact request that waits for the running task; "interrupt" cuts the current turn short. */
@@ -912,7 +939,7 @@ export class SessionRunner {
     if (!this.running) {
       this.dropMessage(id);
       if (item.compact) this.compactAndSettle({ focus: item.compact.focus });
-      else this.start(item.model || item.text, { display: item.text, images: item.images });
+      else this.start(item.model || item.text, { display: item.text, images: item.images, attached: item.attached });
       return;
     }
     item.now = true;
@@ -1156,21 +1183,28 @@ export class SessionRunner {
     const next = texts.map((m) => m.model || m.text).join('\n\n');
     const nextImages = texts.flatMap((m) => m.images ?? []);
     const nextShown = texts.map((m) => m.text).join('\n\n');
+    // The connectors the waiting messages named: the last one that named any
+    // wins, so the follow-up task lists what the user chose last.
+    const nextAttached = [...texts].reverse().map((m) => m.attached).find((ids) => Array.isArray(ids) && ids.length);
     for (const m of texts) this.dropMessage(m.id);
-    this.start(next, { display: nextShown, images: nextImages });
+    this.start(next, { display: nextShown, images: nextImages, attached: nextAttached });
   }
 
-  async start(text, { display, images, tabId, voiceLanguage, resumed = false } = {}) {
+  async start(text, { display, images, tabId, voiceLanguage, attached: attachedIds, resumed = false } = {}) {
     if (this.running) {
       this.emit({ type: 'error', message: 'A task is already running in this session. Stop it first.' });
       return;
     }
     const shown = display || text;
-    const attached = Array.isArray(images) ? images : [];
+    const attachedImages = Array.isArray(images) ? images : [];
+    // The connectors the user attached to this chat came with the task. They
+    // are a hint for the model, and they are kept with the task so a resumed
+    // one keeps them too.
+    this.setAttachedConnectors(attachedIds);
     const abort = new AbortController();
     this.abort = abort;
     this.tabLost = false;
-    this.continuation = { task: text, images: attached, tabId: tabId ?? null, at: Date.now() };
+    this.continuation = { task: text, images: attachedImages, tabId: tabId ?? null, at: Date.now(), attachedConnectors: this.attachedConnectors };
     // Extension API calls reset the service worker idle timer while the model thinks.
     const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(), KEEP_ALIVE_MS);
     this.notified.clear();
@@ -1222,7 +1256,7 @@ export class SessionRunner {
         execute,
         task: (resumed ? `Resume the interrupted task below from the current page and saved progress. Check the current state first. Never repeat a completed send, purchase, deletion or other side effect merely because the previous run stopped. If its outcome is uncertain, verify it before proceeding.\n\n${text}` : text) + (this.project ? `\n\n[Selected project: ${this.project.name}. Use project_list/read/write/run for its files and commands. File paths are relative to the selected root.]` : '') + describeTabContext(tab) + replyLanguageReminder(settings.replyLanguage),
         untrustedContext,
-        images: attached,
+        images: attachedImages,
         maxSteps: Math.max(1, Number(settings.maxSteps) || 40),
         signal: abort.signal,
         emit: (event) => this.emit(event),
@@ -1326,8 +1360,19 @@ export class SessionRunner {
 
   /** The ids of the connectors the user attached to this chat. */
   attachedConnectorIds() {
-    // The composer menu of the task (a later task) fills this in.
-    return [];
+    // The composer menu of the task fills this in.
+    return [...this.attachedConnectors];
+  }
+
+  /**
+   * Keeps the connectors the user attached to this chat.
+   *
+   * They come from the panel of the user and they only decide which
+   * connectors the block of the prompt lists first.
+   */
+  setAttachedConnectors(ids) {
+    this.attachedConnectors = attachedConnectorIds(ids);
+    return this.attachedConnectors;
   }
 
   /**
@@ -1359,7 +1404,7 @@ export class SessionRunner {
     const checkpoint = this.continuation;
     this.storedLog = this.session?.log ?? this.storedLog;
     this.session = null; // rebuild from saved history, without unfinished tool calls
-    return this.start(checkpoint.task, { images: checkpoint.images ?? [], tabId: tabId ?? checkpoint.tabId ?? undefined, resumed: true });
+    return this.start(checkpoint.task, { images: checkpoint.images ?? [], tabId: tabId ?? checkpoint.tabId ?? undefined, resumed: true, attached: checkpoint.attachedConnectors });
   }
 
   /**

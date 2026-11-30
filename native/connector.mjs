@@ -177,6 +177,11 @@ export function planConnector(spec = {}, { env = process.env, platform = process
       throw new ConnectorError(`"${name}" is not a usable name for an environment variable.`, { code: 'invalid-env' });
     }
   }
+  // A `.cmd` shim is read by a shell: the path of the program itself may not
+  // hold a character that shell acts on (a folder named with a `%` or an `&`).
+  if (resolved.kind === 'cmd' && SHELL_CHARACTERS.test(resolved.program)) {
+    throw new ConnectorError('The path of this .cmd program holds a character a shell acts on, so it is not started.', { code: 'invalid-command' });
+  }
   for (const argument of args) {
     if (/[\u0000\r\n]/.test(argument)) {
       throw new ConnectorError('An argument of a local connector may not hold a line break.', { code: 'invalid-argument' });
@@ -443,7 +448,9 @@ function kindOf(program) {
  */
 function findOnPath(name, { env = process.env, platform = process.platform } = {}) {
   const separator = platform === 'win32' ? ';' : ':';
-  const entries = String(env?.PATH ?? env?.Path ?? '').split(separator).filter(Boolean);
+  // Only absolute entries count: a relative one would be read from the folder
+  // the host happens to run in.
+  const entries = String(env?.PATH ?? env?.Path ?? '').split(separator).filter((entry) => entry && path.isAbsolute(entry));
   const extensions = platform === 'win32'
     ? String(env?.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
     : [''];

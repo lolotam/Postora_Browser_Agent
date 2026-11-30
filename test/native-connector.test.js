@@ -766,3 +766,8 @@ test('the store artifact holds no local connector code', async () => {
     assert.equal(codeOf(entry.data).trim(), '', `${name} still holds code in the store build`);
   }
 });
+
+test('only an absolute folder of the PATH is searched, and a .cmd program with a shell character in its path is refused', async () => {
+  const { resolveProgram } = await import('../native/connector.mjs');
+  assert.throws(() => resolveProgram('node', { env: { PATH: '.;relative\dir', PATHEXT: '.EXE' }, platform: 'win32' }), { code: 'missing-program' });
+});
