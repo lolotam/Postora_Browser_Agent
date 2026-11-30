@@ -1,0 +1,474 @@
+// The sign-in of a connector: the keys, the OAuth flow and the record of a
+// sign-in.
+//
+// The flow is tested against a fake authorization server that runs on the
+// computer itself. No test here reaches the internet.
+
+import { test, beforeEach, after } from 'node:test';
+import assert from 'node:assert/strict';
+
+// Minimal chrome.storage stand-in, the one the other storage tests use.
+const local = {};
+globalThis.chrome = {
+  storage: {
+    local: {
+      get: async (keys) => Object.fromEntries([].concat(keys).filter((key) => key in local).map((key) => [key, structuredClone(local[key])])),
+      set: async (obj) => Object.assign(local, structuredClone(obj)),
+      remove: async (key) => { delete local[key]; },
+    },
+  },
+};
+
+const { createAuthProvider } = await import('../src/connectors/auth.js');
+const { readAuthRecord } = await import('../src/connectors/auth-store.js');
+const { privateAddressKind } = await import('../src/connectors/oauth.js');
+const {
+  addConnector,
+  readConnectors,
+  removeConnector,
+  setConnectorEnabled,
+  updateConnector,
+} = await import('../src/connectors/store.js');
+const { createConnectorRegistry } = await import('../src/connectors/registry.js');
+const { startFakeOAuthServer } = await import('./helpers/fake-oauth-server.js');
+
+/** A clock a test can move by hand. */
+function fakeClock(start = 1_700_000_000_000) {
+  let value = start;
+  return {
+    now: () => value,
+    advance: (ms) => {
+      value += ms;
+    },
+  };
+}
+
+/**
+ * The sign-in of the test. The window of the sign-in is answered by the
+ * fake server, and every address is confirmed.
+ */
+function newProvider(over = {}) {
+  const asked = [];
+  const provider = createAuthProvider({
+    fetch: globalThis.fetch,
+    launchWebAuthFlow: async ({ url }) => {
+      const response = await fetch(url);
+      const body = await response.json();
+      return body.url;
+    },
+    getRedirectUrl: (path) => `https://extension.test/${path}`,
+    confirm: async (info) => {
+      asked.push(info);
+      return true;
+    },
+    ...over,
+  });
+  return { provider, asked };
+}
+
+/** A connector of the store, switched on, with a sign-in of its own. */
+async function oauthConnector(url, over = {}) {
+  const { revision, item } = await addConnector({
+    name: 'Acme',
+    kind: 'remote',
+    remote: { url },
+    auth: { type: 'oauth' },
+    ...over,
+  });
+  await setConnectorEnabled(item.id, true, { revision });
+  const [stored] = (await readConnectors()).items;
+  return stored;
+}
+
+/** The servers of the tests, closed when the run is over. */
+const servers = [];
+after(async () => {
+  for (const server of servers) await server.close();
+});
+
+/** A fake server that is closed when the run is over. */
+async function fakeServer(options = {}) {
+  const server = await startFakeOAuthServer(options);
+  servers.push(server);
+  return server;
+}
+
+beforeEach(() => {
+  for (const key of Object.keys(local)) delete local[key];
+});
+
+// --- the discovery -----------------------------------------------------------
+
+test('a private address is named as one, and a public name is not', () => {
+  assert.equal(privateAddressKind('localhost'), 'loopback');
+  assert.equal(privateAddressKind('127.0.0.1'), 'loopback');
+  assert.equal(privateAddressKind('::1'), 'loopback');
+  assert.equal(privateAddressKind('10.1.2.3'), 'private-ip');
+  assert.equal(privateAddressKind('172.16.0.1'), 'private-ip');
+  assert.equal(privateAddressKind('192.168.1.5'), 'private-ip');
+  assert.equal(privateAddressKind('169.254.1.1'), 'private-ip');
+  assert.equal(privateAddressKind('fd00::1'), 'private-ip');
+  assert.equal(privateAddressKind('printer.local'), 'local-name');
+  assert.equal(privateAddressKind('fileserver'), 'single-label');
+  assert.equal(privateAddressKind('mcp.example.com'), '');
+  assert.equal(privateAddressKind('8.8.8.8'), '');
+  assert.equal(privateAddressKind(''), '');
+});
+
+test('a public server whose metadata points at an internal address is stopped before any request', async () => {
+  const internal = await fakeServer();
+  const asked = [];
+  // The public server is answered by a stub, so no test reaches the internet.
+  const stubFetch = async (input, init) => {
+    const url = new URL(String(input));
+    asked.push(url.href);
+    if (url.hostname !== 'mcp.example.com') return fetch(input, init);
+    if (url.pathname.includes('/.well-known/oauth-protected-resource')) {
+      return new Response(JSON.stringify({
+        resource: 'https://mcp.example.com/mcp',
+        authorization_servers: [internal.issuer],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('', {
+      status: 401,
+      headers: { 'www-authenticate': 'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"' },
+    });
+  };
+  const { provider } = newProvider({ fetch: stubFetch, confirm: async () => false });
+  const item = {
+    id: 'c_public00001',
+    kind: 'remote',
+    remote: { url: 'https://mcp.example.com/mcp' },
+    auth: { type: 'oauth', token: '', headers: {}, env: {} },
+  };
+
+  await assert.rejects(provider.signIn(item), (error) => error.code === 'needs-approval');
+
+  assert.deepEqual(internal.state.requests, [], 'the internal address got no request at all');
+  assert.ok(!asked.some((url) => url.includes('127.0.0.1')), 'the internal address was never asked for');
+});
+
+test('the discovery finds the sign-in server of the metadata of the resource', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+
+  await provider.signIn(item);
+
+  const record = await readAuthRecord(item.id);
+  assert.equal(record.issuer, server.issuer, 'the issuer is the one of the sign-in server');
+  assert.notEqual(record.issuer, item.remote.url, 'the issuer is not the address of the MCP server');
+  assert.ok(server.state.metadata.includes('/.well-known/oauth-protected-resource/mcp'));
+  assert.ok(server.state.metadata.includes('/.well-known/oauth-authorization-server'));
+});
+
+test('a sign-in server that names another issuer is refused', async () => {
+  const server = await fakeServer({ metadataIssuer: 'http://127.0.0.1:1/other' });
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+
+  await assert.rejects(provider.signIn(item), (error) => error.code === 'issuer-mismatch');
+  assert.equal(server.state.tokens.length, 0, 'no token was asked for');
+});
+
+test('a sign-in server that says nothing about the secure code check is refused', async () => {
+  const server = await fakeServer({ noPkce: true });
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+
+  await assert.rejects(provider.signIn(item), (error) => error.code === 'no-pkce');
+  assert.equal(server.state.authorizations.length, 0, 'the user was not sent to the sign-in');
+});
+
+test('a sign-in that comes back with another state is refused', async () => {
+  const server = await fakeServer({ wrongState: true });
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+
+  await assert.rejects(provider.signIn(item), (error) => error.code === 'bad-state');
+  assert.equal(server.state.tokens.length, 0, 'no token was exchanged');
+  assert.equal(await readAuthRecord(item.id), null, 'no record of a sign-in was left');
+});
+
+// --- the requests of the flow ------------------------------------------------
+
+test('the resource parameter is in the authorization request and in the token request', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+
+  await provider.signIn(item);
+
+  const authorization = server.state.authorizations[0];
+  const token = server.state.tokens[0];
+  assert.equal(authorization.response_type, 'code');
+  assert.equal(authorization.resource, server.url, 'the resource is in the authorization request');
+  assert.equal(token.resource, server.url, 'the resource is in the token request');
+  assert.equal(token.grant_type, 'authorization_code');
+  assert.ok(authorization.client_id, 'the client id is in the authorization request');
+  assert.equal(token.client_id, authorization.client_id);
+  assert.equal(server.state.registrations.length, 1, 'the client registered itself');
+});
+
+test('the sign-in uses PKCE with S256 and the verifier never leaves the extension', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+
+  await provider.signIn(item);
+
+  const authorization = server.state.authorizations[0];
+  const token = server.state.tokens[0];
+  assert.equal(authorization.code_challenge_method, 'S256');
+  assert.ok(authorization.code_challenge, 'the challenge is in the authorization request');
+  assert.ok(token.code_verifier, 'the verifier is in the token request');
+  assert.notEqual(token.code_verifier, authorization.code_challenge, 'the challenge is not the verifier');
+});
+
+test('a server that registers no client needs a client id from the user', async () => {
+  const server = await fakeServer({ registration: false });
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+
+  await assert.rejects(provider.signIn(item), (error) => error.code === 'client-id-needed');
+
+  // With a client id of the user the sign-in goes on.
+  await provider.signIn(item, { clientId: 'client_of_the_user' });
+  assert.equal(server.state.authorizations[0].client_id, 'client_of_the_user');
+  assert.equal(server.state.registrations.length, 0, 'nothing was registered');
+});
+
+// --- the secret address of the connector -------------------------------------
+
+test('an address the user calls a secret is not given to the sign-in server as the resource', async () => {
+  const server = await fakeServer();
+  server.config.resource = `${server.url}/private-path`;
+  const { provider } = newProvider({
+    confirm: async ({ kind }) => kind !== 'secret-resource',
+  });
+  const item = await oauthConnector(`${server.url}/private-path`, {
+    remote: { url: `${server.url}/private-path`, secretAddress: true },
+  });
+
+  await provider.signIn(item);
+
+  const origin = new URL(server.url).origin;
+  assert.equal(server.state.authorizations[0].resource, origin, 'only the origin is given');
+  assert.equal(server.state.tokens[0].resource, origin, 'only the origin is given');
+  assert.ok(!JSON.stringify(server.state.authorizations).includes('private-path'), 'the secret part is not given');
+});
+
+test('the user may confirm that the whole address is given as the resource', async () => {
+  const server = await fakeServer();
+  server.config.resource = `${server.url}/private-path`;
+  const { provider, asked } = newProvider();
+  const item = await oauthConnector(`${server.url}/private-path`, {
+    remote: { url: `${server.url}/private-path`, secretAddress: true },
+  });
+
+  await provider.signIn(item);
+
+  assert.equal(server.state.authorizations[0].resource, `${server.url}/private-path`);
+  assert.ok(asked.some((info) => info.kind === 'secret-resource'), 'the user was asked about the secret address');
+});
+
+// --- the record of a sign-in -------------------------------------------------
+
+test('a record that does not belong to the connector is dropped', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+
+  // A record of another endpoint is of no use for this connector.
+  const record = await readAuthRecord(item.id);
+  local[`connectorAuth.${item.id}`] = { ...record, endpointHash: 'sha256:another-endpoint' };
+
+  const credential = await provider.credential(item);
+  assert.equal(credential.signedIn, false, 'the token of the record is not used');
+  assert.deepEqual(credential.headers, []);
+  assert.equal(await readAuthRecord(item.id), null, 'the record is dropped');
+
+  // A record of another shape is dropped as well.
+  local[`connectorAuth.${item.id}`] = { generation: 1, credential: { access: 'old-shape' } };
+  const other = await provider.credential(item);
+  assert.equal(other.signedIn, false);
+  assert.equal(await readAuthRecord(item.id), null);
+});
+
+// --- the refresh -------------------------------------------------------------
+
+test('an expired token is refreshed once when two calls arrive together', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  assert.equal(server.state.tokens.length, 1, 'the sign-in asked for a token once');
+
+  // The token is at the end of its life.
+  clock.advance(3700 * 1000);
+
+  const [first, second] = await Promise.all([provider.credential(item), provider.credential(item)]);
+
+  assert.equal(server.state.tokens.length, 2, 'the token was refreshed once');
+  assert.equal(server.state.tokens[1].grant_type, 'refresh_token');
+  assert.equal(first.signedIn, true);
+  assert.equal(second.signedIn, true);
+  assert.equal(first.headers[0].value, second.headers[0].value, 'both calls use the same token');
+  assert.equal(first.headers[0].value, `Bearer ${server.state.issued[1].access}`);
+});
+
+test('a refresh that fails does not try again and leaves the connector asking to sign in again', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600, refreshFails: true });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  clock.advance(3700 * 1000);
+
+  const failed = await provider.credential(item);
+  assert.equal(failed.signedIn, false, 'the sign-in is over');
+  assert.equal(server.state.tokens.length, 2, 'the refresh was tried once');
+
+  const state = await provider.state(item);
+  assert.equal(state.signedIn, false);
+  assert.equal(state.needsSignIn, true, 'the connector asks to sign in again');
+
+  const again = await provider.credential(item);
+  assert.equal(again.signedIn, false);
+  assert.equal(server.state.tokens.length, 2, 'the refresh did not try again');
+});
+
+test('a refresh does not use another token endpoint that a rediscovery names', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  const stored = await readAuthRecord(item.id);
+
+  // The metadata of the sign-in names another token endpoint.
+  server.config.tokenEndpoint = 'http://127.0.0.1:1/token';
+  clock.advance(3700 * 1000);
+
+  const result = await provider.credential(item);
+  assert.equal(result.signedIn, false, 'the refresh is refused');
+  assert.equal(server.state.tokens.length, 1, 'no token was asked for the other endpoint');
+  assert.equal((await readAuthRecord(item.id))?.tokens, null, 'the sign-in is over');
+  assert.notEqual(stored.tokenEndpoint, 'http://127.0.0.1:1/token');
+});
+
+// --- signing out and editing the address -------------------------------------
+
+test('signing out leaves no token behind', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  assert.ok((await readAuthRecord(item.id)).tokens.access, 'the sign-in has a token');
+
+  await provider.signOut(item);
+
+  const record = await readAuthRecord(item.id);
+  assert.equal(record.tokens, null, 'the record has no token any more');
+  const credential = await provider.credential(item);
+  assert.equal(credential.signedIn, false);
+  assert.deepEqual(credential.headers, []);
+});
+
+test('an endpoint edit clears the key of the connector and the record of the sign-in', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url, { auth: { type: 'oauth', token: '', headers: {}, env: {} } });
+  await provider.signIn(item);
+  assert.ok(local[`connectorAuth.${item.id}`], 'the sign-in has a record');
+
+  const { revision } = await readConnectors();
+  const changed = await updateConnector(item.id, { remote: { url: 'https://other.example.com/mcp' } }, { revision });
+
+  assert.equal(local[`connectorAuth.${item.id}`], undefined, 'the record of the old address is gone');
+  assert.equal(changed.item.auth.token, '', 'the key of the old address is gone');
+});
+
+test('removing a connector takes its sign-in with it', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  assert.ok(local[`connectorAuth.${item.id}`], 'the sign-in has a record');
+
+  const { revision } = await readConnectors();
+  await removeConnector(item.id, { revision });
+
+  assert.equal(local[`connectorAuth.${item.id}`], undefined, 'the record of the removed connector is gone');
+});
+
+// --- the whole flow ----------------------------------------------------------
+
+test('a fake sign-in server signs in, calls a tool, refreshes and signs out', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+
+  const registry = createConnectorRegistry({ authProvider: provider, now: clock.now });
+  try {
+    await registry.refresh({});
+    const state = registry.state();
+    assert.equal(state.connectors[0].status, 'review', 'the list of the tools waits for the user');
+    await registry.approveList(item.id, state.connectors[0].reviewId);
+    assert.equal(registry.state().connectors[0].status, 'ready');
+
+    // A tool of the connector is called with the token of the sign-in.
+    const result = await registry.callTool(item.id, 'echo', { text: 'hello' });
+    assert.match(JSON.stringify(result.result), /Called echo/);
+    assert.ok(server.state.accepted.length >= 1, 'the call carried the token');
+    assert.ok(
+      server.state.accepted.every((token) => token === server.state.issued[0].access),
+      'every request carried the token of the sign-in',
+    );
+
+    // The token is refreshed when it is at the end of its life.
+    clock.advance(3700 * 1000);
+    await registry.callTool(item.id, 'echo', { text: 'again' });
+    assert.equal(server.state.tokens.length, 2, 'the token was refreshed');
+    assert.equal(server.state.accepted.at(-1), server.state.issued[1].access, 'the call carried the new token');
+
+    // The token is in no tool definition and in no result.
+    const token = server.state.issued[1].access;
+    assert.ok(!JSON.stringify(registry.definitions()).includes(token), 'the token is in no tool definition');
+    assert.ok(!JSON.stringify(registry.state()).includes(token), 'the token is in no state of the connector');
+    assert.ok(!JSON.stringify(result).includes(token), 'the token is in no result');
+  } finally {
+    await registry.close();
+  }
+
+  // Signing out leaves no token behind.
+  await provider.signOut(item);
+  assert.equal((await readAuthRecord(item.id)).tokens, null);
+});
+
+test('the token is in no log line', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  const lines = [];
+  const original = { log: console.log, warn: console.warn, error: console.error, info: console.info };
+  for (const name of Object.keys(original)) {
+    console[name] = (...args) => lines.push(args.map((entry) => String(entry)).join(' '));
+  }
+  let token = '';
+  try {
+    await provider.signIn(item);
+    const credential = await provider.credential(item);
+    token = credential.headers[0]?.value.replace('Bearer ', '') ?? '';
+    const record = await readAuthRecord(item.id);
+    assert.equal(record.tokens.access, token, 'the token of the record is the token of the request');
+  } finally {
+    for (const [name, fn] of Object.entries(original)) console[name] = fn;
+  }
+  assert.ok(token, 'the sign-in gave a token');
+  assert.ok(!lines.join('\n').includes(token), 'the token is in no log line');
+});

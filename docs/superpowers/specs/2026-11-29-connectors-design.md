@@ -363,6 +363,117 @@ re-fetches and re-compares the fingerprint.
   specification **as it stands at implementation time**; the plan's OAuth task
   starts by reading it and fixing the details in this section.
 
+#### The steps of the OAuth sign-in
+
+The specification the flow follows is the authorization page of the MCP
+specification, revision **2025-11-25**
+(<https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization>),
+read on the 30th of November 2026. It stands on OAuth 2.1, on the protected
+resource metadata of RFC 9728, on the authorization server metadata of
+RFC 8414 (and on OpenID Connect Discovery, which the specification asks for
+as well), on the dynamic client registration of RFC 7591, on PKCE with
+`S256`, and on the resource indicators of RFC 8707. The steps the worker
+follows are these:
+
+1. **The server is asked without a credential.** The address of the connector
+   is requested with no `Authorization` header. The answer is `401` with a
+   `WWW-Authenticate` header, and that header names the address of the
+   protected resource metadata in `resource_metadata="…"`, and the scopes the
+   server wants in `scope="…"`. When the header names no address, the
+   well-known addresses are tried in the order of the specification:
+   `/.well-known/oauth-protected-resource` with the path of the MCP endpoint
+   put in, and then `/.well-known/oauth-protected-resource` at the root.
+2. **The metadata of the protected resource is read.** It names the
+   authorization servers of the resource (`authorization_servers`) and the
+   scopes it supports. The first of those servers is the one the client uses.
+   The `resource` the metadata names has to be the resource of this connector;
+   a metadata that names another server is refused.
+3. **The metadata of the authorization server is read.** The well-known
+   addresses of RFC 8414 and of OpenID Connect Discovery are tried in the
+   order the specification names: with the path of the issuer put in
+   (`/.well-known/oauth-authorization-server/<path>`), then
+   `/.well-known/openid-configuration/<path>`, then the path with
+   `/.well-known/openid-configuration` appended; for an issuer without a path
+   only `/.well-known/oauth-authorization-server` and
+   `/.well-known/openid-configuration`. The metadata names the authorization
+   endpoint, the token endpoint and, when it allows it, the registration
+   endpoint. **The issuer the metadata names has to be the issuer that was
+   asked about**, which is the issuer the metadata of the protected resource
+   named. It is never the address of the MCP server: the two normally differ.
+4. **The client gets its id.** When the metadata names a registration
+   endpoint, the client registers itself there (RFC 7591) with the redirect
+   address of the extension, the grant types `authorization_code` and
+   `refresh_token`, and `token_endpoint_auth_method` `none`. When it names
+   none, the client id the user typed in the page of the connector is used.
+   There is no third way: a sign-in without a client id is refused.
+5. **The secure code check is checked.** The metadata has to name `S256` in
+   `code_challenge_methods_supported`. A metadata that says nothing about it
+   is refused, because the specification asks the client to refuse it.
+6. **The user signs in.** The authorization request carries
+   `response_type=code`, the client id, the redirect address of the
+   extension, the code challenge of PKCE, `code_challenge_method=S256`, a
+   state that is used once, the scopes, and **the `resource` parameter**: the
+   canonical name of the MCP server, so the token is made for this server.
+   The window is opened with `chrome.identity.launchWebAuthFlow`, and the
+   address the extension is given back to is
+   `https://<extension-id>.chromiumapp.org/mcp/callback`.
+7. **The answer is checked.** The state of the answer has to be the state of
+   this attempt, and the answer has to come back to the address that was
+   given to the server. The state and the verifier of a flow live in memory
+   only and are used once, so a flow that outlives a worker restart is
+   cancelled and not resumed.
+8. **The code is exchanged for tokens.** The token request carries
+   `grant_type=authorization_code`, the code, the redirect address, the
+   client id, the code verifier, and **the `resource` parameter as well**.
+   The answer holds the access token, the refresh token and the life of the
+   access token.
+9. **The token is used.** Every request to the MCP server carries
+   `Authorization: Bearer <access token>`. A token is never put in the query
+   of an address, never in a tool definition, never in a result and never in
+   a log line.
+10. **The token is refreshed.** The token is refreshed when it is at the end
+    of its life. The refresh request carries `grant_type=refresh_token`, the
+    refresh token, the client id and the `resource` parameter. One refresh
+    runs at a time for a connector: two calls that arrive together share it.
+    A refresh that fails does not try again: the connector is left asking to
+    sign in again.
+
+The rules of this design that the steps above keep:
+
+- **Every address that is found on the way is checked.** The address the
+  user approved is only the first one. The protected resource metadata, the
+  authorization server, its token endpoint and its registration endpoint all
+  pass the same URL rules as a connector address: `https`, no name and
+  password, no `#` part, and **a private address only after the user
+  confirmed it**. A private address is a literal address of a private
+  network, `localhost`, a name that ends in `.local`, and a name of one part.
+  The confirmation is asked once per address. A public name that later points
+  inward is a known gap, and the user guide says so.
+- **The issuer is compared with the issuer of the discovery.** The issuer of
+  the authorization server metadata is compared with the issuer the metadata
+  of the protected resource named. A metadata that names another issuer is
+  refused.
+- **The token endpoint is bound.** The record of a sign-in holds the token
+  endpoint it was made with. A refresh rediscovers the sign-in server, and a
+  rediscovery that names another token endpoint is refused: the token is
+  never sent to another address than the one of the sign-in.
+- **A secret address is not given away.** A connector whose address the user
+  called a secret does not give that address to the sign-in server as the
+  `resource` parameter unless the user confirmed it. Without the
+  confirmation the name of the resource is the origin of the address, which
+  says the same server without giving the secret path away.
+- **The record of a sign-in is bound to its connector.** The record in
+  `connectorAuth.<id>` holds the version of its own shape, the id of the
+  connector, the identity of the endpoint (`endpointHash`), the resource, the
+  issuer and the client id. Use and refresh compare all of it with the
+  connector of this computer, and a record that does not match is dropped
+  instead of used. The list of the connectors and the record of a sign-in are
+  written in two steps, and only this binding tells the two apart.
+- **A sign-out ends a refresh that is running.** The record moves on a
+  generation when the user signs out, and a refresh that comes back after it
+  is dropped. An address that changes takes the key of the connector and the
+  record of the sign-in with it, and so does the removal of the connector.
+
 Keys typed by the user are stored in `settings.connectors` and are treated like
 the provider keys already there. The add dialog masks them and never shows a
 stored key again; "change key" replaces it.

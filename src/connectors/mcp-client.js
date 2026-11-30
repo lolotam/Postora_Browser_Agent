@@ -150,8 +150,13 @@ export function createClient({
   timeouts = {},
   limits = {},
   onToolsChanged = null,
+  // The sign-in of the connector. A connector that signs in with OAuth asks
+  // it for the token of every request, so the token never sits in the list
+  // of the connectors.
+  authProvider = null,
+  connector = null,
 } = {}) {
-  const transport = new HttpTransport({ url, auth, fetch: fetchImpl });
+  const transport = new HttpTransport({ url, auth, fetch: fetchImpl, authProvider, connector });
   const limitsUsed = { ...DEFAULT_LIMITS, ...limits };
   const timesUsed = { ...DEFAULT_TIMEOUTS, ...timeouts };
 

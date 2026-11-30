@@ -30,7 +30,7 @@ const {
 } = await import('../src/lib/drive-backup.js');
 const { mergeSettings } = await import('../src/lib/settings.js');
 const { addConnector, readConnectors } = await import('../src/connectors/store.js');
-const { prefsForTools } = await import('../src/connectors/model.js');
+const { endpointHash, prefsForTools } = await import('../src/connectors/model.js');
 
 // A second copy of the store, the way a second panel has its own copy.
 const otherPanel = await import('../src/connectors/store.js?panel=other');
@@ -416,4 +416,62 @@ test('a connector the restore drops is never given its id again', async () => {
   await importBackup(file({}));
   assert.equal((await readConnectors()).items.length, 0);
   await assert.rejects(addConnector(draft({ id: first.item.id })), { code: 'id-used' });
+});
+
+// --- the sign-ins of the connectors in the file -------------------------------
+
+/** The record of a sign-in, as the extension writes it. */
+async function signInRecord(item, over = {}) {
+  return {
+    version: 1,
+    generation: 1,
+    connectorId: item.id,
+    resource: item.remote.url,
+    resourceFull: item.remote.url,
+    issuer: 'https://auth.example.com',
+    clientId: 'client_of_the_file',
+    endpointHash: await endpointHash(item),
+    tokenEndpoint: 'https://auth.example.com/token',
+    tokens: { access: 'token_of_the_file', refresh: 'refresh_of_the_file', tokenType: 'Bearer', expiresAt: 0, scope: '' },
+    ...over,
+  };
+}
+
+test('the file holds the sign-in of a connector', async () => {
+  const added = await addConnector(draft());
+  const record = await signInRecord(added.item);
+  local[`connectorAuth.${added.item.id}`] = record;
+
+  const exported = await exportBackup();
+  assert.equal(exported.connectorAuth[added.item.id].tokens.access, 'token_of_the_file');
+});
+
+test('a sign-in of the file comes back with its connector when it belongs to it', async () => {
+  const added = await addConnector(draft());
+  const record = await signInRecord(added.item);
+
+  await importBackup(file({ [added.item.id]: added.item }, { connectorAuth: { [added.item.id]: record } }));
+
+  const stored = local[`connectorAuth.${added.item.id}`];
+  assert.ok(stored, 'the sign-in of the file is written');
+  assert.equal(stored.tokens.access, 'token_of_the_file');
+  assert.equal(stored.version, 1, 'the record has the version of its own shape');
+});
+
+test('a sign-in of the file that belongs to another connector is dropped', async () => {
+  const added = await addConnector(draft());
+  const record = await signInRecord(added.item, { endpointHash: 'sha256:another-endpoint' });
+
+  await importBackup(file({ [added.item.id]: added.item }, { connectorAuth: { [added.item.id]: record } }));
+
+  assert.equal(local[`connectorAuth.${added.item.id}`], undefined, 'the sign-in of another connector is not written');
+});
+
+test('a sign-in of the file of an older shape is dropped', async () => {
+  const added = await addConnector(draft());
+  const record = await signInRecord(added.item, { version: 0 });
+
+  await importBackup(file({ [added.item.id]: added.item }, { connectorAuth: { [added.item.id]: record } }));
+
+  assert.equal(local[`connectorAuth.${added.item.id}`], undefined, 'a sign-in of another shape is not written');
 });
