@@ -977,6 +977,12 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       const failed = (Array.isArray(answer?.imported) ? answer.imported : []).filter((one) => one?.saved === false);
       if (failed.length) {
         show(importError, `${t('connector.errFailed')} ${failed.map((one) => one.name).join(', ')}`);
+        // What was saved is not offered again: only the entries that failed
+        // stay selected, so a retry never saves a connector twice.
+        const saved = new Set((answer.imported ?? []).map((one, position) => (one?.saved === true ? position : -1)).filter((n) => n >= 0));
+        const keys = [...importChosen];
+        keys.forEach((key, position) => { if (saved.has(position)) importChosen.delete(key); });
+        renderImport();
         return;
       }
       clearImport();
@@ -1017,6 +1023,14 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   importFile?.addEventListener('change', async () => {
     const file = importFile.files?.[0];
     if (!file) return;
+    // The entries on the screen belong to the file before: they go at once,
+    // and an older read that ends later is dropped.
+    importRun += 1;
+    importEntries = [];
+    importRefused = [];
+    importChosen.clear();
+    if (importList) importList.replaceChildren();
+    if (importCommitButton) importCommitButton.disabled = true;
     if (file.size > MAX_IMPORT_BYTES) {
       show(importError, t('connector.import.tooLarge'));
       return;
