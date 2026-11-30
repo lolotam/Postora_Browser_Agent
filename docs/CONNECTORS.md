@@ -49,7 +49,7 @@ tools. Every call goes through the same permission system as other actions
 
 ### Import an `mcp.json` file
 
-On the **Import** tab, paste the file or choose it. The common
+On the Connectors page of Settings, press **Import** (next to **Add**), then paste the file or choose it. The common
 `{ "mcpServers": { … } }` shape is read. Each server is shown for review, and
 you choose which to keep.
 
@@ -339,7 +339,7 @@ These limits are known and open (see issue #99 on GitHub):
 
 ### استيراد ملف `mcp.json`
 
-في تبويب **استيراد**، الصق الملف أو اختاره. الشكل الشائع
+في صفحة الموصّلات في الإعدادات، اضغط **استيراد** (جنب **إضافة**)، وبعدين الصق الملف أو اختاره. الشكل الشائع
 `{ "mcpServers": { … } }` بيتقرا. كل سيرفر بيتعرض للمراجعة، وإنت بتختار اللي
 تحتفظ بيه.
 
