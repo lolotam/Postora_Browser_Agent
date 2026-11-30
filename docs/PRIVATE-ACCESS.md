@@ -93,6 +93,74 @@ Stop, a downgrade to Ask first, or a disconnected native port terminates the run
 command tree. Effects already performed cannot be undone. Do not use the bridge
 to start services intended to outlive the command.
 
+## Local connectors (private build only)
+
+A local connector is an MCP server that runs on this computer. The private
+native host starts it and speaks to it over its standard input and output, so
+the agent sees the same tools it sees from a server on the network. The store
+build has none of it: no program is started, no ready list is offered, and the
+package has no local code path at all.
+
+**A program never starts on its own.** The agent cannot start a local
+connector, and it cannot list the tools of one that is not running. The user
+starts it from the connector page (Test connection, or the first list), and
+the start shows a card of its own: the program the host resolved, every
+argument, the working directory and the names of the environment variables.
+The values of those variables never appear on the card. The card is shown in
+every access mode, Full access included, and the answer of the user is bound
+to a hash of the command, the arguments, the working directory and the names
+of the variables. A command that changed, or a program that was replaced in
+the same path, needs a new card.
+
+**Every call asks as well.** A call of a local connector is a local
+execution: it never runs without a card, in any mode. It cannot be lowered to
+a card-less read, whatever the connector says about its own tools.
+
+**What may be started.** The command is either a bare name of a short
+allow-list (`node`, `npx`, `uvx`), resolved to an absolute path, or an
+absolute path to a file that exists. A command may not hold a character a
+shell acts on. The program is started without a shell; a `.cmd` shim is the
+one exception and runs through `cmd.exe /d /s /c`, and then every argument
+has to match a conservative character set (letters, digits and `@ / : . _ -
+= ,`). A path in an argument is written with forward slashes, because a
+backslash is not in that set.
+
+**What the program sees.** It gets a minimal base environment (the paths and
+the system variables) plus the variables the user listed, by name, with the
+values of the connector's own sign-in. The environment of the browser is not
+inherited as a whole. The working directory is an existing absolute directory
+or none.
+
+**How long it runs.** The program starts on the first use and stops after
+five minutes without a call, when the connector is switched off, when a task
+is stopped while a call is in flight, and when the native channel or the
+worker goes away. The host stops the program when the channel closes, so no
+program is left behind. The last 8 KB of its standard error are kept for the
+connector page and are never sent to the model.
+
+**The limits.** The host frames at most 768 KB per message, because Chrome
+allows 1 MB for one message of a native host. A larger answer is refused
+instead of sent, and a tool list that does not fit is never pinned. A channel
+that was lost is opened again on the next call, and the client says who it is
+again before the call goes out.
+
+**What the hash does not promise.** The start is bound to a hash of the
+program file, and the host reads the file again right before it starts and
+right after it started: a program that was replaced in that moment is stopped
+and the start is refused. A hash check cannot promise that the bytes that ran
+are the bytes that were hashed, because the operating system reads the file
+itself; the window is the time between the last check and that read, and it
+is as small as this design makes it. A `.cmd` shim is read by `cmd.exe`, so
+the same window is there and a little larger. The card says so, and it does
+not vouch for the packages the program loads later.
+
+**The ready list.** A small catalogue of well-known servers (files in a
+folder, a Git repository, a database, a page to fetch, a memory) fills the
+command and the arguments. Every entry names the exact version of its
+package, and each version was checked against the registry of its package
+when the entry was added. The host never runs an unpinned name. A custom
+command is accepted under the rules above.
+
 ## Mode changes
 
 Enabling Full access keeps the task running. A pending browser action obtains a

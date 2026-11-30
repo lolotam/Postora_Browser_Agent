@@ -63,6 +63,13 @@ export function buildExecRows(execDetail, translator) {
   const destination = typeof execDetail.destination === 'string' ? execDetail.destination : '';
   const tool = typeof execDetail.tool === 'string' ? execDetail.tool : '';
   const connectorArgs = typeof execDetail.args === 'string' ? execDetail.args : '';
+  // The start of a local connector: the program the host resolved, every
+  // argument, the working directory and the names of the variables. The
+  // values of the variables are secrets and never show.
+  const localProgram = typeof execDetail.localProgram === 'string' ? execDetail.localProgram : '';
+  const localArgs = Array.isArray(execDetail.localArgs) ? execDetail.localArgs.filter((one) => typeof one === 'string') : [];
+  const localCwd = typeof execDetail.localCwd === 'string' ? execDetail.localCwd : '';
+  const localEnvNames = Array.isArray(execDetail.localEnvNames) ? execDetail.localEnvNames.filter((one) => typeof one === 'string') : [];
 
   // One decision for the whole card, so the note at the top is true of
   // every field on it. A line break inside a one-line field counts too,
@@ -70,7 +77,9 @@ export function buildExecRows(execDetail, translator) {
   const escape = [command, expression, secret ? '' : text].some(needsEscape)
     || [cwd, path].some((value) => needsEscape(value) || /[\r\n]/.test(value))
     || [connectorName, destination, tool].some((value) => needsEscape(value) || /[\r\n]/.test(value))
-    || needsEscape(connectorArgs);
+    || needsEscape(connectorArgs)
+    || [localProgram, localCwd].some((value) => needsEscape(value) || /[\r\n]/.test(value))
+    || [...localArgs, ...localEnvNames].some(needsEscape);
 
   const rows = [];
   if (escape) rows.push({ kind: 'legend', text: t('access.approval.exec.escaped') });
@@ -95,10 +104,29 @@ export function buildExecRows(execDetail, translator) {
     rows.push({ kind: 'heading', text: t('access.approval.exec.expression') });
     appendLines(rows, expression, escape);
   }
-  // A connector call: the connector, the tool and the arguments, each of
-  // them a row of its own. Two connectors with a tool of the same name give
-  // two different cards, because the name and the destination are part of it.
-  if (connectorName || connectorKind || destination || tool || connectorArgs) {
+  // The start of a local connector: the program, its arguments, the working
+  // directory and the names of the variables. The values of the variables
+  // are not here at all: they are secrets.
+  if (localProgram) {
+    if (connectorName) {
+      rows.push({ kind: 'field', label: t('access.approval.exec.connector'), text: oneLine(connectorName, escape) });
+    }
+    rows.push({ kind: 'field', label: t('access.approval.exec.localProgram'), text: oneLine(localProgram, escape) });
+    rows.push(localCwd
+      ? { kind: 'field', label: t('access.approval.exec.workingDirectory'), text: oneLine(localCwd, escape) }
+      : { kind: 'field', label: t('access.approval.exec.defaultDirectory'), text: '' });
+    if (localArgs.length) {
+      rows.push({ kind: 'heading', text: t('access.approval.exec.arguments') });
+      appendLines(rows, localArgs.join('\n'), escape);
+    }
+    if (localEnvNames.length) {
+      rows.push({ kind: 'heading', text: t('access.approval.exec.localVariables') });
+      appendLines(rows, localEnvNames.join('\n'), escape);
+    }
+  } else if (connectorName || connectorKind || destination || tool || connectorArgs) {
+    // A connector call: the connector, the tool and the arguments, each of
+    // them a row of its own. Two connectors with a tool of the same name give
+    // two different cards, because the name and the destination are part of it.
     if (connectorName) {
       rows.push({ kind: 'field', label: t('access.approval.exec.connector'), text: oneLine(connectorName, escape) });
     }

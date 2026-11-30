@@ -382,6 +382,15 @@ async function handleRequest(msg, sender) {
       return result.output.trim();
     }
     // @store-strip-end
+    // @store-strip-start
+    case 'connectors-local-start': {
+      // A program of the computer of the user starts only from the panel of
+      // the extension, and only after the card of the user.
+      if (!isSidePanelSender(sender)) throw new Error('Starting a local connector requires the extension panel.');
+      const runner = await runnerFor(msg.sessionId);
+      return runner.startLocalConnector(msg.id);
+    }
+    // @store-strip-end
     case 'overlay-stop':
       return stopFromPage(sender);
     case 'get-access-preference':

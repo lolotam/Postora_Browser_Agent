@@ -664,8 +664,34 @@ test('a local connector always asks, even when the lookup says read', async () =
   const pending = authority.authorize(operation);
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(asked.length, 1, 'a card was asked');
+  assert.equal(asked[0].kind, 'local-execution', 'a call of a local connector is a local execution');
   authority.cancelPending('test');
   assert.equal((await pending).permit, null);
+});
+
+test('a local connector asks in Full access as well', async () => {
+  const { authority, asked } = authorityFor();
+  authority.setMode(FULL_ACCESS, { trusted: true, acknowledged: true, expectedRevision: authority.revision });
+  const operation = { action: 'mcp__files_1a2b__list', args: {}, connector: { ...CONNECTOR, kind: 'local' } };
+  const pending = authority.authorize(operation);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(asked.length, 1, 'a card was asked in Full access');
+  authority.cancelPending('test');
+  assert.equal((await pending).permit, null);
+});
+
+test('a call of a local connector is bound to its operation', async () => {
+  const { authority, asked } = authorityFor();
+  const operation = { action: 'mcp__files_1a2b__list', args: { path: 'C:/work' }, connector: { ...CONNECTOR, kind: 'local' } };
+  const pending = authority.authorize(operation);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const request = asked[0];
+  allow(request, authority);
+  const answer = await pending;
+  assert.ok(answer.permit, 'the call was allowed');
+  assert.equal(authority.grantValid(answer.permit), false, 'a permit of a connector call needs its operation');
+  assert.equal(authority.consumePermit(answer.permit).ok, false);
+  assert.equal(authority.consumePermit(answer.permit, operation).ok, true, 'the named operation still spends it');
 });
 
 test('a read with a big envelope is refused before the read shortcut', async () => {
