@@ -807,6 +807,24 @@ export class SessionRunner {
   async startLocalConnector(id) {
     return this.connectors.startLocal(String(id ?? ''), { reason: 'test' });
   }
+
+  /**
+   * Stops the program of a local connector.
+   *
+   * The program is the one this session started, so the stop goes through the
+   * same registry: a program of another session is not touched.
+   */
+  async stopLocalConnector(id) {
+    await this.connectors.stopLocal(String(id ?? ''));
+    return this.connectors.localState(String(id ?? ''));
+  }
+
+  /**
+   * The state of a local connector, as the page of the connector shows it.
+   */
+  async localConnectorState(id) {
+    return this.connectors.localState(String(id ?? ''));
+  }
   // @store-strip-end
 
   /**

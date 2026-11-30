@@ -757,7 +757,7 @@ test('the store artifact holds no local connector code', async () => {
     .filter((line) => line.trim() && !line.trim().startsWith('//') && !line.trim().startsWith('*') && !line.trim().startsWith('/*'))
     .join('\n');
   const leaks = entries.filter(({ name, data }) => /\.(js|html)$/.test(name)
-    && /connector-open|connectorLocal\.|modelcontextprotocol|LOCAL_PRESETS|presetById|connector_start|NativeTransport|inspectLocal|startLocal/.test(codeOf(data)));
+    && /connector-open|connectorLocal\.|modelcontextprotocol|LOCAL_PRESETS|presetById|connector_start|NativeTransport|inspectLocal|startLocal|connectorPanelLocal|connectorLocalCard|connectorLocalPresets|connector-local-|connectors-local-start|connector\.localStop|connector\.localOutput/.test(codeOf(data)));
   assert.deepEqual(leaks.map((entry) => entry.name), []);
   // The private modules of a local connector are empty in the store build.
   for (const name of ['src/connectors/native-transport.js', 'src/connectors/presets.js', 'src/connectors/local-approval.js']) {

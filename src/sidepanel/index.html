@@ -824,6 +824,26 @@
         <div id="connectorTools" class="connector-tools"></div>
         <p class="muted" id="connectorToolsNote"></p>
       </div>
+      <!-- @store-strip-start -->
+      <!-- A local connector: the program it runs, the button that starts it,
+           the button that stops it, and what the program wrote to its error
+           output. The program starts only from the button, and only after
+           the card of the user. -->
+      <div class="card" id="connectorLocalCard" hidden>
+        <div class="row between">
+          <strong id="connectorLocalStatus"></strong>
+          <button type="button" id="connectorLocalStop" data-i18n="connector.localStop" hidden></button>
+        </div>
+        <p class="muted" id="connectorLocalApproval" hidden></p>
+        <p class="connector-local-program" id="connectorLocalProgram" dir="ltr" hidden></p>
+        <p class="muted" id="connectorLocalHashes" dir="ltr" hidden></p>
+        <label class="field">
+          <span data-i18n="connector.localOutput"></span>
+          <textarea id="connectorLocalStderr" dir="ltr" rows="6" readonly></textarea>
+        </label>
+        <p class="error" id="connectorLocalError" role="status" hidden></p>
+      </div>
+      <!-- @store-strip-end -->
     </div>
 
     <div class="settings-page" id="page-account" hidden>
@@ -946,15 +966,17 @@
     <p id="projectDirectory" class="muted" dir="ltr"></p>
     <div id="projectFiles" class="project-files"></div>
   </dialog>
-  <!-- The dialog that adds a connector and the one that changes it. Only the
-       website tab works for now: a local connector and an import come later,
-       and their tabs say so instead of pretending. The key fields take the
-       keys; the address never does. -->
+  <!-- The dialog that adds a connector and the one that changes it. The
+       website tab and the local one work; the import tab is still disabled,
+       and it says so instead of pretending. The key fields take the keys;
+       the address never does. -->
   <dialog id="connectorDialog" class="access-warning connector-dialog" aria-labelledby="connectorDialogTitle">
     <h2 id="connectorDialogTitle" data-i18n="connector.addTitle"></h2>
     <div class="connector-tabs" role="tablist">
       <button type="button" role="tab" id="connectorTabWebsite" aria-selected="true" data-i18n="connector.tabWebsite"></button>
-      <button type="button" role="tab" id="connectorTabLocal" aria-selected="false" disabled data-i18n="connector.tabLocal" data-i18n-title="connector.tabLater"></button>
+      <!-- @store-strip-start -->
+      <button type="button" role="tab" id="connectorTabLocal" aria-selected="false" data-i18n="connector.tabLocal"></button>
+      <!-- @store-strip-end -->
       <button type="button" role="tab" id="connectorTabImport" aria-selected="false" disabled data-i18n="connector.tabImport" data-i18n-title="connector.tabLater"></button>
     </div>
     <div class="fields">
@@ -962,6 +984,8 @@
         <span data-i18n="connector.name"></span>
         <input id="connectorNameInput" type="text" autocomplete="off" />
       </label>
+    </div>
+    <div class="fields" id="connectorPanelWebsite" role="tabpanel" aria-labelledby="connectorTabWebsite">
       <label class="field">
         <span data-i18n="connector.address"></span>
         <input id="connectorAddressInput" type="url" dir="ltr" autocomplete="off" />
@@ -1003,8 +1027,42 @@
         <span data-i18n="connector.secretAddress"></span>
       </label>
       <p class="muted" data-i18n="connector.keyHint"></p>
-      <p class="error" id="connectorDialogError" role="status" hidden></p>
     </div>
+    <!-- @store-strip-start -->
+    <!-- The local tab: a program of this computer. The ready list offers the
+         well-known servers with the exact version of their package, and a
+         custom command takes anything else. The keys of the variables go in
+         the value fields, never in the arguments. -->
+    <div class="fields" id="connectorPanelLocal" role="tabpanel" aria-labelledby="connectorTabLocal" hidden>
+      <p class="muted" data-i18n="connector.localDesc"></p>
+      <strong data-i18n="connector.localReady"></strong>
+      <div class="connector-local-list" id="connectorLocalPresets"></div>
+      <div class="connector-local-fields" id="connectorLocalFields"></div>
+      <button type="button" id="connectorLocalCustomBtn" data-i18n="connector.localCustom"></button>
+      <div class="fields" id="connectorLocalCustom" hidden>
+        <label class="field">
+          <span data-i18n="connector.localCommand"></span>
+          <input id="connectorLocalCommandInput" type="text" dir="ltr" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span data-i18n="connector.localArgs"></span>
+          <textarea id="connectorLocalArgsInput" dir="ltr" rows="3" autocomplete="off"></textarea>
+        </label>
+        <label class="field">
+          <span data-i18n="connector.localCwd"></span>
+          <input id="connectorLocalCwdInput" type="text" dir="ltr" autocomplete="off" />
+        </label>
+        <p class="muted" data-i18n="connector.localKeyHint"></p>
+        <strong data-i18n="connector.localVars"></strong>
+        <div class="connector-local-vars" id="connectorLocalVars"></div>
+        <button type="button" id="connectorLocalVarAdd" data-i18n="connector.localVarAdd"></button>
+      </div>
+      <strong data-i18n="connector.localLine"></strong>
+      <p class="connector-local-line" id="connectorLocalLine" dir="ltr"></p>
+      <p class="muted" data-i18n="connector.localSaveNote"></p>
+    </div>
+    <!-- @store-strip-end -->
+    <p class="error" id="connectorDialogError" role="status" hidden></p>
     <div class="row end">
       <button type="button" id="connectorDialogCancel" data-i18n="common.cancel"></button>
       <button type="button" class="primary" id="connectorDialogSave" data-i18n="common.save"></button>

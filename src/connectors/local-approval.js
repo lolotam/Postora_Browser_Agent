@@ -76,6 +76,51 @@ export async function deleteLocalApproval(id) {
 }
 
 /**
+ * The hash of the command, as the host writes it.
+ *
+ * The host hashes the command it was given, and the approval of the user is
+ * bound to that hash. The page has to know whether the command changed since
+ * the approval, so the same hash is written here as well: a test holds the
+ * two to the same answer.
+ */
+export async function commandFingerprint({ command, args = [], cwd = '', envNames = [] } = {}) {
+  const text = JSON.stringify([
+    'local',
+    // The host trims the command and the directory before it hashes them.
+    String(command ?? '').trim(),
+    strings(args),
+    String(cwd ?? '').trim(),
+    strings(envNames),
+  ]);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return `sha256:${[...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/**
+ * Whether the approval of the user still covers the command of a connector.
+ *
+ * A command that changed, a directory that changed or a variable that was
+ * added needs a new approval: the program that would run is not the one the
+ * user agreed to.
+ */
+export async function approvalCovers(record, connector = {}) {
+  if (!record || typeof record !== 'object') return false;
+  const hash = await commandFingerprint({
+    command: connector.command ?? '',
+    args: connector.args ?? [],
+    cwd: connector.cwd ?? '',
+    envNames: connector.envNames ?? [],
+  });
+  return typeof record.commandHash === 'string' && record.commandHash === hash;
+}
+
+/** The strings of a list, and nothing else. */
+function strings(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry) => typeof entry === 'string');
+}
+
+/**
  * Whether an approval covers what the host found.
  *
  * The program has to be the same one, with the same bytes, and the command

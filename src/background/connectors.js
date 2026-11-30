@@ -98,8 +98,32 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       reviewId: entry?.reviewId ?? '',
       // The state of the sign-in: what the page shows. Never a token.
       auth: auth ?? emptyAuthState(),
+      // @store-strip-start
+      // A local connector: the program the user chose, and the names of the
+      // variables it gets. The values of those variables are secrets and
+      // never come back to the page.
+      local: item.kind === 'local' ? localView(item) : null,
+      // @store-strip-end
     };
   }
+
+  // @store-strip-start
+  /**
+   * The program of a local connector, as the page shows it.
+   *
+   * The values of the variables are not in it: the page only needs to know
+   * that there are some, so it can offer to replace them.
+   */
+  function localView(item) {
+    return {
+      command: String(item?.local?.command ?? ''),
+      args: [...(item?.local?.args ?? [])],
+      cwd: String(item?.local?.cwd ?? ''),
+      envNames: [...(item?.local?.envNames ?? [])],
+      hasEnv: Object.keys(item?.auth?.env ?? {}).length > 0,
+    };
+  }
+  // @store-strip-end
 
   /**
    * The state of the sign-in of a connector, as the page shows it.
@@ -137,6 +161,30 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
   async function add(draft) {
     const name = String(draft?.name ?? '').trim();
     if (!name) throw new Error('A connector needs a name.');
+    // @store-strip-start
+    // A local connector is a program of the computer of the user. It is
+    // saved off and with no approval: the program starts only from the page
+    // of the connector, behind the card of the user.
+    if (draft?.kind === 'local') {
+      const local = localOf(draft);
+      const { item } = await addConnector({
+        name,
+        kind: 'local',
+        local: {
+          preset: String(draft?.local?.preset ?? ''),
+          command: local.command,
+          args: local.args,
+          cwd: local.cwd,
+          envNames: local.envNames,
+        },
+        // The values of the variables are stored with the keys of the
+        // connector: they are secrets of the program, not of the page.
+        auth: { type: 'none', token: '', headers: {}, env: local.env },
+      });
+      const answer = await list();
+      return { ...answer, id: item.id };
+    }
+    // @store-strip-end
     const url = String(draft?.address ?? '').trim();
     if (!url) throw new Error('A connector needs an address.');
     // The rules of the address are the ones of the client: https, or http on
@@ -184,6 +232,35 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const { items } = await readConnectors();
     const item = items.find((one) => one.id === wanted);
     if (!item) throw new Error('This connector is gone.');
+    // @store-strip-start
+    // A local connector is changed with its program: the command, the
+    // arguments, the directory and the names of the variables. A command that
+    // changed is a new program, so the approval of the old one is gone.
+    if (patch.local !== undefined) {
+      if (item.kind !== 'local') throw new Error('This connector is not local.');
+      const local = localOf(patch);
+      const env = {};
+      for (const name of local.envNames) {
+        // A value the user gave wins; the value that was stored stays for a
+        // name that is still there.
+        env[name] = local.env[name] ?? item.auth?.env?.[name] ?? '';
+      }
+      await updateConnector(wanted, {
+        local: {
+          ...(item.local ?? {}),
+          command: local.command,
+          args: local.args,
+          cwd: local.cwd,
+          envNames: local.envNames,
+          // The program the host resolved belongs to the old command: it is
+          // looked for again at the next start.
+          program: '',
+        },
+        auth: { ...(item.auth ?? {}), type: 'none', token: '', headers: {}, env },
+      }, { revision: patch.revision });
+      return list();
+    }
+    // @store-strip-end
     const next = {};
     if (typeof patch.name === 'string' && patch.name.trim()) next.name = patch.name.trim();
     if (typeof patch.address === 'string' && patch.address.trim()) {
@@ -472,6 +549,53 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       // A record that cannot be removed is a record that was never there.
     }
   }
+
+  // @store-strip-start
+  /**
+   * The program of a local connector, as the user gave it.
+   *
+   * The command is needed: without it there is no program to start. An
+   * argument may not hold a line break, and the name of a variable has to be
+   * a name. The values of the variables are secrets: they are stored with the
+   * keys of the connector and never come back to the page.
+   */
+  function localOf(draft) {
+    const command = String(draft?.local?.command ?? '').trim();
+    if (!command) {
+      const error = new Error('A local connector needs a command.');
+      error.code = 'local-no-command';
+      throw error;
+    }
+    const args = [];
+    for (const argument of Array.isArray(draft?.local?.args) ? draft.local.args : []) {
+      const text = typeof argument === 'string' ? argument : '';
+      if (!text || /[\u0000\r\n]/.test(text)) {
+        const error = new Error('An argument of a local connector may not hold a line break.');
+        error.code = 'local-bad-argument';
+        throw error;
+      }
+      args.push(text);
+    }
+    const cwd = String(draft?.local?.cwd ?? '').trim();
+    const env = {};
+    const envNames = [];
+    for (const name of Array.isArray(draft?.local?.envNames) ? draft.local.envNames : []) {
+      const text = typeof name === 'string' ? name.trim() : '';
+      if (!text) continue;
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(text)) {
+        const error = new Error(`"${text}" is not a usable name for an environment variable.`);
+        error.code = 'local-bad-env';
+        throw error;
+      }
+      // A variable without a value is not a variable of the program.
+      const value = draft?.local?.env?.[text];
+      if (typeof value !== 'string' || !value) continue;
+      envNames.push(text);
+      env[text] = value;
+    }
+    return { command, args, cwd, envNames, env };
+  }
+  // @store-strip-end
 
   return { list, add, update, remove, test, review, approve, signIn, signOut, importPreview, importCommit, registry };
 }
