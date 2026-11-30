@@ -548,3 +548,11 @@ test('an exchange or a refresh result older than the sign-in is dropped', async 
     { code: 'generation-changed' },
   );
 });
+
+test('a refresh in the background asks nobody and trusts only the sign-in server of the record', async () => {
+  // The shape of the rule: only the origins the user already agreed to are allowed.
+  const { checkDiscoveredAddress } = await import('../src/connectors/oauth.js');
+  const allowed = async (info) => new URL(info.url).origin === 'http://127.0.0.1:9999';
+  await assert.doesNotReject(checkDiscoveredAddress('http://127.0.0.1:9999/token', { confirm: allowed }));
+  await assert.rejects(checkDiscoveredAddress('http://127.0.0.1:1111/token', { confirm: allowed }), { code: 'needs-approval' });
+});

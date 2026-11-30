@@ -233,9 +233,9 @@ export function createAuthProvider({
    * The metadata of the server and of its sign-in server, with the issuer
    * and the endpoints that are needed.
    */
-  async function discover(item, { issuer = '' } = {}) {
+  async function discover(item, { issuer = '', confirm: confirmWith = ask } = {}) {
     const resource = String(item?.remote?.url ?? '');
-    const protectedResource = await discoverProtectedResource({ resource, fetch: fetchImpl, confirm: ask });
+    const protectedResource = await discoverProtectedResource({ resource, fetch: fetchImpl, confirm: confirmWith });
     const servers = protectedResource.authorizationServers;
     const wanted = issuer || servers[0];
     if (!wanted) {
@@ -246,8 +246,32 @@ export function createAuthProvider({
     if (issuer && !servers.some((entry) => sameIssuer(entry, issuer))) {
       throw new McpError('This server named another sign-in server than the one of this sign-in.', { code: 'issuer-mismatch' });
     }
-    const server = await discoverAuthorizationServer({ issuer: wanted, fetch: fetchImpl, confirm: ask });
+    const server = await discoverAuthorizationServer({ issuer: wanted, fetch: fetchImpl, confirm: confirmWith });
     return { protectedResource, server, issuer: server.issuer ?? wanted };
+  }
+
+  /**
+   * The questions of a refresh in the background. The user is not there to
+   * answer, so a private address is allowed only when it is on a site the
+   * user already said yes to when they signed in (the sign-in server of the
+   * record). Anything else is refused and the user signs in again.
+   */
+  function confirmFromRecord(record) {
+    const known = new Set();
+    for (const value of [record?.tokenEndpoint, record?.authorizationEndpoint, record?.issuer]) {
+      try {
+        known.add(new URL(String(value ?? '')).origin);
+      } catch {
+        // an address that cannot be read is no site
+      }
+    }
+    return async (info) => {
+      try {
+        return known.has(new URL(String(info?.url ?? '')).origin);
+      } catch {
+        return false;
+      }
+    };
   }
 
   /** The credential of a connector: the headers of its requests. */
@@ -285,7 +309,7 @@ export function createAuthProvider({
   async function doRefresh(item, record) {
     const generation = invalidationOf(item.id);
     try {
-      const found = await discover(item, { issuer: record.issuer });
+      const found = await discover(item, { issuer: record.issuer, confirm: confirmFromRecord(record) });
       // The token endpoint of the record is the one that may be used: a
       // rediscovery that names another one is refused.
       if (record.tokenEndpoint && found.server.token_endpoint !== record.tokenEndpoint) {
@@ -300,7 +324,7 @@ export function createAuthProvider({
         clientId: record.clientId,
         resource: record.resource,
         fetch: fetchImpl,
-        confirm: ask,
+        confirm: confirmFromRecord(record),
         now,
       });
       if (invalidationOf(item.id) !== generation) {
