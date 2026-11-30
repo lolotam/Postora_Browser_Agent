@@ -82,8 +82,10 @@ registration follows [Chrome's native messaging documentation](https://developer
 
 Reload the extension. `run_terminal` runs PowerShell as the signed-in Windows
 user, including local file operations, program execution, and `Get-Clipboard` /
-`Set-Clipboard`. Every native command needs its own approval, in Ask first and in
-Full access alike: the card shows the whole command and its working directory.
+`Set-Clipboard`. In Ask first, every native command needs its own approval: the
+card shows the whole command and its working directory. In Full access these
+tools run without a card (owner decision, open point 6 of the connectors
+design; the calls of a local *connector* still ask in Full access, see below).
 The same holds for `project_run`, `project_write` and `run_javascript`. Command output reaches the AI provider and saved
 history. There is no automatic administrator elevation or password-vault access.
 Maximum command length is 16000 characters, timeout 60 seconds, captured output
@@ -183,8 +185,10 @@ scripts (`TRUSTED_CONTEXTS`) when the worker starts. If the browser cannot do
 that, or the record cannot be read, every chat starts at Ask first and the panel
 says so. If a downgrade cannot be written to storage it still applies to the open
 chats; the panel then warns that Full access was not cleared and will return
-after a browser restart. A remembered Full access never covers PowerShell,
-project commands, project file writes or page JavaScript: those always ask.
+after a browser restart. A remembered Full access covers PowerShell,
+project commands, project file writes and page JavaScript like any other Full
+access (they run without a card). Only the calls of a connector that writes,
+and every call of a local connector, still ask.
 
 Chrome protected pages, the browser password vault, native dialogs, and OS account
 restrictions are not unlocked by extension permissions. The store packaging path

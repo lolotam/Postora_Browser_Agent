@@ -1,6 +1,6 @@
 # Privacy Policy — Postora Browser Agent
 
-Last updated: 20 November 2026
+Last updated: 30 November 2026
 
 Postora Browser Agent ("the extension") is an AI agent in Chrome's side panel. You give it a task, and it reads and operates the web pages needed to carry it out, then writes you a report. This policy explains what data the extension handles, where it goes, and how to delete it.
 
@@ -14,6 +14,7 @@ The extension has no server of its own. The developer does not receive your task
 | Content of the pages the agent works on: address, title, visible text (including text inside embedded frames/iframes), the list of buttons and fields, and screenshots if you allow them | While a task runs, only for the tabs the agent controls | Sent to the AI provider you chose, so it can decide the next step |
 | API keys and account sign-in tokens (ChatGPT, Claude, Grok, Kimi Code) you enter | When you save settings or finish sign-in | Stored on your computer; each key/token is sent only to its own provider |
 | Settings | When you save them | Stored on your computer |
+| Connectors you add (name, address, tool names, arguments, results) and their keys or sign-ins | Only if you add a connector. Tool names, arguments and results are sent when the agent calls it | The connector you added, and your AI provider through the model. Keys and sign-ins stay on your computer, or go to your own Drive backup only if you turn on "Include keys and sign-ins — connector keys too — in the Drive backup" |
 | Speech and its transcript | Only after voice listening is enabled | Chrome's Web Speech recognition service processes speech; the resulting command is sent to your selected execution provider |
 | Google account name, email address and profile picture | Only if you sign in with Google (optional) | Stored on your computer; the picture is shown in the header |
 | A backup of your settings (and, only if you turn on "Include keys and sign-ins in the Drive backup", your API keys and account sign-in tokens) | Only while signed in with Google | Your own Google Drive, in a hidden app folder only this extension can read |
