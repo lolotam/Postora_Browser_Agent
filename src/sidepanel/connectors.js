@@ -191,11 +191,13 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   }
 
   /** Takes what the worker answered: the revision and the list. */
-  function take(answer) {
+  function take(answer, { keepReview = false } = {}) {
     if (Number.isSafeInteger(answer?.revision)) state.revision = answer.revision;
     if (Array.isArray(answer?.connectors)) state.connectors = answer.connectors;
     const found = answer?.connector ?? null;
-    if (found && found.id) {
+    // A review that is open is the one the user is looking at: an answer that
+    // comes in meanwhile does not replace it.
+    if (found && found.id && !(keepReview && reviewing)) {
       state.review = { id: found.id, reviewId: answer.reviewId ?? found.reviewId ?? '', tools: found.tools ?? [] };
       state.choices = choicesOf(found.tools ?? []);
     }
@@ -273,6 +275,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     state.current = typeof id === 'string' ? id : '';
     state.opener = opener;
     state.choices = {};
+    // The tools of the connector that was open before are not the tools of
+    // this one.
+    state.review = null;
     hide(el.detailError);
     const wanted = state.current;
     try {
@@ -492,6 +497,12 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     try {
       const answer = await ask('connectors-update', { id, revision: state.revision, patch: { enabled } });
       take(answer);
+      // A connector that was switched off holds no list in the worker, so the
+      // tools the page showed are gone with it.
+      if (!enabled && state.review?.id === id) {
+        state.review = null;
+        state.choices = {};
+      }
       renderList();
       renderDetail();
     } catch (error) {
@@ -795,7 +806,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (el.test) el.test.disabled = true;
     try {
       const answer = await ask('connectors-test', { id: state.current });
-      take(answer);
+      take(answer, { keepReview: true });
       renderList();
       renderDetail();
     } catch (error) {
