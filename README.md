@@ -47,6 +47,18 @@ You choose the model, the auth method, and the reasoning effort.
 - **Interface:** Arabic or English, light or dark following the system. The agent replies in the language of the task, or always in a language you switch on in settings. Settings can be backed up to a file and restored after reinstalling.
 - **Voice control:** click the composer microphone (or press **Alt+Shift+V** while the panel is focused) to open the voice screen: live transcript, continuous listening, optional spoken replies, typed commands and an activity log. **Back to chat** stops capture. Settings selects the existing Postora agent (default) or the configured fast provider alone. Fast-only asks before clicks, typing, submitting or closing tabs and refuses secret fields. If Chrome needs microphone permission, a separate window opens; commands remain targeted at the original browser tab.
 
+## Connectors
+
+Connectors let the agent call outside tool servers (MCP) next to its browser tools. Add one in **Settings → Connectors**, or import an `mcp.json` file.
+
+- **Website connectors** reach a server on the internet. Sign in with a key, custom headers or OAuth.
+- **Local connectors** run a program on your computer. They exist **only in the private Windows build**, never in the store build.
+- You review a server's tools before any of them can be called, and the extension switches them all off if the server's list changes.
+- A tool you mark **Reads only** runs without a card. Every other remote tool, and every local call, asks each time, **Full access included**.
+- Keys stay on your computer. They reach a Drive backup only when you turn on the credentials switch, and a restore never switches a connector on.
+
+Full guide, with limits and troubleshooting, in English and Arabic: [docs/CONNECTORS.md](docs/CONNECTORS.md).
+
 ## Privacy
 
 The extension has no server of its own: tasks and page content go only to the AI provider you choose. See the [privacy policy](docs/privacy.md).

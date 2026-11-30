@@ -4,7 +4,31 @@ Date: 2026-11-29. Specification: `docs/superpowers/specs/2026-11-29-connectors-d
 Baseline: `main` at `a171f4b`, version 0.4.20.
 
 This plan splits the specification into tasks small enough for one pull
-request each. Nothing is implemented yet.
+request each.
+
+## Status (2026-11-30)
+
+All tasks are done. The user guide is [docs/CONNECTORS.md](../../CONNECTORS.md).
+Known limits and follow-ups stay open in issue #99.
+
+| Task | State | Pull request |
+|---|---|---|
+| T0 approval card rows | done | #100 |
+| T1 data model | done | #101 |
+| T3 MCP client | done | #102 |
+| T5 permissions | done | #103 |
+| T2 backup, export and Drive | done | #104 |
+| T4 registry and tool bridge | done | #105 |
+| T8 sign-in (key, OAuth) | done | #106 |
+| T6 settings page | done | #107 |
+| T10 import `mcp.json` | done | #108 |
+| T7 composer `+` menu, chips, `@` | done | #109 |
+| T9 local connectors (private build) | done | #110 |
+| OAuth sign-in screens (T8 UI) | done | #111 |
+| "On this computer" tab (T9 UI) | done | #112 |
+| T11 documentation | done | this pull request |
+
+The table follows the dependency order, not the number order.
 
 ## How each task is delivered
 

@@ -675,7 +675,7 @@ copy: the downloaded JSON file and the Google Drive backup.
 | Approval fatigue on local servers | Accepted for now (owner decision); a per-chat allow is an open point |
 | MCP or OAuth specs move | Versions and discovery details are fixed at implementation time from the specification, in one place each |
 
-## Open points (not decided here)
+## Open points
 
 1. An "allow this tool for this chat" choice on the approval card.
 2. Whether to forward images from tool results to vision-capable models.
@@ -683,9 +683,10 @@ copy: the downloaded JSON file and the Google Drive backup.
    (`src/lib/context-window.js`).
 4. Resources and prompts from servers.
 5. A catalogue of remote servers with one-click sign-in.
-6. Whether the existing local tools (`run_terminal`, `project_run`,
-   `project_write`) should ask again in Full access. PR #95 removed that
-   gate; this design only sets the rule for connectors.
+6. **Decided (owner, 2026-11-30): no.** The existing local tools
+   (`run_terminal`, `project_run`, `project_write`) keep skipping the card in
+   Full access, as PR #95 set. The rule for connectors is unchanged: a connector
+   write and every local connector call ask in every mode.
 
 ## Amendments after review (2026-11-29)
 
