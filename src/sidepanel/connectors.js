@@ -83,6 +83,9 @@
 import { addressNeedsConfirmation } from '../connectors/http-transport.js';
 import { MAX_IMPORT_BYTES } from '../connectors/import.js';
 import { CONFIRM_ANSWER, CONFIRM_QUESTION, CONFIRM_READY } from '../background/connector-confirm.js';
+// @store-strip-start
+import { LOCAL_PRESETS, presetById, presetCommand } from '../connectors/presets.js';
+// @store-strip-end
 
 /** The failures of the worker, and the words the page says for them. */
 const ERROR_WORDS = {
@@ -121,7 +124,7 @@ const CONFIRM_PORT_TIMEOUT_MS = 5000;
  * The panel hands it the document, the way it asks the worker and the way it
  * says things; the page decides nothing about the connectors themselves.
  */
-export function createConnectorsUi({ document: doc = globalThis.document, request, t = (key) => key, onOpenConnector = () => {}, onCloseConnector = () => {}, connectConfirmPort = null } = {}) {
+export function createConnectorsUi({ document: doc = globalThis.document, request, t = (key) => key, onOpenConnector = () => {}, onCloseConnector = () => {}, connectConfirmPort = null, getSessionId = () => '' } = {}) {
   const $ = (id) => doc.getElementById(id);
   const ask = typeof request === 'function' ? request : async () => { throw new Error('no worker'); };
 
@@ -174,6 +177,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     tabWebsite: $('connectorTabWebsite'),
     tabLocal: $('connectorTabLocal'),
     tabImport: $('connectorTabImport'),
+    // The panel of the website tab: the other tab has a panel of its own.
+    panelWebsite: $('connectorPanelWebsite'),
     // The review of the list of the tools.
     reviewDialog: $('connectorReviewDialog'),
     reviewTitle: $('connectorReviewTitle'),
@@ -227,6 +232,70 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     /** The button that opened the dialog, so the focus goes back to it. */
     opener: null,
   };
+
+  // @store-strip-start
+  // The local tab of the add dialog, and the page of a local connector.
+  //
+  // This is the private build only: the store build has no native host, so
+  // it has no program to start and no local tab at all.
+  //
+  // The page never starts a program by itself. It writes down what the user
+  // chose, shows the line that would run, and saves the connector off. The
+  // program starts later, from the page of the connector, behind the card of
+  // the user.
+
+  /** The elements of the local tab and of the page of a local connector. */
+  const local = {
+    // The tab of the dialog.
+    panel: $('connectorPanelLocal'),
+    presets: $('connectorLocalPresets'),
+    fields: $('connectorLocalFields'),
+    customBtn: $('connectorLocalCustomBtn'),
+    custom: $('connectorLocalCustom'),
+    command: $('connectorLocalCommandInput'),
+    args: $('connectorLocalArgsInput'),
+    cwd: $('connectorLocalCwdInput'),
+    vars: $('connectorLocalVars'),
+    varAdd: $('connectorLocalVarAdd'),
+    line: $('connectorLocalLine'),
+    // The page of the connector.
+    card: $('connectorLocalCard'),
+    status: $('connectorLocalStatus'),
+    approval: $('connectorLocalApproval'),
+    start: $('connectorLocalStart'),
+    stop: $('connectorLocalStop'),
+    program: $('connectorLocalProgram'),
+    hashes: $('connectorLocalHashes'),
+    output: $('connectorLocalStderr'),
+    error: $('connectorLocalError'),
+  };
+
+  /** The tab of the dialog that is open: the website one or the local one. */
+  let dialogTab = 'website';
+  /** The entry of the ready list the user chose, or nothing. */
+  let chosen = null;
+  /** The values of the fields of the chosen entry. */
+  const fieldValues = new Map();
+  /** The variables of the custom command: a name and a value each. */
+  const varRows = [];
+
+  /** The words of a failure of a local connector. */
+  const LOCAL_ERROR_WORDS = {
+    'start-refused': 'connector.localRefused',
+    'program-changed': 'connector.localNeedsApproval',
+    'no-host': 'connector.localNoHost',
+    'missing-program': 'connector.localBadProgram',
+    'not-allowed': 'connector.localBadProgram',
+    'invalid-command': 'connector.localBadProgram',
+    'invalid-cwd': 'connector.localBadCwd',
+    'invalid-env': 'connector.localBadEnv',
+    'invalid-argument': 'connector.localBadArgument',
+    'closed': 'connector.localStopped',
+    'local-no-command': 'connector.localNoCommand',
+    'local-bad-argument': 'connector.localBadArgument',
+    'local-bad-env': 'connector.localBadEnv',
+  };
+  // @store-strip-end
 
   // --- the list of the connectors -------------------------------------------
 
@@ -343,6 +412,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       take(answer);
       renderList();
       renderDetail();
+      // @store-strip-start
+      // The page of a local connector asks the worker about its program.
+      await refreshLocal();
+      // @store-strip-end
       onOpenConnector(state.current, opener);
     } catch (error) {
       if (state.current !== wanted) return;
@@ -350,6 +423,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       // address and the key are fixed, where it is tested and removed.
       renderList();
       renderDetail();
+      // @store-strip-start
+      await refreshLocal();
+      // @store-strip-end
       onOpenConnector(state.current, opener);
       show(el.detailError, messageOf(error));
     }
@@ -382,6 +458,15 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       el.toolsNote.textContent = tools.length ? t('connector.readMarkNote') : t('connector.toolsEmpty');
     }
     if (el.review) el.review.hidden = !tools.length;
+    // @store-strip-start
+    // A local connector has a card of its own: the program, its state and
+    // what it wrote to its error output.
+    if (local.card) local.card.hidden = connector.kind !== 'local';
+    // The test of the connection of a remote connector starts nothing. A
+    // local one is started by the button of its own card, and by nothing
+    // else.
+    if (el.test) el.test.hidden = connector.kind === 'local';
+    // @store-strip-end
   }
 
   /** The sign-in of a connector, as one line. */
@@ -829,6 +914,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     showKeyFields(false);
     showOauthNote(false);
     hide(el.dialogError);
+    // @store-strip-start
+    showTab('website');
+    clearLocalForm();
+    // @store-strip-end
     openDialog(el.dialog, el.nameInput);
   }
 
@@ -852,6 +941,16 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     showSaved(el.tokenInput, connector.hasKey);
     showSaved(el.headerValue, connector.hasHeaders);
     hide(el.dialogError);
+    // @store-strip-start
+    // A local connector is changed with its program, so the tab of the local
+    // one opens with what is stored.
+    if (connector.kind === 'local') {
+      showTab('local');
+      fillLocalForm(connector.local ?? {});
+    } else {
+      showTab('website');
+    }
+    // @store-strip-end
     openDialog(el.dialog, el.nameInput);
   }
 
@@ -865,6 +964,14 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const headerName = (el.headerName?.value ?? '').trim();
     const headerValue = (el.headerValue?.value ?? '').trim();
     hide(el.dialogError);
+    // @store-strip-start
+    // A local connector is saved with its program: it is saved off, and with
+    // no approval. The program starts later, from its own page.
+    if (dialogTab === 'local') {
+      await saveLocalDialog();
+      return;
+    }
+    // @store-strip-end
     try {
       if (editing) {
         const patch = {};
@@ -987,6 +1094,412 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     input.hidden = saved === true;
     input.value = '';
   }
+
+  // --- the local tab of the add dialog ---------------------------------------
+  //
+  // The ready list offers the well-known servers with the exact version of
+  // their package, and a custom command takes anything else. The keys of the
+  // variables go in the value fields and never in the arguments: an argument
+  // is shown in the card of the user and in the line that runs.
+  //
+  // The store build has no native host, so it has no local tab at all.
+  // @store-strip-start
+
+  /**
+   * The tab of the dialog that is open.
+   *
+   * The import tab is still disabled: it says so instead of pretending.
+   */
+  function showTab(tab) {
+    dialogTab = tab === 'local' ? 'local' : 'website';
+    el.tabWebsite?.setAttribute('aria-selected', dialogTab === 'website' ? 'true' : 'false');
+    el.tabLocal?.setAttribute('aria-selected', dialogTab === 'local' ? 'true' : 'false');
+    if (el.panelWebsite) el.panelWebsite.hidden = dialogTab !== 'website';
+    if (local.panel) local.panel.hidden = dialogTab !== 'local';
+  }
+
+  /**
+   * The ready list, drawn again.
+   *
+   * Every entry names the exact version of its package: the host never runs
+   * an unpinned name.
+   */
+  function renderPresets() {
+    if (!local.presets) return;
+    local.presets.replaceChildren(...LOCAL_PRESETS.map((preset) => presetRow(preset)));
+  }
+
+  /** One entry of the ready list: its name, its version and its package. */
+  function presetRow(preset) {
+    const row = doc.createElement('div');
+    row.className = 'connector-local-preset';
+    const pick = doc.createElement('button');
+    pick.type = 'button';
+    pick.className = 'connector-local-pick';
+    pick.dataset.preset = preset.id;
+    const text = doc.createElement('span');
+    text.className = 'grow';
+    const name = doc.createElement('strong');
+    name.textContent = t(preset.labelKey);
+    const version = doc.createElement('small');
+    version.className = 'muted';
+    version.textContent = t('connector.localVersion', { version: preset.version });
+    const packageName = doc.createElement('small');
+    packageName.className = 'muted';
+    packageName.dir = 'ltr';
+    packageName.textContent = preset.package;
+    const description = doc.createElement('small');
+    description.className = 'muted';
+    description.textContent = t(`${preset.labelKey}.desc`);
+    text.append(name, version, packageName, description);
+    pick.append(text);
+    pick.addEventListener('click', () => { choosePreset(preset.id); });
+    row.append(pick);
+    return row;
+  }
+
+  /** The user chose an entry of the ready list. */
+  function choosePreset(id) {
+    chosen = presetById(id);
+    fieldValues.clear();
+    if (local.custom) local.custom.hidden = true;
+    renderPresetFields();
+    drawLocalLine();
+  }
+
+  /** The fields the chosen entry needs: a folder, a file, a value. */
+  function renderPresetFields() {
+    if (!local.fields) return;
+    if (!chosen) {
+      local.fields.replaceChildren();
+      return;
+    }
+    const rows = (chosen.fields ?? []).map((field) => {
+      const label = doc.createElement('label');
+      label.className = 'field';
+      const span = doc.createElement('span');
+      span.textContent = fieldLabel(field);
+      const input = doc.createElement('input');
+      input.type = 'text';
+      input.dir = 'ltr';
+      input.autocomplete = 'off';
+      input.dataset.field = field.name;
+      input.value = fieldValues.get(field.name) ?? '';
+      input.addEventListener('input', () => {
+        fieldValues.set(field.name, input.value);
+        drawLocalLine();
+      });
+      label.append(span, input);
+      return label;
+    });
+    local.fields.replaceChildren(...rows);
+  }
+
+  /** The label of a field of the ready list. */
+  function fieldLabel(field) {
+    if (field?.kind === 'folder') return t('connector.localFolder');
+    if (field?.kind === 'file') return t('connector.localFile');
+    return t('connector.localValue');
+  }
+
+  /** The variables of the custom command, drawn again. */
+  function renderVars() {
+    if (!local.vars) return;
+    local.vars.replaceChildren(...varRows.map((row) => varRow(row)));
+  }
+
+  /**
+   * One variable of the custom command: its name and its value.
+   *
+   * The value is a key of the program: it is a field of its own, and it is
+   * never shown again.
+   */
+  function varRow(row) {
+    const line = doc.createElement('div');
+    line.className = 'connector-local-var';
+    const name = doc.createElement('input');
+    name.type = 'text';
+    name.dir = 'ltr';
+    name.autocomplete = 'off';
+    name.dataset.var = 'name';
+    name.placeholder = t('connector.localVarName');
+    name.setAttribute('aria-label', t('connector.localVarName'));
+    name.value = row.name ?? '';
+    name.addEventListener('input', () => { row.name = name.value; drawLocalLine(); });
+    const value = doc.createElement('input');
+    value.type = 'password';
+    value.dir = 'ltr';
+    value.autocomplete = 'off';
+    value.dataset.var = 'value';
+    value.placeholder = t('connector.localVarValue');
+    value.setAttribute('aria-label', t('connector.localVarValue'));
+    value.value = row.value ?? '';
+    value.addEventListener('input', () => { row.value = value.value; drawLocalLine(); });
+    const remove = doc.createElement('button');
+    remove.type = 'button';
+    remove.className = 'ghost';
+    remove.dataset.var = 'remove';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', t('connector.localVarRemove'));
+    remove.addEventListener('click', () => {
+      const at = varRows.indexOf(row);
+      if (at >= 0) varRows.splice(at, 1);
+      renderVars();
+      drawLocalLine();
+    });
+    line.append(name, value, remove);
+    // A value that is stored is not shown again: the field says that there is
+    // one and offers to replace it.
+    showSaved(value, row.saved === true);
+    return line;
+  }
+
+  /**
+   * The program of the local tab, as the user wrote it.
+   *
+   * A ready entry brings its own command and arguments; a custom command is
+   * what the user typed.
+   */
+  function localDraft() {
+    const custom = local.custom ? !local.custom.hidden : false;
+    if (!custom) {
+      const values = {};
+      for (const [name, value] of fieldValues) values[name] = value;
+      const command = presetCommand(chosen, values);
+      return {
+        preset: chosen?.id ?? '',
+        command: command.command,
+        args: command.args,
+        cwd: '',
+        envNames: [],
+        env: {},
+      };
+    }
+    const envNames = [];
+    const env = {};
+    for (const row of varRows) {
+      const name = String(row.name ?? '').trim();
+      // A name without a value is not a variable of the program, unless a
+      // value is already stored for it: the worker keeps that value.
+      if (!name || (!row.value && !row.saved)) continue;
+      envNames.push(name);
+      if (row.value) env[name] = row.value;
+    }
+    return {
+      preset: '',
+      command: String(local.command?.value ?? '').trim(),
+      args: argLines(local.args?.value ?? ''),
+      cwd: String(local.cwd?.value ?? '').trim(),
+      envNames,
+      env,
+    };
+  }
+
+  /** The arguments of the custom command: one per line. */
+  function argLines(text) {
+    return String(text ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line !== '');
+  }
+
+  /**
+   * The line that would run, as the user sees it.
+   *
+   * It is the command and its arguments, in the order the program gets them.
+   */
+  function drawLocalLine() {
+    if (!local.line) return;
+    local.line.textContent = commandLine(localDraft());
+  }
+
+  /** The line of the command, as a person would write it. */
+  function commandLine(draft) {
+    return [draft.command, ...draft.args].filter((part) => part !== '').join(' ');
+  }
+
+  /**
+   * Throws the local form away.
+   *
+   * The values of the variables are keys of the program: they leave the page
+   * with the form.
+   */
+  function clearLocalForm() {
+    chosen = null;
+    fieldValues.clear();
+    varRows.length = 0;
+    if (local.command) local.command.value = '';
+    if (local.args) local.args.value = '';
+    if (local.cwd) local.cwd.value = '';
+    if (local.custom) local.custom.hidden = true;
+    renderPresets();
+    renderPresetFields();
+    renderVars();
+    drawLocalLine();
+  }
+
+  /** The stored program of a local connector, in the local form. */
+  function fillLocalForm(saved) {
+    chosen = null;
+    fieldValues.clear();
+    varRows.length = 0;
+    if (local.command) local.command.value = String(saved?.command ?? '');
+    if (local.args) local.args.value = (saved?.args ?? []).join('\n');
+    if (local.cwd) local.cwd.value = String(saved?.cwd ?? '');
+    // The names of the variables are not secrets; their values are, and they
+    // are never shown again.
+    for (const name of saved?.envNames ?? []) varRows.push({ name: String(name), value: '', saved: true });
+    if (local.custom) local.custom.hidden = false;
+    renderPresetFields();
+    renderVars();
+    drawLocalLine();
+  }
+
+  /**
+   * Saves the local connector the dialog holds.
+   *
+   * It is saved off and with no approval: the program starts only from the
+   * page of the connector, behind the card of the user.
+   */
+  async function saveLocalDialog() {
+    const editing = Boolean(state.current);
+    const name = (el.nameInput?.value ?? '').trim();
+    const draft = localDraft();
+    hide(el.dialogError);
+    try {
+      if (editing) {
+        const answer = await ask('connectors-update', { id: state.current, revision: state.revision, patch: { local: draft } });
+        take(answer);
+      } else {
+        const answer = await ask('connectors-add', { connector: { kind: 'local', name, local: draft } });
+        take(answer);
+      }
+      closeDialog(el.dialog);
+      clearLocalForm();
+      renderList();
+      renderDetail();
+    } catch (error) {
+      show(el.dialogError, messageOf(error));
+    }
+  }
+
+  // --- the page of a local connector -----------------------------------------
+
+  /**
+   * The state of the program of a local connector, as the worker knows it.
+   *
+   * The worker holds the program: what it is, whether it runs, and what it
+   * wrote to its error output.
+   */
+  async function refreshLocal() {
+    const connector = state.connectors.find((one) => one.id === state.current);
+    if (!connector || connector.kind !== 'local') return;
+    try {
+      const localState = await ask('connectors-local-state', { id: connector.id, sessionId: getSessionId() });
+      drawLocal(localState);
+    } catch (error) {
+      show(local.error, messageOf(error));
+    }
+  }
+
+  /** Draws what the worker says about the program of a local connector. */
+  function drawLocal(localState) {
+    if (!localState) return;
+    if (local.status) local.status.textContent = localStatusOf(localState);
+    if (local.approval) {
+      const needs = localState.needsApproval === true;
+      local.approval.hidden = !needs;
+      local.approval.textContent = needs ? t('connector.localNeedsApproval') : '';
+    }
+    if (local.start) local.start.hidden = localState.running === true;
+    if (local.stop) local.stop.hidden = localState.running !== true;
+    if (local.program) {
+      const program = String(localState.program ?? '');
+      local.program.hidden = !program;
+      local.program.textContent = program;
+    }
+    if (local.hashes) {
+      const hashes = hashSummary(localState);
+      local.hashes.hidden = !hashes;
+      local.hashes.textContent = hashes;
+    }
+    // The output of the program is text and nothing else: it is shown in a
+    // box that cannot be written in.
+    if (local.output) local.output.value = String(localState.stderr ?? '');
+    if (localState.error) show(local.error, String(localState.error));
+    else hide(local.error);
+  }
+
+  /** The state of the program, in one line. */
+  function localStatusOf(localState) {
+    if (localState.running === true) return t('connector.localRunning');
+    if (localState.status === 'error') return t('connector.localFailed');
+    if (localState.needsApproval === true) return t('connector.localNeedsApproval');
+    return t('connector.localNotRunning');
+  }
+
+  /** The two hashes of the program, short: a few characters tell two apart. */
+  function hashSummary(localState) {
+    const program = shortHash(localState.programHash);
+    const command = shortHash(localState.commandHash);
+    if (!program && !command) return '';
+    return t('connector.localHashes', { program, command });
+  }
+
+  /** A hash, short. */
+  function shortHash(hash) {
+    const text = String(hash ?? '');
+    if (!text) return '';
+    return text.length > 19 ? `${text.slice(0, 19)}…` : text;
+  }
+
+  /**
+   * Starts the program of a local connector.
+   *
+   * The click of the user is the only thing that starts it: the worker asks
+   * the user in a card of its own, and the program runs only after the
+   * answer. A refusal is said in the words of the page.
+   */
+  async function startLocal() {
+    if (!state.current) return;
+    hide(local.error);
+    if (local.start) local.start.disabled = true;
+    try {
+      await ask('connectors-local-start', { id: state.current, sessionId: getSessionId() });
+      // The list is read again, so the page shows the state of the connector
+      // as the worker has it.
+      await refresh();
+    } catch (error) {
+      show(local.error, localMessageOf(error));
+    } finally {
+      if (local.start) local.start.disabled = false;
+      await refreshLocal();
+    }
+  }
+
+  /** Stops the program of a local connector. */
+  async function stopLocal() {
+    if (!state.current) return;
+    hide(local.error);
+    if (local.stop) local.stop.disabled = true;
+    try {
+      await ask('connectors-local-stop', { id: state.current, sessionId: getSessionId() });
+      await refresh();
+    } catch (error) {
+      show(local.error, localMessageOf(error));
+    } finally {
+      if (local.stop) local.stop.disabled = false;
+      await refreshLocal();
+    }
+  }
+
+  /** The words of a failure of a local connector. */
+  function localMessageOf(error) {
+    const key = LOCAL_ERROR_WORDS[error?.code ?? ''];
+    if (key) return t(key);
+    return error?.message ?? t('connector.errFailed');
+  }
+  // @store-strip-end
 
   // --- the review of the list of the tools ----------------------------------
 
@@ -1352,6 +1865,24 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   el.addressInput?.addEventListener('input', () => { showConfirmation(); });
   el.signInButton?.addEventListener('click', () => { signInConnector(); });
   el.signOutButton?.addEventListener('click', () => { signOutConnector(); });
+  // @store-strip-start
+  // The local tab and the page of a local connector.
+  el.tabLocal?.addEventListener('click', () => { showTab('local'); drawLocalLine(); });
+  local.customBtn?.addEventListener('click', () => {
+    chosen = null;
+    if (local.custom) local.custom.hidden = false;
+    renderPresetFields();
+    drawLocalLine();
+  });
+  local.varAdd?.addEventListener('click', () => {
+    varRows.push({ name: '', value: '' });
+    renderVars();
+  });
+  local.command?.addEventListener('input', () => { drawLocalLine(); });
+  local.args?.addEventListener('input', () => { drawLocalLine(); });
+  local.start?.addEventListener('click', () => { startLocal(); });
+  local.stop?.addEventListener('click', () => { stopLocal(); });
+  // @store-strip-end
 
   /** Tests the connection of the connector the page is on. */
   async function testConnector() {

@@ -2,8 +2,9 @@
 // what the extension runs (manifest, locales, icons, src). The manifest's "key"
 // is dropped, since the store assigns the extension's ID itself. The store build
 // leaves out the run-JavaScript tool: src/lib/build.js says STORE_BUILD = true and
-// code between "// @store-strip-start" and "// @store-strip-end" is removed. All of
-// this happens on the copies going into the ZIP; the repository is never changed.
+// code between "// @store-strip-start" and "// @store-strip-end" is removed (the
+// styles of that code are removed with it). All of this happens on the copies going
+// into the ZIP; the repository is never changed.
 //
 //   npm run package
 
@@ -47,7 +48,9 @@ export function overlongDescriptions(root = ROOT) {
 }
 
 // A marker is the whole line; anything else mentioning @store-strip is a typo.
-const MARKER = /^[ \t]*\/\/ @store-strip-(start|end)[ \t]*\r?$/;
+// The line may be written in the comment of its own file: `//` in a script,
+// `/* */` in a style sheet and `<!-- -->` in a page.
+const MARKER = /^[ \t]*(?:\/\/[ \t]*|\/\*[ \t]*|<!--[ \t]*)@store-strip-(start|end)[ \t]*(?:\*\/|-->)?[ \t]*\r?$/;
 const BUILD_FLAG = 'export const STORE_BUILD = false;';
 
 /**
@@ -93,7 +96,7 @@ export function packageEntries(root = ROOT) {
   return packageFiles(root).map((name) => {
     if (name === 'manifest.json') return { name, data: Buffer.from(`${JSON.stringify(storeManifest(manifest), null, 2)}\n`) };
     const data = fs.readFileSync(path.join(root, name));
-    return { name, data: /\.(js|mjs|html)$/.test(name) ? Buffer.from(storeSource(name, data.toString('utf8'))) : data };
+    return { name, data: /\.(js|mjs|html|css)$/.test(name) ? Buffer.from(storeSource(name, data.toString('utf8'))) : data };
   });
 }
 

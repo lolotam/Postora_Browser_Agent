@@ -530,7 +530,7 @@ test('a local connector speaks the protocol over the native channel', { skip: pr
   }
 });
 
-test('a call after the channel was lost opens a new one and says who the client is again', { skip: process.platform !== 'win32' }, async () => {
+test('a call after the channel was lost is refused until the user starts the program again', { skip: process.platform !== 'win32' }, async () => {
   hostDirectoryOfTest = hostDirectory();
   try {
     const looked = await inspectLocal({ command: 'node', args: [FAKE_SERVER] }, { runtime: globalThis.chrome.runtime });
@@ -550,9 +550,14 @@ test('a call after the channel was lost opens a new one and says who the client 
     // The host of the channel is gone: the program went with it.
     for (const child of [...hosts]) child.kill();
     await new Promise((resolve) => setTimeout(resolve, 300));
+    // A tool call of the agent never starts the program again.
+    await assert.rejects(() => client.callTool('echo', { text: 'again' }), /not running|not started|closed|stopped/i);
+    assert.equal(transport.channelEpoch, before, 'no new channel was opened by a call');
+    // The user starts it again with the button: then it answers.
+    transport.allowStart = true;
     const answer = await client.callTool('echo', { text: 'again' });
     assert.equal(answer.content[0].text, 'again');
-    assert.ok(transport.channelEpoch > before, 'the channel was not opened again');
+    assert.ok(transport.channelEpoch > before, 'the channel was not opened again by the user');
     await client.close();
   } finally {
     removeHostDirectory(hostDirectoryOfTest);
@@ -757,7 +762,7 @@ test('the store artifact holds no local connector code', async () => {
     .filter((line) => line.trim() && !line.trim().startsWith('//') && !line.trim().startsWith('*') && !line.trim().startsWith('/*'))
     .join('\n');
   const leaks = entries.filter(({ name, data }) => /\.(js|html)$/.test(name)
-    && /connector-open|connectorLocal\.|modelcontextprotocol|LOCAL_PRESETS|presetById|connector_start|NativeTransport|inspectLocal|startLocal/.test(codeOf(data)));
+    && /connector-open|connectorLocal\.|modelcontextprotocol|LOCAL_PRESETS|presetById|connector_start|NativeTransport|inspectLocal|startLocal|connectorPanelLocal|connectorLocalCard|connectorLocalPresets|connector-local-|connectors-local-start|connector\.localStop|connector\.localOutput/.test(codeOf(data)));
   assert.deepEqual(leaks.map((entry) => entry.name), []);
   // The private modules of a local connector are empty in the store build.
   for (const name of ['src/connectors/native-transport.js', 'src/connectors/presets.js', 'src/connectors/local-approval.js']) {

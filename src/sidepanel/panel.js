@@ -3352,6 +3352,9 @@ const connectorsUi = createConnectorsUi({
   request,
   t,
   connectConfirmPort: () => chrome.runtime.connect({ name: `connectors:${sessionId ?? ''}` }),
+  // The program of a local connector belongs to the chat of this panel: the
+  // worker starts it and stops it in the session of the panel.
+  getSessionId: () => sessionId,
   onOpenConnector: (id, opener) => settingsNav.show('connector', { from: opener }),
   onCloseConnector: () => settingsNav.back(),
 });

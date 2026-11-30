@@ -26,7 +26,7 @@ import { connectorGateReady } from '../permissions/policy.js';
 import { fingerprintTools, hashText, pinRevisionOf } from './fingerprint.js';
 // @store-strip-start
 import { NativeTransport, inspectLocal } from './native-transport.js';
-import { readLocalApproval, writeLocalApproval, approvalMatches } from './local-approval.js';
+import { readLocalApproval, writeLocalApproval, approvalMatches, approvalCovers } from './local-approval.js';
 // @store-strip-end
 import {
   CONNECTOR_TOOL_BUDGET,
@@ -202,6 +202,11 @@ export class ConnectorRegistry {
         loadSeq: 0,
         // The channel of a local connector, when there is one.
         localTransport: null,
+        // @store-strip-start
+        // What the host found about the program, and the last output of it.
+        localPlan: null,
+        localStderr: '',
+        // @store-strip-end
       };
       this.entries.set(item.id, entry);
     }
@@ -537,7 +542,13 @@ export class ConnectorRegistry {
         // The last error of the program of a local connector. It is kept for
         // the page of the connector and never reaches the model.
         // @store-strip-start
-        stderr: scrubConnectorText(entry.localTransport?.stderrText ?? '', entry.secrets ?? []),
+        stderr: scrubConnectorText(entry.localTransport?.stderrText ?? entry.localStderr ?? '', entry.secrets ?? []),
+        // Whether the program runs now, and the two hashes the approval is
+        // bound to.
+        running: this.localRuns.has(entry.id),
+        program: entry.localPlan?.program ?? '',
+        programHash: entry.localPlan?.programHash ?? '',
+        commandHash: entry.localPlan?.commandHash ?? '',
         // @store-strip-end
         tools: entry.tools.map((tool) => ({
           name: tool.modelName,
@@ -775,7 +786,13 @@ export class ConnectorRegistry {
           reason,
         })
         : false;
-      if (!allowed) throw new Error('The start of this local connector was not allowed.');
+      if (!allowed) {
+        // The card of the user was refused: the program does not start, and
+        // the page says so in the words of the user.
+        const error = new Error('The start of this local connector was not allowed.');
+        error.code = 'not-allowed';
+        throw error;
+      }
       await writeLocalApproval(item.id, {
         program: plan.program,
         programHash: plan.programHash,
@@ -797,6 +814,9 @@ export class ConnectorRegistry {
     await this.refresh({ attached: this.attached });
     const entry = this.entries.get(item.id);
     if (!entry?.client || !entry.localTransport) throw new Error('This local connector could not be opened.');
+    // What the host found is kept for the page: the program it resolved and
+    // the two hashes the approval is bound to.
+    entry.localPlan = { program: plan.program, programHash: plan.programHash, commandHash: plan.commandHash };
     entry.localTransport.allowStart = true;
     this.localRuns.set(item.id, { id: item.id, transport: entry.localTransport, client: entry.client, timer: null, lastUsedAt: this.now() });
     this.touchLocal(item.id);
@@ -823,6 +843,9 @@ export class ConnectorRegistry {
     }
     const entry = this.entries.get(connectorId);
     if (entry) {
+      // The last output of the program stays for the page: it is what the
+      // user reads when the program stopped.
+      entry.localStderr = entry.localTransport?.stderrText ?? entry.localStderr ?? '';
       // The client goes with the program: a new start builds a new one.
       await this.closeEntry(entry);
       entry.list = [];
@@ -836,6 +859,36 @@ export class ConnectorRegistry {
     }
     this.build();
     return true;
+  }
+
+  /**
+   * The state of a local connector, as the page shows it.
+   *
+   * The program, the two hashes and the last output of the program are things
+   * the page cannot know by itself: they come from the host and from the
+   * approval of the user. A command that changed since the approval needs a
+   * new one, and the page says so.
+   */
+  async localState(connectorId) {
+    const { items } = await readConnectors();
+    const item = items.find((one) => one.id === connectorId) ?? null;
+    if (!item || item.kind !== 'local') return null;
+    const entry = this.entries.get(connectorId);
+    const approval = await readLocalApproval(connectorId);
+    const plan = entry?.localPlan ?? null;
+    return {
+      id: item.id,
+      name: item.name,
+      running: this.localRuns.has(connectorId),
+      status: entry?.status ?? 'not-started',
+      error: entry?.error ?? '',
+      toolCount: (entry?.tools ?? []).length,
+      program: plan?.program ?? item.local?.program ?? approval?.program ?? '',
+      programHash: plan?.programHash ?? approval?.programHash ?? '',
+      commandHash: plan?.commandHash ?? approval?.commandHash ?? '',
+      needsApproval: !(await approvalCovers(approval, item.local)),
+      stderr: scrubConnectorText(entry?.localTransport?.stderrText ?? entry?.localStderr ?? '', entry?.secrets ?? []),
+    };
   }
 
   /** Keeps the program of a local connector alive for a while longer. */
