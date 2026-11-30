@@ -24,6 +24,10 @@ import { endpointHash, normalizeConnector, prefsForTools } from './model.js';
 import { createClient, LIST_MAX_AGE_MS } from './mcp-client.js';
 import { connectorGateReady } from '../permissions/policy.js';
 import { fingerprintTools, hashText, pinRevisionOf } from './fingerprint.js';
+// @store-strip-start
+import { NativeTransport, inspectLocal } from './native-transport.js';
+import { readLocalApproval, writeLocalApproval, approvalMatches } from './local-approval.js';
+// @store-strip-end
 import {
   CONNECTOR_TOOL_BUDGET,
   ToolBridge,
@@ -47,6 +51,14 @@ const ASK_EVERY_CALL = 'askEveryCall';
 /** How long a task waits for one connector to answer before it starts without it. */
 export const REFRESH_TIMEOUT_MS = 10_000;
 
+// @store-strip-start
+/**
+ * How long a program of a local connector runs without a call before it is
+ * stopped. A program that waits is a program the user did not ask for.
+ */
+export const LOCAL_IDLE_MS = 5 * 60 * 1000;
+// @store-strip-end
+
 /**
  * The registry of the connectors.
  *
@@ -54,7 +66,7 @@ export const REFRESH_TIMEOUT_MS = 10_000;
  * can hold one of its own.
  */
 export class ConnectorRegistry {
-  constructor({ fetch: fetchImpl, now = () => Date.now(), gate = connectorGateReady, listMaxAgeMs = LIST_MAX_AGE_MS, refreshTimeoutMs = REFRESH_TIMEOUT_MS, authProvider = null } = {}) {
+  constructor({ fetch: fetchImpl, now = () => Date.now(), gate = connectorGateReady, listMaxAgeMs = LIST_MAX_AGE_MS, refreshTimeoutMs = REFRESH_TIMEOUT_MS, authProvider = null, askStart = null, runtime = globalThis.chrome?.runtime } = {}) {
     this.refreshTimeoutMs = refreshTimeoutMs;
     this.fetch = fetchImpl;
     this.now = now;
@@ -63,8 +75,16 @@ export class ConnectorRegistry {
     // The sign-in of the connectors. It is given to the client of a
     // connector, so the token of a connector never sits in the list.
     this.authProvider = authProvider;
+    // The card of the user before a local program starts. The registry never
+    // starts one by itself: this is the only way in.
+    this.askStart = typeof askStart === 'function' ? askStart : null;
+    // The private native host, for the local connectors.
+    this.runtime = runtime;
     /** The connectors, by their id. */
     this.entries = new Map();
+    /** The programs of the local connectors that run now. */
+    this.localRuns = new Map();
+
     /** The bridge between the tools and the executor. */
     this.bridge = new ToolBridge({ registry: this });
     /** The revision of the store the table was built from. */
@@ -180,6 +200,8 @@ export class ConnectorRegistry {
         skipped: [],
         baseSkipped: [],
         loadSeq: 0,
+        // The channel of a local connector, when there is one.
+        localTransport: null,
       };
       this.entries.set(item.id, entry);
     }
@@ -200,6 +222,10 @@ export class ConnectorRegistry {
     if (!entry.enabled && !connect) {
       // The connector is off: its session is closed and its tools are gone.
       await this.closeEntry(entry);
+      // @store-strip-start
+      // A program of a local connector stops with the switch.
+      if (item.kind === 'local') await this.stopLocal(item.id);
+      // @store-strip-end
       entry.list = [];
       entry.listFingerprint = '';
       entry.approved = false;
@@ -226,6 +252,23 @@ export class ConnectorRegistry {
     // The secrets of the connector are read again: a token that was refreshed
     // or signed out since the last time has to be taken out of the results.
     entry.secrets = await this.secretsFor(item);
+
+    // A local connector is started by the user, from Settings. The registry
+    // never starts a program: a connector whose program does not run offers
+    // no tools at all, and the agent is told that it is not running.
+    if (item.kind === 'local' && !this.localRuns.has(item.id)) {
+      entry.list = [];
+      entry.listFingerprint = '';
+      entry.listedAt = 0;
+      entry.approved = false;
+      entry.reviewId = '';
+      entry.status = 'not-started';
+      entry.tools = [];
+      entry.skipped = [];
+      entry.baseSkipped = [];
+      this.buildEntryTools(entry);
+      return entry;
+    }
 
     const stale = force || !entry.listedAt || (this.now() - entry.listedAt > this.listMaxAgeMs);
     if (stale) {
@@ -273,6 +316,27 @@ export class ConnectorRegistry {
   /** The client of a connector, built with the key it has now. */
   createClient(item) {
     const entry = this.entries.get(item.id);
+    // @store-strip-start
+    // A local connector speaks the same protocol over the native channel of
+    // the private host. The channel is opened only after the user asked for
+    // the program to start.
+    if (item.kind === 'local') {
+      const transport = new NativeTransport({
+        connector: {
+          id: item.id,
+          command: item.local?.command ?? '',
+          args: item.local?.args ?? [],
+          cwd: item.local?.cwd ?? '',
+          envNames: item.local?.envNames ?? [],
+          env: item.auth?.env ?? {},
+        },
+        runtime: this.runtime,
+        approval: () => readLocalApproval(item.id),
+      });
+      entry.localTransport = transport;
+      return createClient({ transport });
+    }
+    // @store-strip-end
     return createClient({
       url: item.remote?.url ?? '',
       auth: item.auth ?? {},
@@ -470,6 +534,11 @@ export class ConnectorRegistry {
         fingerprint: entry.listFingerprint,
         reviewId: entry.reviewId,
         askEveryCall: entry.askEveryCall,
+        // The last error of the program of a local connector. It is kept for
+        // the page of the connector and never reaches the model.
+        // @store-strip-start
+        stderr: scrubConnectorText(entry.localTransport?.stderrText ?? '', entry.secrets ?? []),
+        // @store-strip-end
         tools: entry.tools.map((tool) => ({
           name: tool.modelName,
           // The name the server gave the tool: the approval is written under
@@ -642,6 +711,11 @@ export class ConnectorRegistry {
     // The secrets are read again now: a token that was rotated while the
     // task ran is still taken out of the result.
     const secrets = await this.secretsFor(item);
+    // @store-strip-start
+    // A program of a local connector runs while it is used. The call keeps it
+    // alive for a while longer.
+    if (item.kind === 'local') this.touchLocal(item.id);
+    // @store-strip-end
     try {
       const result = await entry.client.callTool(toolName, args ?? {}, { signal });
       // The call may have refreshed the token: the secrets are read once more
@@ -649,6 +723,11 @@ export class ConnectorRegistry {
       const after = await this.secretsFor(item);
       return { result, secrets: [...new Set([...secrets, ...after])] };
     } catch (error) {
+      // @store-strip-start
+      // A task that was stopped while a call was in flight stops the program
+      // of a local connector with it.
+      if (item.kind === 'local' && error?.code === 'cancelled') await this.stopLocal(item.id);
+      // @store-strip-end
       // The text of the error is scrubbed as well: a server may put the key of
       // the connector into the message it refuses a call with.
       const scrubbed = new Error(scrubConnectorText(String(error?.message ?? 'The connector could not be reached.'), secrets));
@@ -657,6 +736,119 @@ export class ConnectorRegistry {
       throw scrubbed;
     }
   }
+
+  // @store-strip-start
+  /**
+   * Starts a local connector and lists its tools.
+   *
+   * The program is looked at first: the host resolves it, hashes it, and
+   * says what it found. The card of the user is asked for when there is no
+   * approval, or when the command or the program changed since the last
+   * one. The program starts only after that, and the agent never comes this
+   * way: the agent calls a program that the user started.
+   */
+  async startLocal(connectorId, { reason = 'test' } = {}) {
+    const { revision, items } = await readConnectors();
+    const item = items.find((one) => one.id === connectorId);
+    if (!item) throw new Error('This connector is gone.');
+    if (item.kind !== 'local') throw new Error('This connector is not local.');
+    if (item.enabled !== true) throw new Error('This connector is off.');
+    // The host looks at the program: it resolves it and hashes it.
+    const plan = await inspectLocal({
+      command: item.local?.command ?? '',
+      args: item.local?.args ?? [],
+      cwd: item.local?.cwd ?? '',
+      envNames: item.local?.envNames ?? [],
+    }, { runtime: this.runtime });
+    // The approval of the user. It is asked for when there is none, or when
+    // the command or the program changed since the last one.
+    const approval = await readLocalApproval(item.id);
+    if (!approvalMatches(approval, plan)) {
+      const allowed = this.askStart
+        ? await this.askStart({
+          connectorId: item.id,
+          name: item.name,
+          program: plan.program,
+          args: plan.args,
+          cwd: plan.cwd,
+          envNames: plan.envNames,
+          reason,
+        })
+        : false;
+      if (!allowed) throw new Error('The start of this local connector was not allowed.');
+      await writeLocalApproval(item.id, {
+        program: plan.program,
+        programHash: plan.programHash,
+        commandHash: plan.commandHash,
+        approvedAt: this.now(),
+      });
+    }
+    // The resolved program is part of the identity of the connector, so it
+    // is written down with it. The sign-in of the connector goes with the
+    // change: the values of the variables are the user's own, and they are
+    // not blanked by a change of the identity.
+    if (item.local.program !== plan.program) {
+      await updateConnector(item.id, {
+        local: { ...item.local, program: plan.program },
+        auth: item.auth,
+      }, { revision });
+    }
+    // The client of the connector, and the channel that may be opened now.
+    await this.refresh({ attached: this.attached });
+    const entry = this.entries.get(item.id);
+    if (!entry?.client || !entry.localTransport) throw new Error('This local connector could not be opened.');
+    entry.localTransport.allowStart = true;
+    this.localRuns.set(item.id, { id: item.id, transport: entry.localTransport, client: entry.client, timer: null, lastUsedAt: this.now() });
+    this.touchLocal(item.id);
+    await this.refresh({ attached: this.attached, force: true });
+    const started = this.entries.get(item.id);
+    if (!started || started.status === 'error' || !started.list.length) {
+      const message = started?.error || 'The local connector did not answer.';
+      await this.stopLocal(item.id);
+      throw new Error(message);
+    }
+    return this.state();
+  }
+
+  /** Stops the program of a local connector and lets go of it. */
+  async stopLocal(connectorId) {
+    const run = this.localRuns.get(connectorId);
+    if (!run) return false;
+    this.localRuns.delete(connectorId);
+    clearTimeout(run.timer);
+    try {
+      await run.transport.deleteSession();
+    } catch {
+      // The program is gone anyway.
+    }
+    const entry = this.entries.get(connectorId);
+    if (entry) {
+      // The client goes with the program: a new start builds a new one.
+      await this.closeEntry(entry);
+      entry.list = [];
+      entry.listFingerprint = '';
+      entry.listedAt = 0;
+      entry.approved = false;
+      entry.status = 'not-started';
+      entry.tools = [];
+      entry.skipped = [];
+      entry.baseSkipped = [];
+    }
+    this.build();
+    return true;
+  }
+
+  /** Keeps the program of a local connector alive for a while longer. */
+  touchLocal(connectorId) {
+    const run = this.localRuns.get(connectorId);
+    if (!run) return;
+    run.lastUsedAt = this.now();
+    clearTimeout(run.timer);
+    run.timer = setTimeout(() => { void this.stopLocal(connectorId); }, LOCAL_IDLE_MS);
+    // The timer must not keep a test or a tool of the command line alive.
+    if (typeof run.timer?.unref === 'function') run.timer.unref();
+  }
+  // @store-strip-end
 
   /** The state of a connector as the store has it now, in the shape the table was built in. */
   async liveState(item, toolName) {
@@ -809,6 +1001,17 @@ export class ConnectorRegistry {
     const client = entry.client;
     entry.client = null;
     entry.signature = '';
+    // @store-strip-start
+    // The program of a local connector goes with its channel.
+    if (entry.localTransport) {
+      const run = this.localRuns.get(entry.id);
+      if (run) {
+        this.localRuns.delete(entry.id);
+        clearTimeout(run.timer);
+      }
+      entry.localTransport = null;
+    }
+    // @store-strip-end
     if (!client) return;
     try {
       await client.close();
@@ -834,6 +1037,11 @@ export class ConnectorRegistry {
     for (const entry of [...this.entries.values()]) {
       await this.closeEntry(entry);
     }
+    // @store-strip-start
+    for (const id of [...this.localRuns.keys()]) {
+      await this.stopLocal(id);
+    }
+    // @store-strip-end
   }
 }
 

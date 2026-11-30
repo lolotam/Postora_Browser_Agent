@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { projectOperation } from './project.mjs';
 import { speechOperation } from './speech.mjs';
+import { killTree, planConnector, startConnector, MAX_MESSAGE_BYTES } from './connector.mjs';
+
+export { killTree } from './connector.mjs';
 
 const MAX_MESSAGE = 2 * 1024 * 1024;
 const MAX_OUTPUT = 64 * 1024;
@@ -31,15 +34,6 @@ export function validateCommand(message) {
     throw new Error('timeout_ms must be an integer from 1000 to 60000.');
   }
   return { command: message.command, cwd: message.cwd, timeout };
-}
-
-export function killTree(pid) {
-  if (!pid) return Promise.resolve();
-  return new Promise((resolve) => {
-    const killer = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    killer.once('error', () => { try { process.kill(pid); } catch {} resolve(); });
-    killer.once('close', () => resolve());
-  });
 }
 
 export function createFrameParser(onMessage, { maxMessage = MAX_MESSAGE, maxBuffered = MAX_MESSAGE * 2, sync = false } = {}) {
@@ -136,6 +130,140 @@ async function startStreamMode(firstMessage, { stdin = process.stdin, stdout = p
 
 function isAuthorizedOrigin(origin, configOrigin) {
   return origin === configOrigin && /^chrome-extension:\/\/[a-p]{32}\/$/.test(origin);
+}
+
+/**
+ * The connector channel of the host.
+ *
+ * One program is started, and the JSON-RPC messages flow in both directions
+ * over it. The start is bound to the approval of the user: the hash of the
+ * program file and the hash of the command are checked again here, so a
+ * program that was replaced in the same path, or a command that changed, is
+ * refused before anything runs.
+ *
+ * The function returns the function that stops the program: the channel
+ * closing, the connector being closed, or a cancellation all stop it.
+ */
+async function startConnectorMode(firstMessage, { stdin, stdout, rest }) {
+  const send = (value) => stdout.write(frame(value));
+  // Chrome allows 1 MB for one message of a native host. A message that is
+  // bigger is not sent at all: a short error goes back instead.
+  const sendBounded = (value) => {
+    let body;
+    try {
+      body = JSON.stringify(value);
+    } catch {
+      return false;
+    }
+    if (Buffer.byteLength(body) > MAX_MESSAGE_BYTES) {
+      send({ type: 'connector-error', error: 'The message is larger than the native channel allows.', code: 'too-large' });
+      return false;
+    }
+    send(value);
+    return true;
+  };
+
+  let plan;
+  try {
+    plan = planConnector(firstMessage.connector ?? {});
+  } catch (error) {
+    send({ type: 'connector-error', error: error.message, code: error.code ?? 'error' });
+    return async () => {};
+  }
+
+  const approval = firstMessage.approval && typeof firstMessage.approval === 'object' ? firstMessage.approval : {};
+  if (!approval.programHash || !approval.commandHash) {
+    send({ type: 'connector-error', error: 'This local connector has no approval, so it cannot be started.', code: 'not-approved' });
+    return async () => {};
+  }
+  if (approval.programHash !== plan.programHash) {
+    send({ type: 'connector-error', error: 'The program of this local connector changed, so it needs a new approval.', code: 'program-changed' });
+    return async () => {};
+  }
+  if (approval.commandHash !== plan.commandHash) {
+    send({ type: 'connector-error', error: 'The command of this local connector changed, so it needs a new approval.', code: 'command-changed' });
+    return async () => {};
+  }
+  if (approval.program && path.resolve(String(approval.program)) !== plan.program) {
+    send({ type: 'connector-error', error: 'The program of this local connector is not the one that was approved.', code: 'program-changed' });
+    return async () => {};
+  }
+
+  let stderrSent = '';
+  let stderrAt = 0;
+  const sendStderr = (text, force = false) => {
+    if (typeof text !== 'string' || !text) return;
+    const now = Date.now();
+    if (!force && (text === stderrSent || now - stderrAt < 500)) return;
+    stderrSent = text;
+    stderrAt = now;
+    sendBounded({ type: 'connector-stderr', text });
+  };
+
+  let handle = null;
+  // Nothing the program writes reaches the extension, and nothing the
+  // extension sends reaches the program, before the program was checked again
+  // once it was running.
+  let trusted = false;
+  let cancelled = false;
+  try {
+    handle = startConnector({ ...plan, envValues: firstMessage.connector?.env ?? {} }, {
+      onMessage: (message) => { if (trusted) sendBounded({ type: 'connector-message', message }); },
+      onStderr: (text) => sendStderr(text),
+      onClosed: ({ code, stderr }) => {
+        sendStderr(stderr, true);
+        sendBounded({ type: 'connector-closed', code });
+      },
+      onError: (error) => sendBounded({ type: 'connector-error', error: error.message, code: error.code ?? 'error' }),
+    });
+  } catch (error) {
+    send({ type: 'connector-error', error: error.message, code: error.code ?? 'error' });
+    return async () => {};
+  }
+
+  let stopped = false;
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    await handle?.stop();
+  };
+
+  const parser = createFrameParser((message) => {
+    if (message?.type === 'connector-send') {
+      if (trusted) handle?.send(message.message);
+      return;
+    }
+    if (message?.type === 'connector-close' || message?.type === 'cancel') {
+      // A close that arrives while the start is still being checked ends it.
+      cancelled = true;
+      void stop();
+    }
+  }, { maxBuffered: MAX_MESSAGE_BYTES * 2, maxMessage: MAX_MESSAGE_BYTES });
+
+  // The chunk that carried the opening frame can carry more frames.
+  if (rest.length) {
+    try {
+      parser(rest);
+    } catch {
+      // Ignore malformed trailing bytes.
+    }
+  }
+  stdin.on('data', (chunk) => {
+    try {
+      parser(chunk);
+    } catch {
+      // Ignore malformed trailing bytes.
+    }
+  });
+  // The program is said to be ready only after the file was read again once it
+  // was running: a program that was replaced while it started never answers.
+  if (!(await handle.verified) || cancelled) {
+    await stop();
+    return async () => {};
+  }
+  trusted = true;
+  sendBounded({ type: 'connector-ready', program: plan.program, programHash: plan.programHash, commandHash: plan.commandHash });
+  return stop;
 }
 
 export function startHost(origin, options = {}) {
@@ -246,6 +374,9 @@ export function startHost(origin, options = {}) {
   };
 
   let controlParser = null;
+  // The program of a local connector, and the function that stops it. The
+  // channel closing stops the program with it.
+  let connectorStop = null;
 
   stdin.on('data', async (chunk) => {
     if (accepted) {
@@ -277,6 +408,13 @@ export function startHost(origin, options = {}) {
         return;
       }
 
+      if (message?.type === 'connector-open') {
+        // The chunk that carried the opening frame can carry more frames.
+        input = Buffer.alloc(0);
+        connectorStop = await startConnectorMode(message, { stdin, stdout, rest });
+        return;
+      }
+
       controlParser = createFrameParser(handleControlFrame, { maxBuffered: MAX_MESSAGE * 2, maxMessage: MAX_MESSAGE, sync: true });
       input = Buffer.alloc(0);
       if (rest.length) {
@@ -286,6 +424,27 @@ export function startHost(origin, options = {}) {
 
       if (message?.type === 'cancel') {
         await stopWork();
+        return;
+      }
+
+      // The look at a local connector: the program is resolved and hashed,
+      // and nothing is started. The card of the user shows what it found.
+      if (message?.type === 'connector-inspect') {
+        try {
+          const plan = planConnector(message.connector ?? {});
+          reply({
+            type: 'connector-inspected',
+            program: plan.program,
+            kind: plan.kind,
+            programHash: plan.programHash,
+            commandHash: plan.commandHash,
+            args: plan.args,
+            cwd: plan.cwd,
+            envNames: plan.envNames,
+          });
+        } catch (error) {
+          reply({ type: 'connector-error', error: error.message, code: error.code ?? 'error' });
+        }
         return;
       }
 
@@ -346,6 +505,9 @@ export function startHost(origin, options = {}) {
     abort.abort();
     clearTimeout(timer);
     await kill();
+    // The program of a local connector goes with the channel: it is not left
+    // running on the computer of the user.
+    await connectorStop?.();
     await speechTask?.catch(() => {});
     await projectTask?.catch(() => {});
     process.exit();

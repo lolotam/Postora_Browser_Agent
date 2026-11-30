@@ -162,6 +162,18 @@ function isConnectorKind(kind) {
   return kind === CONNECTOR_READ || kind === CONNECTOR_WRITE;
 }
 
+/**
+ * Whether an operation is a call of a local connector.
+ *
+ * A local connector starts a program on the computer of the user, so its
+ * calls are a local execution: they ask in every mode, and they are bound to
+ * their operation the way every other connector call is.
+ */
+function isLocalConnectorCall(action, connector) {
+  if (!isConnectorCall(action)) return false;
+  return Boolean(connector && typeof connector === 'object' && connector.kind === 'local');
+}
+
 /** Whether the mode lets this action run without asking the user first. */
 export function requiresApproval(mode, action) {
   if (action === OBSERVE) return false;
@@ -682,7 +694,7 @@ export class AccessAuthority {
       revision: this.#revision,
       mode: this.#mode,
       action: typeof action === 'string' ? action : '',
-      kind: effectiveKind(action, kind, copiedArgs, copiedTarget),
+      kind: this.#kindOf(action, kind, copiedArgs, copiedTarget, copiedConnector),
       args: deepFreeze(copiedArgs),
       tabId: tabId ?? null,
       target: deepFreeze(copiedTarget),
@@ -827,7 +839,7 @@ export class AccessAuthority {
     if (op.kind === OBSERVE) {
       return { permit: this.#issuePermit(op, 'observation', signal), reason: null, source: 'observation' };
     }
-    if (isConnectorKind(op.kind) && op.argsBytes > CONNECTOR_ARGS_MAX_BYTES) {
+    if ((isConnectorKind(op.kind) || op.localConnector) && op.argsBytes > CONNECTOR_ARGS_MAX_BYTES) {
       // Too large to show and approve, a read as much as a write: the whole
       // envelope of the call counts, and a card never cuts what is approved.
       return { permit: null, reason: 'too-large', source: null };
@@ -837,7 +849,7 @@ export class AccessAuthority {
       // small: it runs without a card in every mode.
       return { permit: this.#issuePermit(op, 'connector-read', signal), reason: null, source: 'connector-read' };
     }
-    if (this.#mode === FULL_ACCESS && op.kind !== CONNECTOR_WRITE) {
+    if (this.#mode === FULL_ACCESS && op.kind !== CONNECTOR_WRITE && !op.localConnector) {
       return { permit: this.#issuePermit(op, 'full-access', signal), reason: null, source: 'full-access' };
     }
     const { promise } = this.requestApproval({
@@ -890,7 +902,7 @@ export class AccessAuthority {
     if (grant.revision !== record.revision) return false;
     // A permit for a connector is only valid for the operation it was issued
     // for, so the operation has to be named.
-    if (isConnectorKind(record.kind) && (operation === null || operation === undefined)) return false;
+    if ((isConnectorKind(record.kind) || record.localConnector) && (operation === null || operation === undefined)) return false;
     if (operation !== null && operation !== undefined) {
       let op;
       try {
@@ -927,7 +939,7 @@ export class AccessAuthority {
     if (record.revision !== this.#revision) return { ok: false, reason: 'stale-revision' };
     if (grant.sessionId !== record.sessionId) return { ok: false, reason: 'wrong-session' };
     if (grant.revision !== record.revision) return { ok: false, reason: 'stale-revision' };
-    if (isConnectorKind(record.kind) && (operation === null || operation === undefined)) {
+    if ((isConnectorKind(record.kind) || record.localConnector) && (operation === null || operation === undefined)) {
       return { ok: false, reason: 'operation-required' };
     }
     if (operation !== null && operation !== undefined) {
@@ -957,9 +969,13 @@ export class AccessAuthority {
     // A connector operation is bound to its server and to its arguments: the
     // hash of the arguments and their size are part of the record.
     const ofConnector = isConnectorKind(kind);
+    // A call of a local connector is a local execution, and it is bound to
+    // its operation the way every other connector call is.
+    const localConnector = ofConnector && isLocalConnectorCall(action, connector);
     return {
       action,
       kind: ofConnector ? this.#connectorKind(action, kind, args, connector) : kind,
+      localConnector,
       args,
       argsHash: ofConnector ? argsHash(args) : null,
       // The size of what the card would show: the indented JSON, not the
@@ -970,6 +986,19 @@ export class AccessAuthority {
       connector,
       describe: typeof operation?.describe === 'string' ? operation.describe : null,
     };
+  }
+
+  /**
+   * The kind of an operation, with the rule of the connectors applied.
+   *
+   * The card of a connector call shows the kind the call really has: a read
+   * the user marked by hand, a write, or the local execution of a program on
+   * the computer of the user.
+   */
+  #kindOf(action, kind, args, target, connector) {
+    const effective = effectiveKind(action, kind, args, target);
+    if (!isConnectorKind(effective)) return effective;
+    return this.#connectorKind(action, effective, args, connector);
   }
 
   /**
@@ -990,9 +1019,9 @@ export class AccessAuthority {
    */
   #connectorKind(action, kind, args, connector) {
     if (kind === CONNECTOR_READ) return CONNECTOR_READ;
-    // A local connector starts a program on the computer: it asks every call,
-    // whatever the lookup says.
-    if (connector && typeof connector === 'object' && connector.kind === 'local') return CONNECTOR_WRITE;
+    // A local connector starts a program on the computer: its calls are a
+    // local execution, and they ask every time, whatever the lookup says.
+    if (connector && typeof connector === 'object' && connector.kind === 'local') return LOCAL_EXECUTION;
     const lookup = this.#connectorLookup;
     if (typeof lookup !== 'function') return CONNECTOR_WRITE;
     const toolArgs = toolArguments(action, args);
@@ -1039,6 +1068,9 @@ export class AccessAuthority {
       revision: this.#revision,
       action: operation.action,
       kind: operation.kind,
+      // A call of a local connector is bound to its operation the way every
+      // other connector call is.
+      localConnector: operation.localConnector === true,
       args: deepFreeze(cloneJson(operation.args)),
       argsHash: operation.argsHash ?? null,
       connector: operation.connector ? deepFreeze(cloneJson(operation.connector)) : null,

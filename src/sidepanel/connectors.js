@@ -230,7 +230,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
     const open = doc.createElement('button');
     open.type = 'button';
-    open.className = 'connector-open grow';
+    open.className = 'connector-row-open grow';
     open.dataset.connector = connector.id;
     open.addEventListener('click', () => { openConnector(connector.id, open); });
 
