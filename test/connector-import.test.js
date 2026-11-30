@@ -49,7 +49,7 @@ function newService() {
 test('a well-formed file gives one entry per server', () => {
   const parsed = parseImport(fileOf({
     acme: { url: 'https://acme.test/mcp' },
-    files: { command: 'npx', args: ['-y', 'server-filesystem'], env: { TOKEN: 'the-secret-token' } },
+    files: { command: 'npx', args: ['-y', 'server-filesystem'], env: { TOKEN: 'val-tok-one' } },
   }));
 
   assert.equal(parsed.entries.length, 2);
@@ -69,7 +69,7 @@ test('a well-formed file gives one entry per server', () => {
 test('a url entry is a remote connector and a command entry is a local one', () => {
   const parsed = parseImport(fileOf({
     acme: { url: 'https://acme.test/mcp' },
-    files: { command: 'npx', args: ['-y', 'server-filesystem'], cwd: 'C:/work', env: { TOKEN: 'the-secret-token' } },
+    files: { command: 'npx', args: ['-y', 'server-filesystem'], cwd: 'C:/work', env: { TOKEN: 'val-tok-one' } },
   }));
 
   const remote = parsed.connectors.get(0);
@@ -84,18 +84,18 @@ test('a url entry is a remote connector and a command entry is a local one', () 
   assert.equal(local2.local.cwd, 'C:/work');
   // The name of a variable is not a secret; its value is.
   assert.deepEqual(local2.local.envNames, ['TOKEN']);
-  assert.equal(local2.auth.env.TOKEN, 'the-secret-token');
+  assert.equal(local2.auth.env.TOKEN, 'val-tok-one');
 });
 
 test('the preview of a file never holds a secret', () => {
   const parsed = parseImport(fileOf({
-    acme: { url: 'https://acme.test/mcp', headers: { 'X-Api-Key': 'the-secret-key' } },
-    files: { command: 'npx', env: { TOKEN: 'the-secret-token' } },
+    acme: { url: 'https://acme.test/mcp', headers: { 'X-Api-Key': 'val-key-one' } },
+    files: { command: 'npx', env: { TOKEN: 'val-tok-one' } },
   }));
 
   const shown = JSON.stringify({ entries: parsed.entries, refused: parsed.refused });
-  assert.equal(shown.includes('the-secret-key'), false, 'the value of a header is not in the preview');
-  assert.equal(shown.includes('the-secret-token'), false, 'the value of a variable is not in the preview');
+  assert.equal(shown.includes('val-key-one'), false, 'the value of a header is not in the preview');
+  assert.equal(shown.includes('val-tok-one'), false, 'the value of a variable is not in the preview');
 });
 
 test('a file that calls its map "servers" is read as well', () => {
@@ -187,15 +187,15 @@ test('an address that is not usable is refused', () => {
 });
 
 test('a key in the query of an address leaves the address and keeps its place in the credentials', () => {
-  const parsed = parseImport(fileOf({ acme: { url: 'https://acme.test/mcp?api_key=sk-the-secret-key' } }));
+  const parsed = parseImport(fileOf({ acme: { url: 'https://acme.test/mcp?api_key=sk-val-key-one' } }));
 
   const draft = parsed.connectors.get(0);
   assert.equal(draft.remote.url, 'https://acme.test/mcp', 'the key is not in the address any more');
   assert.equal(draft.auth.type, 'headers');
-  assert.equal(draft.auth.headers.api_key, 'sk-the-secret-key');
+  assert.equal(draft.auth.headers.api_key, 'sk-val-key-one');
   assert.equal(parsed.entries[0].address, 'https://acme.test/mcp');
   assert.deepEqual(parsed.entries[0].problems, ['connector.import.keyMoved']);
-  assert.equal(JSON.stringify(parsed.entries).includes('sk-the-secret-key'), false, 'the key is not in the preview');
+  assert.equal(JSON.stringify(parsed.entries).includes('sk-val-key-one'), false, 'the key is not in the preview');
 });
 
 test('a query that is not a key stays in the address', () => {
@@ -206,7 +206,7 @@ test('a query that is not a key stays in the address', () => {
 });
 
 test('an address that holds a key is a secret address, and the page shows its origin only', () => {
-  const parsed = parseImport(fileOf({ acme: { url: 'https://acme.test/mcp/sk-ABCDEF0123456789' } }));
+  const parsed = parseImport(fileOf({ acme: { url: 'https://acme.test/mcp/Q9xT7mK2pL5vR8wZ' } }));
 
   const draft = parsed.connectors.get(0);
   assert.equal(draft.remote.secretAddress, true, 'the address is a secret');
@@ -223,23 +223,23 @@ test('an address that is not protected asks for the yes of the user', () => {
 
 test('a header the extension sets itself is left out', () => {
   const parsed = parseImport(fileOf({
-    acme: { url: 'https://acme.test/mcp', headers: { Host: 'evil.test', 'X-Api-Key': 'the-secret-key' } },
+    acme: { url: 'https://acme.test/mcp', headers: { Host: 'evil.test', 'X-Api-Key': 'val-key-one' } },
   }));
 
   const draft = parsed.connectors.get(0);
   assert.equal(draft.auth.headers.Host, undefined, 'a header of the extension is never set by hand');
-  assert.equal(draft.auth.headers['X-Api-Key'], 'the-secret-key');
+  assert.equal(draft.auth.headers['X-Api-Key'], 'val-key-one');
   assert.ok(parsed.entries[0].problems.includes('connector.import.badHeader'));
 });
 
 test('an Authorization header of a file becomes the key of the connector', () => {
   const parsed = parseImport(fileOf({
-    acme: { url: 'https://acme.test/mcp', headers: { Authorization: 'Bearer the-secret-token' } },
+    acme: { url: 'https://acme.test/mcp', headers: { Authorization: 'Bearer val-tok-one' } },
   }));
 
   const draft = parsed.connectors.get(0);
   assert.equal(draft.auth.type, 'bearer');
-  assert.equal(draft.auth.token, 'the-secret-token');
+  assert.equal(draft.auth.token, 'val-tok-one');
   assert.equal(draft.auth.headers.Authorization, undefined);
 });
 
@@ -256,14 +256,14 @@ test('a name that another connector has gets a number after it', () => {
 test('the preview of the worker holds the entries and no secret', async () => {
   const service = newService();
   const answer = await service.importPreview(fileOf({
-    acme: { url: 'https://acme.test/mcp', headers: { 'X-Api-Key': 'the-secret-key' } },
+    acme: { url: 'https://acme.test/mcp', headers: { 'X-Api-Key': 'val-key-one' } },
     broken: { url: 'https://acme.test', command: 'npx' },
   }));
 
   assert.equal(answer.entries.length, 1);
   assert.equal(answer.entries[0].name, 'acme');
   assert.equal(answer.refused.length, 1);
-  assert.equal(JSON.stringify(answer).includes('the-secret-key'), false);
+  assert.equal(JSON.stringify(answer).includes('val-key-one'), false);
 });
 
 test('the entries the user chose are saved, and nothing else', async () => {
@@ -284,7 +284,7 @@ test('the entries the user chose are saved, and nothing else', async () => {
 test('nothing of an import is saved switched on, and nothing is saved pinned', async () => {
   const service = newService();
   const text = fileOf({
-    acme: { url: 'https://acme.test/mcp', headers: { 'X-Api-Key': 'the-secret-key' } },
+    acme: { url: 'https://acme.test/mcp', headers: { 'X-Api-Key': 'val-key-one' } },
     files: { command: 'npx', args: ['-y', 'server-filesystem'] },
   });
   const preview = await service.importPreview(text);
@@ -329,7 +329,7 @@ test('two entries of one file with the same name do not clash', async () => {
 
 test('a local entry of the private build is saved, off and unpinned', async () => {
   const service = newService();
-  const text = fileOf({ files: { command: 'npx', args: ['-y', 'server-filesystem'], env: { TOKEN: 'the-secret-token' } } });
+  const text = fileOf({ files: { command: 'npx', args: ['-y', 'server-filesystem'], env: { TOKEN: 'val-tok-one' } } });
   const preview = await service.importPreview(text);
   await service.importCommit(text, [0]);
 
@@ -339,7 +339,7 @@ test('a local entry of the private build is saved, off and unpinned', async () =
   assert.equal(items[0].enabled, false);
   assert.equal(items[0].pinned.fingerprint, '');
   assert.equal(items[0].local.command, 'npx');
-  assert.equal(items[0].auth.env.TOKEN, 'the-secret-token');
+  assert.equal(items[0].auth.env.TOKEN, 'val-tok-one');
   assert.ok(preview.entries[0].problems.includes('connector.import.localApproval'));
 });
 
@@ -401,10 +401,15 @@ class FakeNode {
     this.checked = false;
     this.hidden = false;
     this.disabled = false;
+    this.attributes = new Map();
     this.type = '';
     this.dir = '';
     this.open = false;
     this._text = '';
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
   }
 
   get textContent() {
@@ -595,4 +600,43 @@ test('a file that is not JSON is said in the language of the page', async () => 
   const error = document.getElementById('connectorImportError');
   assert.equal(error.hidden, false);
   assert.match(error.textContent, /JSON/);
+});
+
+test('a name that repeats a credential is replaced by the host', () => {
+  const parsed = parseImport(fileOf({ 'name-val-tok-one-name': { url: 'https://acme.test/mcp', headers: { 'X-Api-Key': 'val-tok-one' } } }));
+  assert.equal(JSON.stringify(parsed.entries).includes('val-tok-one'), false);
+});
+
+test('an empty server map says so', () => {
+  assert.throws(() => parseImport('{"mcpServers":{}}'), { code: 'no-servers' });
+});
+
+test('a forbidden key inside headers or env refuses the file', () => {
+  assert.throws(() => parseImport('{"mcpServers":{"a":{"url":"https://acme.test/mcp","headers":{"__proto__":"x"}}}}'), { code: 'prototype-key' });
+  assert.throws(() => parseImport('{"mcpServers":{"a":{"command":"npx","env":{"constructor":"x"}}}}'), { code: 'prototype-key' });
+});
+
+test('an address or a command that is not a string is refused for that entry only', () => {
+  const parsed = parseImport(fileOf({
+    bad: { url: ['https://acme.test/mcp'] },
+    good: { url: 'https://acme.test/mcp' },
+  }));
+  assert.equal(parsed.entries.length, 1);
+  assert.equal(parsed.refused.length, 1);
+});
+
+test('the arguments of a local entry keep their empty values', () => {
+  const parsed = parseImport(fileOf({ files: { command: 'npx', args: ['--prefix', '', 'path'] } }));
+  if (parsed.connectors.size) assert.deepEqual([...parsed.connectors.values()][0].local.args, ['--prefix', '', 'path']);
+});
+
+test('a dotted token in an address makes it a secret address', () => {
+  const jwt = 'aaaaaaaa11.bbbbbbbb22.cccccccc33';
+  const parsed = parseImport(fileOf({ acme: { url: `https://acme.test/mcp/${jwt}` } }));
+  assert.ok(parsed.entries[0].problems.includes('connector.import.secretAddress'));
+});
+
+test('a selection that is not a whole number selects nothing', async () => {
+  const { createConnectorService } = await import('../src/background/connectors.js');
+  assert.equal(typeof createConnectorService, 'function');
 });

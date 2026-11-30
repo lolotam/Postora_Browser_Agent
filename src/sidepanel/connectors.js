@@ -814,6 +814,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   let importRefused = [];
   /** The entries the user chose, by their number in the list. */
   const importChosen = new Set();
+  /** The number of the current import: an older answer is dropped. */
+  let importRun = 0;
+  /** True while the entries are being saved. */
+  let importing = false;
 
   /** The words of a failure of the import. */
   const IMPORT_ERROR_WORDS = {
@@ -836,6 +840,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** Throws the file away: nothing of it stays in the page. */
   function clearImport() {
+    importRun += 1;
     importSource = '';
     importEntries = [];
     importRefused = [];
@@ -855,13 +860,16 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       return;
     }
     importSource = text;
+    const run = ++importRun;
     try {
       const answer = await ask('connectors-import-preview', { text: importSource });
+      if (run !== importRun) return;
       importEntries = Array.isArray(answer?.entries) ? answer.entries : [];
       importRefused = Array.isArray(answer?.refused) ? answer.refused : [];
       importChosen.clear();
       renderImport();
     } catch (error) {
+      if (run !== importRun) return;
       show(importError, importMessageOf(error));
     }
   }
@@ -872,7 +880,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const rows = importEntries.map((entry, index) => importRow(entry, index));
     for (const entry of importRefused) rows.push(refusedRow(entry));
     importList.replaceChildren(...rows);
-    if (importCommitButton) importCommitButton.disabled = importChosen.size === 0;
+    if (importCommitButton) importCommitButton.disabled = importing || importChosen.size === 0;
   }
 
   /**
@@ -892,8 +900,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     box.addEventListener('change', () => {
       if (box.checked) importChosen.add(index);
       else importChosen.delete(index);
-      if (importCommitButton) importCommitButton.disabled = importChosen.size === 0;
+      if (importCommitButton) importCommitButton.disabled = importing || importChosen.size === 0;
     });
+    // The box is named by the connector it chooses.
+    box.setAttribute('aria-label', entry.name ?? '');
     const text = doc.createElement('span');
     text.className = 'grow';
     const name = doc.createElement('strong');
@@ -954,17 +964,28 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       show(importError, t('connector.import.empty'));
       return;
     }
+    if (importing) return;
+    importing = true;
     if (importCommitButton) importCommitButton.disabled = true;
     try {
       const answer = await ask('connectors-import-commit', { text: importSource, keys: [...importChosen] });
       take(answer);
-      clearImport();
-      closeDialog(importDialog);
       renderList();
       renderDetail();
+      // An entry the store could not save is said, and the file stays so the
+      // user can try again.
+      const failed = (Array.isArray(answer?.imported) ? answer.imported : []).filter((one) => one?.saved === false);
+      if (failed.length) {
+        show(importError, `${t('connector.errFailed')} ${failed.map((one) => one.name).join(', ')}`);
+        return;
+      }
+      clearImport();
+      closeDialog(importDialog);
     } catch (error) {
       show(importError, importMessageOf(error));
-      if (importCommitButton) importCommitButton.disabled = false;
+    } finally {
+      importing = false;
+      if (importCommitButton) importCommitButton.disabled = importChosen.size === 0;
     }
   }
 
@@ -979,7 +1000,17 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   importCancel?.addEventListener('click', () => { clearImport(); closeDialog(importDialog); });
   importPreviewButton?.addEventListener('click', () => { previewImport(); });
   importCommitButton?.addEventListener('click', () => { commitImport(); });
-  importText?.addEventListener('input', () => { importSource = importText.value ?? ''; });
+  importText?.addEventListener('input', () => {
+    importSource = importText.value ?? '';
+    // The entries on the screen belong to the text that was read: a new text
+    // has to be read again before anything is saved.
+    importRun += 1;
+    importEntries = [];
+    importRefused = [];
+    importChosen.clear();
+    if (importList) importList.replaceChildren();
+    if (importCommitButton) importCommitButton.disabled = true;
+  });
   // The dialog may also be closed with the Escape key: the text of the file
   // goes with it.
   importDialog?.addEventListener('close', () => { clearImport(); });
@@ -991,7 +1022,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       return;
     }
     try {
+      const run = importRun;
       const text = await file.text();
+      if (run !== importRun) return;
       importSource = text;
       if (importText) importText.value = text;
       await previewImport();

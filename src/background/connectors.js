@@ -195,7 +195,8 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
    */
   async function importCommit(text, keys) {
     const parsed = parseImport(text);
-    const wanted = new Set((Array.isArray(keys) ? keys : []).map((key) => Number(key)).filter((key) => Number.isInteger(key) && key >= 0));
+    // Only whole numbers count: a null or a blank is not the first entry.
+  const wanted = new Set((Array.isArray(keys) ? keys : []).filter((key) => Number.isInteger(key) && key >= 0));
     const { items } = await readConnectors();
     const taken = new Set(items.map((item) => nameKey(item.name)));
     const imported = [];

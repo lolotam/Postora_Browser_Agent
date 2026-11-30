@@ -102,6 +102,7 @@ export function parseImport(text) {
   const servers = serverMap(parsed);
   if (!servers) throw new ImportError('This file holds no servers.', { code: 'no-servers' });
   const names = Object.keys(servers);
+  if (!names.length) throw new ImportError('This file holds no servers.', { code: 'no-servers' });
   if (names.length > MAX_IMPORT_ENTRIES) {
     throw new ImportError(`This file holds more than ${MAX_IMPORT_ENTRIES} servers.`, { code: 'too-many' });
   }
@@ -117,6 +118,12 @@ export function parseImport(text) {
     }
     for (const key of Object.keys(raw)) {
       if (FORBIDDEN_KEYS.has(key)) throw new ImportError('This file holds a key that is not allowed.', { code: 'prototype-key' });
+    }
+    // The maps inside an entry are checked as well.
+    for (const inner of [raw.headers, raw.env]) {
+      if (isObject(inner) && Object.keys(inner).some((key) => FORBIDDEN_KEYS.has(key))) {
+        throw new ImportError('This file holds a key that is not allowed.', { code: 'prototype-key' });
+      }
     }
     const built = buildEntry(name, raw);
     if (built.refused) {
@@ -174,6 +181,9 @@ function buildEntry(name, raw) {
   const label = cleanName(name) || fallbackName(raw);
   const hasUrl = raw.url !== undefined && raw.url !== null;
   const hasCommand = raw.command !== undefined && raw.command !== null;
+  if ((hasUrl && typeof raw.url !== 'string') || (hasCommand && typeof raw.command !== 'string')) {
+    return { refused: 'connector.import.notAnEntry', entry: entryOf(label, 'remote', '', 'none', ['connector.import.notAnEntry']) };
+  }
   if (hasUrl && hasCommand) {
     return { refused: 'connector.import.bothWays', entry: entryOf(label, 'remote', '', 'none', ['connector.import.bothWays']) };
   }
@@ -191,7 +201,8 @@ function buildEntry(name, raw) {
  * leaves the address and goes into the credential fields; what is left of the
  * address is a secret address when a path or a value of it looks like a key.
  */
-function buildRemote(label, raw) {
+function buildRemote(initialLabel, raw) {
+  let label = initialLabel;
   const problems = [];
   let url;
   try {
@@ -257,6 +268,10 @@ function buildRemote(label, raw) {
   // asks for that with the box of the entry.
   if (addressNeedsConfirmation(address.href)) problems.push('connector.import.needsConfirmation');
 
+  // A name that repeats a credential would show it on the page: the name of
+  // the host stands in for it.
+  const secretsOfEntry = [token, ...Object.values(headers)].filter((value) => typeof value === 'string' && value.length >= 4);
+  if (secretsOfEntry.some((value) => label.includes(value))) label = fallbackName('', raw);
   const type = token ? 'bearer' : (Object.keys(headers).length ? 'headers' : 'none');
   if (token && Object.keys(headers).length) problems.push('connector.import.oneSignIn');
   const draft = {
@@ -296,8 +311,8 @@ function buildLocal(label, raw) {
       problems.push('connector.import.badCommand');
       continue;
     }
-    const value = arg.trim();
-    if (value) args.push(value);
+    // The arguments are positional: an empty one is a value, and is kept.
+    args.push(arg);
   }
   const cwd = typeof raw.cwd === 'string' ? raw.cwd.trim() : '';
   const env = {};
@@ -358,7 +373,9 @@ function headerOf(name, value) {
 function looksLikeKey(text) {
   const value = String(text ?? '');
   if (value.length < 16) return false;
-  if (!/^[A-Za-z0-9_-]+$/.test(value)) return false;
+  // A token with dots (a JWT) is a key whatever else it holds.
+  if (/^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/.test(value)) return true;
+  if (!/^[A-Za-z0-9_+/=~-]+$/.test(value)) return false;
   if (!/[A-Za-z]/.test(value)) return false;
   // A word is not a key: it has no digit and no capital letter.
   return /\d/.test(value) || /[A-Z]/.test(value);
