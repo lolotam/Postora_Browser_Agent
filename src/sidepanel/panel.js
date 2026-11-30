@@ -12,6 +12,7 @@ import { ASK_FIRST, FULL_ACCESS } from '../permissions/policy.js';
 import { escapeAttr } from './model-picker.js';
 import { createModelDialog } from './model-dialog.js';
 import { createSettingsNav } from './settings-nav.js';
+import { createConnectorsUi } from './connectors.js';
 import { createSettingsSaver, settingsEdits, settingsFieldEdit } from './settings-save.js';
 import { authMessage, authView, changedProviders, withLoginEvent } from './auth-ui.js';
 import { createKeyStore } from './key-store.js';
@@ -2891,7 +2892,13 @@ $('driveBackupBtn').addEventListener('click', () => driveAction(() => request('d
 $('driveRestoreBtn').addEventListener('click', () => {
   if (!window.confirm(t('drive.confirmRestore'))) return;
   driveAction(async () => {
-    await showRestoredSettings(await request('drive-restore'));
+    try {
+      await showRestoredSettings(await request('drive-restore'));
+    } catch (err) {
+      // A restore that found the connector list changed changes nothing, and
+      // the user is told that instead of the worker's own words.
+      throw new Error(restoreFailure(err));
+    }
     setAccountStatus(t('drive.restored'), 'success');
   });
 });
@@ -3242,6 +3249,8 @@ const settingsNav = createSettingsNav({
     voice: $('page-voice'),
     behavior: $('page-behavior'),
     language: $('page-language'),
+    connectors: $('page-connectors'),
+    connector: $('page-connector'),
     account: $('page-account'),
   },
   title: $('settingsTitle'),
@@ -3254,6 +3263,8 @@ const settingsNav = createSettingsNav({
     voice: () => t('sec.voice'),
     behavior: () => t('sec.behavior'),
     language: () => t('sec.language'),
+    connectors: () => t('sec.connectors'),
+    connector: () => t('head.connector'),
     account: () => t('sec.account'),
   },
   search: $('settingsSearch'),
@@ -3277,6 +3288,19 @@ $('settingsSearch').addEventListener('keydown', (e) => {
   e.preventDefault();
   const first = [...document.querySelectorAll('#settingsRows .settings-row')].find((row) => !row.hidden);
   first?.click();
+});
+
+// The Connectors page. The worker owns the connectors: this page asks it for
+// the list and shows what it answers.
+const connectorsUi = createConnectorsUi({
+  document,
+  request,
+  t,
+  onOpenConnector: (id, opener) => settingsNav.show('connector', { from: opener }),
+  onCloseConnector: () => settingsNav.back(),
+});
+$('settingsRowConnectors').addEventListener('click', () => {
+  connectorsUi.refresh();
 });
 
 // Numbers each permission check; a newer check or a click on the switch makes an
@@ -3887,11 +3911,23 @@ $('restoreFile').addEventListener('change', async () => {
     await showRestoredSettings(await request('backup-import', { data }));
     showBackupStatus('ok', t('backup.restored'));
   } catch (err) {
-    showBackupStatus('fail', `✗ ${err instanceof SyntaxError ? t('backup.notJson') : err.message}`);
+    showBackupStatus('fail', `✗ ${err instanceof SyntaxError ? t('backup.notJson') : restoreFailure(err)}`);
   } finally {
     $('restoreFile').value = '';
   }
 });
+
+/**
+ * The wording of a failed restore.
+ *
+ * A restore that finds the connector list changed while the file was coming
+ * down changes nothing, and the user is told that: the list of the
+ * connectors is theirs, and a file that is older may not put it back.
+ */
+function restoreFailure(err) {
+  if (err?.code === 'conflict') return t('backup.connectorsChanged');
+  return err?.message ?? t('err.request');
+}
 
 /** After a restore from a file or from Drive, the settings view shows what was restored. */
 async function showRestoredSettings(restored) {
