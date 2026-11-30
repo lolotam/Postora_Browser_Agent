@@ -82,6 +82,7 @@
 
 import { addressNeedsConfirmation } from '../connectors/http-transport.js';
 import { MAX_IMPORT_BYTES } from '../connectors/import.js';
+import { CONFIRM_ANSWER, CONFIRM_QUESTION, CONFIRM_READY } from '../background/connector-confirm.js';
 
 /** The failures of the worker, and the words the page says for them. */
 const ERROR_WORDS = {
@@ -91,7 +92,28 @@ const ERROR_WORDS = {
   'already-approved': 'connector.errAlreadyApproved',
   'duplicate-name': 'connector.errDuplicateName',
   'confirm-address': 'connector.errConfirmAddress',
+  'client-id-needed': 'connector.errClientIdNeeded',
+  'client-id-too-long': 'connector.errClientIdTooLong',
+  'needs-approval': 'connector.errNeedsApproval',
+  'not-oauth': 'connector.errNotOauth',
 };
+
+/**
+ * The reason the worker gives for a question, and the words of the page for
+ * it. The worker speaks in its own words; the page says them in the language
+ * of the user.
+ */
+const REASON_WORDS = {
+  'the server of the connector': 'connector.reasonServer',
+  'the metadata of the server': 'connector.reasonResource',
+  'the metadata of the sign-in server': 'connector.reasonServerMetadata',
+  'the registration of the client': 'connector.reasonRegistration',
+  'the page of the sign-in': 'connector.reasonPage',
+  'the token endpoint': 'connector.reasonToken',
+};
+
+/** How long the page waits for the worker to take its port. */
+const CONFIRM_PORT_TIMEOUT_MS = 5000;
 
 /**
  * The Connectors page.
@@ -99,7 +121,7 @@ const ERROR_WORDS = {
  * The panel hands it the document, the way it asks the worker and the way it
  * says things; the page decides nothing about the connectors themselves.
  */
-export function createConnectorsUi({ document: doc = globalThis.document, request, t = (key) => key, onOpenConnector = () => {}, onCloseConnector = () => {} } = {}) {
+export function createConnectorsUi({ document: doc = globalThis.document, request, t = (key) => key, onOpenConnector = () => {}, onCloseConnector = () => {}, connectConfirmPort = null } = {}) {
   const $ = (id) => doc.getElementById(id);
   const ask = typeof request === 'function' ? request : async () => { throw new Error('no worker'); };
 
@@ -114,7 +136,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     address: $('connectorAddress'),
     signIn: $('connectorSignIn'),
     signInRow: $('connectorSignInRow'),
+    signInState: $('connectorSignInState'),
     signInButton: $('connectorSignInBtn'),
+    signOutButton: $('connectorSignOutBtn'),
+    clientIdField: $('connectorClientIdField'),
+    clientIdInput: $('connectorClientIdInput'),
     enabled: $('connectorEnabled'),
     askEveryCall: $('connectorAskEveryCall'),
     test: $('connectorTest'),
@@ -144,6 +170,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     confirmField: $('connectorConfirmField'),
     confirm: $('connectorConfirm'),
     confirmNote: $('connectorConfirmNote'),
+    oauthNote: $('connectorOauthNote'),
     tabWebsite: $('connectorTabWebsite'),
     tabLocal: $('connectorTabLocal'),
     tabImport: $('connectorTabImport'),
@@ -159,12 +186,28 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     removeText: $('connectorRemoveText'),
     removeCancel: $('connectorRemoveCancel'),
     removeConfirm: $('connectorRemoveConfirm'),
+    // The question of the worker.
+    confirmDialog: $('connectorConfirmDialog'),
+    confirmText: $('connectorConfirmText'),
+    confirmReason: $('connectorConfirmReason'),
+    confirmAddress: $('connectorConfirmAddress'),
+    confirmRecipient: $('connectorConfirmRecipient'),
+    confirmAllow: $('connectorConfirmAllow'),
+    confirmDeny: $('connectorConfirmDeny'),
   };
 
   /** The review is open: the choices wait for the button that approves. */
   let reviewing = false;
   // The address the confirmation box was last asked about.
   let confirmedFor = '';
+  // The connector a sign-in is running for. A sign-in is started by the user
+  // and runs until the worker answers.
+  let signing = '';
+  // The port the worker asks its questions on. It is opened for a sign-in and
+  // closed when the sign-in is over.
+  let confirmPort = null;
+  // The button the question was asked from, so the focus goes back to it.
+  let confirmOpener = null;
 
   /** The "saved" line of every key field, so the key is never shown again. */
   const savedLines = new Map();
@@ -288,6 +331,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     // The tools of the connector that was open before are not the tools of
     // this one.
     state.review = null;
+    // The client id of another connector is not the client id of this one.
+    if (el.clientIdInput) el.clientIdInput.value = '';
     hide(el.detailError);
     const wanted = state.current;
     try {
@@ -330,7 +375,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (el.askEveryCall) el.askEveryCall.checked = connector.askEveryCall === true;
     if (el.signIn) el.signIn.textContent = signInOf(connector);
     if (el.signInRow) el.signInRow.hidden = connector.authType !== 'oauth';
-    if (el.signInButton) el.signInButton.disabled = true;
+    renderSignIn(connector);
     const tools = state.review?.tools ?? [];
     if (el.tools) el.tools.replaceChildren(...tools.map((tool) => toolRow(tool, false)));
     if (el.toolsNote) {
@@ -345,6 +390,55 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (connector.authType === 'headers') return t('connector.authHeaders');
     if (connector.authType === 'oauth') return t('connector.authOauth');
     return t('connector.authNone');
+  }
+
+  /**
+   * The sign-in of a connector, as the page shows it.
+   *
+   * The page says that there is a sign-in, and who it is with. It never
+   * holds a token: the worker sends the state, never the token.
+   */
+  function renderSignIn(connector) {
+    const auth = connector.auth ?? {};
+    if (el.signInState) el.signInState.textContent = signInStateOf(auth);
+    if (el.signInButton) {
+      el.signInButton.disabled = signing === connector.id;
+      // A connector that was signed in before asks to sign in again, so the
+      // button says so.
+      el.signInButton.textContent = auth.signedIn === true || auth.signedOut === true
+        ? t('connector.signInAgain')
+        : t('connector.signInAction');
+    }
+    if (el.signOutButton) el.signOutButton.hidden = auth.signedIn !== true;
+    if (el.clientIdField) el.clientIdField.hidden = connector.authType !== 'oauth';
+    // The client id that was used is shown, so the user does not type it
+    // again. What the user typed is never taken away.
+    if (el.clientIdInput && !el.clientIdInput.value && auth.clientId) el.clientIdInput.value = auth.clientId;
+  }
+
+  /** The state of the sign-in, in one line. */
+  function signInStateOf(auth) {
+    if (auth.signedIn === true) {
+      const host = String(auth.issuerHost ?? '');
+      const line = host ? t('connector.signInStateSignedIn', { host }) : t('connector.signInStateSignedInNoHost');
+      const until = timeOf(auth.expiresAt);
+      return until ? `${line} ${t('connector.signInUntil', { time: until })}` : line;
+    }
+    if (auth.signedOut === true) return t('connector.signInStateAgain');
+    return t('connector.signInStateNeeds');
+  }
+
+  /** The time a sign-in ends, as the page shows it. */
+  function timeOf(value) {
+    const at = Number(value);
+    if (!Number.isFinite(at) || at <= 0) return '';
+    try {
+      // The language of the page, so the time reads like the rest of it.
+      const language = doc.documentElement?.lang ?? '';
+      return new Date(at).toLocaleString(language || undefined);
+    } catch {
+      return '';
+    }
   }
 
   /**
@@ -538,6 +632,181 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
   }
 
+  // --- the sign-in with the server -------------------------------------------
+  //
+  // A sign-in is started by the click of the user and by nothing else. The
+  // worker asks its questions through a port the panel opens for the
+  // sign-in; the questions are shown in a dialog, and no answer is a refusal.
+
+  /**
+   * Signs the connector in.
+   *
+   * The button that starts it is the only thing that starts it: the page
+   * never signs a connector in on its own.
+   */
+  async function signInConnector() {
+    if (!state.current) return;
+    const id = state.current;
+    hide(el.detailError);
+    const clientId = (el.clientIdInput?.value ?? '').trim();
+    signing = id;
+    renderDetail();
+    try {
+      // The port comes first: the worker has to be able to ask the user
+      // before it starts the flow.
+      await openConfirmPort();
+      const answer = await ask('connectors-signin', { id, clientId });
+      take(answer);
+      renderList();
+      renderDetail();
+      // The connection is tested, so the user sees the tools of the server.
+      await testConnector();
+    } catch (error) {
+      // The list is read again, so the page shows what is stored now; the
+      // failure is said after that, not before.
+      await refresh();
+      show(el.detailError, messageOf(error));
+    } finally {
+      closeConfirmPort();
+      signing = '';
+      renderDetail();
+    }
+  }
+
+  /** Signs the connector out: the token goes with it. */
+  async function signOutConnector() {
+    if (!state.current) return;
+    hide(el.detailError);
+    try {
+      const answer = await ask('connectors-signout', { id: state.current });
+      take(answer);
+      renderList();
+      renderDetail();
+    } catch (error) {
+      show(el.detailError, messageOf(error));
+    }
+  }
+
+  /**
+   * Opens the port the worker asks its questions on.
+   *
+   * The page waits until the worker says it has the port: a sign-in that
+   * starts before that may not be able to ask anything.
+   */
+  function openConfirmPort() {
+    if (confirmPort) return Promise.resolve(confirmPort);
+    const port = typeof connectConfirmPort === 'function' ? connectConfirmPort() : null;
+    if (!port) return Promise.reject(new Error(t('connector.errFailed')));
+    confirmPort = port;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        closeConfirmPort(port);
+        reject(new Error(t('connector.errFailed')));
+      }, CONFIRM_PORT_TIMEOUT_MS);
+      timer?.unref?.();
+      port.onMessage?.addListener?.((msg) => {
+        if (msg?.type === CONFIRM_READY) {
+          clearTimeout(timer);
+          resolve(port);
+          return;
+        }
+        if (msg?.type === CONFIRM_QUESTION) void answerQuestion(msg);
+      });
+    });
+  }
+
+  /** Closes the port of the questions. */
+  function closeConfirmPort(port = confirmPort) {
+    if (!port) return;
+    if (confirmPort === port) confirmPort = null;
+    try {
+      port.disconnect?.();
+    } catch {
+      // The port is gone already.
+    }
+  }
+
+  /**
+   * The question of the worker: the user answers it, and the answer goes
+   * back on the same port.
+   */
+  async function answerQuestion(question) {
+    // The port is the one the question came on: the answer goes back there,
+    // even when the sign-in is over by then.
+    const port = confirmPort;
+    const allowed = await showConfirm(question);
+    if (!port) return;
+    try {
+      port.postMessage({ type: CONFIRM_ANSWER, id: String(question?.id ?? ''), allowed });
+    } catch {
+      // The worker is gone: the question stays unanswered, and no answer is
+      // a refusal.
+    }
+  }
+
+  /**
+   * The dialog of the question.
+   *
+   * The address is shown as it is, and the server that would get it is named,
+   * so the user knows what they are agreeing to.
+   */
+  function showConfirm(question) {
+    if (!el.confirmDialog) return Promise.resolve(false);
+    const kind = String(question?.kind ?? '');
+    if (el.confirmText) {
+      el.confirmText.textContent = kind === 'secret-resource'
+        ? t('connector.confirmSecret')
+        : t('connector.confirmPrivate');
+    }
+    if (el.confirmReason) {
+      const reason = reasonOf(question?.reason);
+      el.confirmReason.textContent = reason ? t('connector.confirmReason', { reason }) : '';
+      el.confirmReason.hidden = !reason;
+    }
+    if (el.confirmAddress) el.confirmAddress.textContent = String(question?.url ?? '');
+    if (el.confirmRecipient) {
+      const recipient = String(question?.recipient ?? '');
+      el.confirmRecipient.hidden = !recipient;
+      el.confirmRecipient.textContent = recipient ? t('connector.confirmRecipient', { recipient }) : '';
+    }
+    confirmOpener = doc.activeElement ?? el.signInButton;
+    return new Promise((resolve) => {
+      let answered = false;
+      const finish = (allowed) => {
+        if (answered) return;
+        answered = true;
+        el.confirmAllow?.removeEventListener?.('click', onAllow);
+        el.confirmDeny?.removeEventListener?.('click', onDeny);
+        el.confirmDialog?.removeEventListener?.('close', onClose);
+        resolve(allowed);
+      };
+      const onAllow = () => { finish(true); closeConfirmDialog(); };
+      const onDeny = () => { finish(false); closeConfirmDialog(); };
+      // A dialog that is closed without an answer is a refusal.
+      const onClose = () => { finish(false); confirmOpener?.focus?.(); };
+      el.confirmAllow?.addEventListener?.('click', onAllow);
+      el.confirmDeny?.addEventListener?.('click', onDeny);
+      el.confirmDialog?.addEventListener?.('close', onClose);
+      openDialog(el.confirmDialog, el.confirmAllow);
+    });
+  }
+
+  /** Closes the dialog of the question and gives the focus back. */
+  function closeConfirmDialog() {
+    if (!el.confirmDialog) return;
+    el.confirmDialog.close?.();
+    confirmOpener?.focus?.();
+    confirmOpener = null;
+  }
+
+  /** The reason of a question, in the words of the page. */
+  function reasonOf(reason) {
+    const text = String(reason ?? '');
+    if (!text) return '';
+    const key = REASON_WORDS[text];
+    return key ? t(key) : text;
+  }
+
   // --- the dialog that adds and changes a connector --------------------------
 
   /** Opens the dialog that adds a connector. */
@@ -558,6 +827,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     showSaved(el.headerValue, false);
     showConfirmation();
     showKeyFields(false);
+    showOauthNote(false);
     hide(el.dialogError);
     openDialog(el.dialog, el.nameInput);
   }
@@ -576,6 +846,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (el.headerValue) el.headerValue.value = '';
     if (el.secretAddress) el.secretAddress.checked = connector.addressSecret === true;
     showKeyFields(connector.authType === 'bearer' || connector.authType === 'headers');
+    showOauthNote(connector.authType === 'oauth');
     // A key that is stored is never shown: the field says that there is one
     // and offers to replace it.
     showSaved(el.tokenInput, connector.hasKey);
@@ -666,6 +937,14 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   function showKeyFields(bearer) {
     if (el.tokenField) el.tokenField.hidden = !bearer;
     if (el.headersField) el.headersField.hidden = !bearer;
+  }
+
+  /**
+   * The sign-in with the server is not made in the dialog: the note says
+   * where it is asked, so the dialog does not look like a dead end.
+   */
+  function showOauthNote(oauth) {
+    if (el.oauthNote) el.oauthNote.hidden = !oauth;
   }
 
   /**
@@ -1068,8 +1347,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   el.authType?.addEventListener('change', () => {
     const type = el.authType.value;
     showKeyFields(type === 'bearer' || type === 'headers');
+    showOauthNote(type === 'oauth');
   });
   el.addressInput?.addEventListener('input', () => { showConfirmation(); });
+  el.signInButton?.addEventListener('click', () => { signInConnector(); });
+  el.signOutButton?.addEventListener('click', () => { signOutConnector(); });
 
   /** Tests the connection of the connector the page is on. */
   async function testConnector() {

@@ -19,6 +19,7 @@ import {
   setConnectorEnabled,
   updateConnector,
 } from '../connectors/store.js';
+import { sharedAuthProvider } from '../connectors/auth.js';
 import { createConnectorRegistry } from '../connectors/registry.js';
 import { validateConnectorUrl, addressNeedsConfirmation } from '../connectors/http-transport.js';
 import { freeName, parseImport } from '../connectors/import.js';
@@ -34,9 +35,13 @@ const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'cookie', 'connecti
  * The service of the connectors.
  *
  * It is built with `createConnectorService`; a test can hand it a registry of
- * its own.
+ * its own and a sign-in of its own.
  */
-export function createConnectorService({ registry = createConnectorRegistry() } = {}) {
+export function createConnectorService({ registry = createConnectorRegistry(), authProvider = null } = {}) {
+  // The sign-in of the connectors: the worker owns the tokens, and the panel
+  // never holds one.
+  const auth = authProvider ?? sharedAuthProvider();
+
   /**
    * The list of the connectors, as the page shows it.
    *
@@ -48,9 +53,13 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
     const { revision, items } = await readConnectors();
     const flags = await registry.readFlags();
     const state = registry.state();
+    const connectors = [];
+    for (const item of items) {
+      connectors.push(view(item, state, flags, await authStateOf(item)));
+    }
     return {
       revision,
-      connectors: items.map((item) => view(item, state, flags)),
+      connectors,
     };
   }
 
@@ -61,7 +70,7 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
    * test found. A list that changed since the approval is named as such, so
    * the page can ask for a new review.
    */
-  function view(item, state, flags) {
+  function view(item, state, flags, auth = null) {
     const entry = (state?.connectors ?? []).find((one) => one.id === item.id) ?? null;
     const pinned = typeof item.pinned?.fingerprint === 'string' && item.pinned.fingerprint !== '';
     const fingerprint = entry?.fingerprint ?? '';
@@ -87,7 +96,36 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
       // The id of the review of the list of the tools: it is used once, and
       // the approval has to come back with it.
       reviewId: entry?.reviewId ?? '',
+      // The state of the sign-in: what the page shows. Never a token.
+      auth: auth ?? emptyAuthState(),
     };
+  }
+
+  /**
+   * The state of the sign-in of a connector, as the page shows it.
+   *
+   * The token is not in it, and not the refresh token: the page says that
+   * there is a sign-in, and nothing more. The issuer is shown as its host,
+   * so the page never holds a whole address of the sign-in server.
+   */
+  async function authStateOf(item) {
+    try {
+      const state = await auth.state(item);
+      return {
+        method: String(state?.method ?? 'none'),
+        signedIn: state?.signedIn === true,
+        needsSignIn: state?.needsSignIn === true,
+        // A sign-in that was ended asks to be made again.
+        signedOut: state?.signedOut === true,
+        issuerHost: hostOf(state?.issuer),
+        clientId: String(state?.clientId ?? ''),
+        expiresAt: Number.isFinite(state?.expiresAt) ? state.expiresAt : 0,
+      };
+    } catch {
+      // A sign-in that cannot be read is a sign-in the page says nothing
+      // about: the page still works, and the user may sign in again.
+      return emptyAuthState();
+    }
   }
 
   /**
@@ -244,6 +282,49 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
   }
 
   /**
+   * Signs a connector in with its server.
+   *
+   * The flow is the one of the MCP authorization specification, and it is
+   * started by the user: this is called from the click of the page, never on
+   * its own. The client id is the one the user typed, and it is not a secret:
+   * it names the client of the extension to the sign-in server.
+   */
+  async function signIn(id, { clientId = '' } = {}) {
+    const wanted = connectorId(id);
+    const item = await connectorOf(wanted);
+    if ((item.auth?.type ?? 'none') !== 'oauth') {
+      const error = new Error('This connector does not sign in with a server.');
+      error.code = 'not-oauth';
+      throw error;
+    }
+    // The client id goes into the address of the sign-in, so it is bounded.
+    const client = String(clientId ?? '').trim();
+    if (client.length > 200) {
+      const error = new Error('This client id is too long.');
+      error.code = 'client-id-too-long';
+      throw error;
+    }
+    const result = await auth.signIn(item, { clientId: client });
+    return { ...(await withConnector(wanted)), signIn: result };
+  }
+
+  /** Signs a connector out: the token goes, and the page says so. */
+  async function signOut(id) {
+    const wanted = connectorId(id);
+    const item = await connectorOf(wanted);
+    await auth.signOut(item);
+    return withConnector(wanted);
+  }
+
+  /** The connector of the store, or nothing when it is gone. */
+  async function connectorOf(id) {
+    const { items } = await readConnectors();
+    const item = items.find((one) => one.id === id);
+    if (!item) throw new Error('This connector is gone.');
+    return item;
+  }
+
+  /**
    * Tests a connector: the worker asks the server for its list of the tools.
    *
    * The list is asked for again, so a server that changed its tools since the
@@ -392,7 +473,34 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
     }
   }
 
-  return { list, add, update, remove, test, review, approve, importPreview, importCommit, registry };
+  return { list, add, update, remove, test, review, approve, signIn, signOut, importPreview, importCommit, registry };
+}
+
+/**
+ * The host of an address, without its path and without its scheme.
+ *
+ * The page shows the host of the sign-in server, so it never holds a whole
+ * address of it.
+ */
+function hostOf(value) {
+  try {
+    return new URL(String(value ?? '')).host;
+  } catch {
+    return '';
+  }
+}
+
+/** The state of a sign-in the page knows nothing about. */
+function emptyAuthState() {
+  return {
+    method: 'none',
+    signedIn: false,
+    needsSignIn: false,
+    signedOut: false,
+    issuerHost: '',
+    clientId: '',
+    expiresAt: 0,
+  };
 }
 
 /**

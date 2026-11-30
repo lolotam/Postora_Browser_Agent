@@ -3,6 +3,8 @@
 
 import { SessionRunner } from './session-runner.js';
 import { createConnectorService } from './connectors.js';
+import { createConfirmChannel } from './connector-confirm.js';
+import { setSharedAuthHandlers } from '../connectors/auth.js';
 import { testProviderSlot } from '../agent/model-session.js';
 import { accountLoginState, cancelAccountLogin, requestedProvider, startAccountLogin, submitAccountInput, withKeepAlive } from './account-login.js';
 import { fastClientFor } from '../fast/clients.js';
@@ -57,6 +59,10 @@ accessPref.init();
 accessPref.subscribe((preference) => postToPanels({ type: 'access-preference-state', accessPreference: preference }));
 // The connectors of the Settings page: the worker owns the keys, the
 // connections and the approvals of every connector.
+// The questions the worker asks the user go to the panel: only a panel of
+// this extension may answer them, and no answer is a refusal.
+const connectorConfirm = createConfirmChannel({ isTrusted: (port) => isSidePanelSender(port.sender) });
+setSharedAuthHandlers({ confirm: (info) => connectorConfirm.ask(info) });
 const connectorService = createConnectorService();
 const loading = new Map(); // sessionId → Promise<SessionRunner>
 const panels = new Set(); // every open panel port, for list updates and sign-in errors
@@ -296,6 +302,22 @@ chrome.runtime.onConnect.addListener((port) => {
   // The port name carries the panel: 'panel:<session>' or, when the panel
   // takes part in the voice path, 'panel:<session>:<panel>'.
   const [kind, sessionId, panelId] = port.name.split(':');
+  // The port of the questions: the panel opens it when it signs a connector
+  // in, and the worker asks the user through it.
+  if (kind === 'connectors') {
+    if (!connectorConfirm.addPort(port)) {
+      port.disconnect();
+      return;
+    }
+    // The panel waits for this before it asks for a sign-in, so the worker
+    // never starts a flow it cannot ask a question in.
+    try {
+      port.postMessage({ type: 'connectors-confirm-ready' });
+    } catch {
+      connectorConfirm.removePort(port);
+    }
+    return;
+  }
   if (kind !== 'panel' || !sessionId) return;
   panels.add(port);
   panelPorts.set(port.name, port);
@@ -512,6 +534,12 @@ async function handleRequest(msg, sender) {
     }
     case 'connectors-test':
       return connectorService.test(msg.id);
+    case 'connectors-signin':
+      // The sign-in opens a window of the browser and waits for the user, so
+      // the worker stays awake while it runs.
+      return withKeepAlive(() => connectorService.signIn(msg.id, { clientId: msg.clientId }));
+    case 'connectors-signout':
+      return connectorService.signOut(msg.id);
     case 'connectors-review':
       return connectorService.review(msg.id);
     case 'connectors-approve':

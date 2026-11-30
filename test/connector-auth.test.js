@@ -272,6 +272,46 @@ test('the user may confirm that the whole address is given as the resource', asy
   assert.ok(asked.some((info) => info.kind === 'secret-resource'), 'the user was asked about the secret address');
 });
 
+test('the consent of a secret address names the server that would get it', async () => {
+  const server = await fakeServer();
+  server.config.resource = `${server.url}/private-path`;
+  const { provider, asked } = newProvider();
+  const item = await oauthConnector(`${server.url}/private-path`, {
+    remote: { url: `${server.url}/private-path`, secretAddress: true },
+  });
+
+  await provider.signIn(item);
+
+  const consent = asked.find((info) => info.kind === 'secret-resource');
+  assert.ok(consent, 'the user was asked about the secret address');
+  assert.equal(consent.recipient, server.issuer, 'the consent names the sign-in server');
+  assert.equal(consent.url, `${server.url}/private-path`, 'the consent names the address');
+});
+
+test('the consent of a secret address is asked again for another sign-in server', async () => {
+  const server = await fakeServer();
+  const other = await fakeServer();
+  server.config.resource = `${server.url}/private-path`;
+  const { provider, asked } = newProvider();
+  const item = await oauthConnector(`${server.url}/private-path`, {
+    remote: { url: `${server.url}/private-path`, secretAddress: true },
+  });
+
+  await provider.signIn(item);
+  const first = asked.filter((info) => info.kind === 'secret-resource');
+  assert.equal(first.length, 1);
+
+  // The same address, but another sign-in server: the user is asked again,
+  // because the other server would get the address.
+  server.config.authorizationServers = [other.issuer];
+  await provider.signIn(item);
+
+  const consents = asked.filter((info) => info.kind === 'secret-resource');
+  assert.equal(consents.length, 2, 'the user was asked again');
+  assert.equal(consents[0].recipient, server.issuer);
+  assert.equal(consents[1].recipient, other.issuer, 'the second consent names the other server');
+});
+
 // --- the record of a sign-in -------------------------------------------------
 
 test('a record that does not belong to the connector is dropped', async () => {

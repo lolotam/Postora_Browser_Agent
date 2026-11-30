@@ -7,6 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { createConnectorsUi } from '../src/sidepanel/connectors.js';
 import { setLanguage, t } from '../src/sidepanel/i18n.js';
@@ -90,6 +91,12 @@ class FakeNode {
     this.listeners.set(type, list);
   }
 
+  removeEventListener(type, handler) {
+    const list = this.listeners.get(type) ?? [];
+    const at = list.indexOf(handler);
+    if (at >= 0) list.splice(at, 1);
+  }
+
   dispatch(type, event = {}) {
     for (const handler of [...(this.listeners.get(type) ?? [])]) {
       handler({ type, target: this, preventDefault() {}, stopPropagation() {}, ...event });
@@ -153,6 +160,8 @@ class FakeDocument {
 const IDS = [
   'connectorsList', 'connectorsEmpty', 'connectorsError', 'connectorsAdd', 'sumConnectors',
   'connectorName', 'connectorAddress', 'connectorSignIn', 'connectorSignInRow', 'connectorSignIn',
+  'connectorSignInState', 'connectorSignInBtn', 'connectorSignOutBtn', 'connectorClientIdField',
+  'connectorClientIdInput', 'connectorOauthNote',
   'connectorEnabled', 'connectorAskEveryCall', 'connectorTest', 'connectorEdit', 'connectorRemove',
   'connectorStatus', 'connectorError', 'connectorLastError', 'connectorTools', 'connectorToolsNote', 'connectorReview',
   'connectorDialog', 'connectorDialogTitle', 'connectorDialogError', 'connectorDialogCancel',
@@ -162,7 +171,23 @@ const IDS = [
   'connectorTabImport', 'connectorReviewDialog', 'connectorReviewTitle', 'connectorReviewTools',
   'connectorReviewError', 'connectorReviewCancel', 'connectorReviewApprove', 'connectorRemoveDialog',
   'connectorRemoveText', 'connectorRemoveCancel', 'connectorRemoveConfirm',
+  'connectorConfirmDialog', 'connectorConfirmText', 'connectorConfirmReason', 'connectorConfirmAddress',
+  'connectorConfirmRecipient', 'connectorConfirmAllow', 'connectorConfirmDeny',
 ];
+
+/** The state of a sign-in, as the worker shows it. */
+function authState(over = {}) {
+  return {
+    method: 'none',
+    signedIn: false,
+    needsSignIn: false,
+    signedOut: false,
+    issuerHost: '',
+    clientId: '',
+    expiresAt: 0,
+    ...over,
+  };
+}
 
 /** A connector as the worker shows it. */
 function connector(over = {}) {
@@ -184,6 +209,7 @@ function connector(over = {}) {
     toolCount: 0,
     askEveryCall: false,
     reviewId: '',
+    auth: authState(),
     ...over,
   };
 }
@@ -214,6 +240,8 @@ function fakeWorker() {
     reviewId: 'rv_first',
     /** The failure the next call runs into. */
     failure: null,
+    /** The question the worker asks while it signs a connector in. */
+    onSignIn: null,
   };
   const calls = [];
 
@@ -268,14 +296,55 @@ function fakeWorker() {
         connector: { ...found, pinned: true, approved: true, tools: state.tools.map((one) => ({ ...one, chosen: true, enabled: payload.choices?.[one.protocolName]?.enabled !== false })) },
       };
     }
+    if (type === 'connectors-signin') {
+      // The worker asks its question while the sign-in runs.
+      if (typeof state.onSignIn === 'function') state.onSignIn(payload);
+      const found = state.connectors.find((one) => one.id === payload.id);
+      const auth = authState({ method: 'oauth', signedIn: true, issuerHost: 'auth.acme.test', clientId: payload.clientId ?? '' });
+      state.connectors = state.connectors.map((one) => (one.id === payload.id ? { ...one, auth } : one));
+      state.revision += 1;
+      return { revision: state.revision, connectors: state.connectors, connector: { ...found, auth } };
+    }
+    if (type === 'connectors-signout') {
+      const found = state.connectors.find((one) => one.id === payload.id);
+      const auth = authState({ method: 'oauth', needsSignIn: true });
+      state.connectors = state.connectors.map((one) => (one.id === payload.id ? { ...one, auth } : one));
+      state.revision += 1;
+      return { revision: state.revision, connectors: state.connectors, connector: { ...found, auth } };
+    }
     throw new Error(`Unknown request ${type}`);
   }
 
   return { state, calls, request };
 }
 
+/**
+ * The port of the questions, as the panel has it.
+ *
+ * The worker sends its questions here, and the panel answers them here.
+ */
+function fakePort() {
+  const port = {
+    posted: [],
+    listeners: [],
+    disconnected: false,
+    postMessage(message) { this.posted.push(message); },
+    disconnect() { this.disconnected = true; },
+    onMessage: {
+      addListener(fn) { port.listeners.push(fn); },
+      removeListener(fn) {
+        const at = port.listeners.indexOf(fn);
+        if (at >= 0) port.listeners.splice(at, 1);
+      },
+    },
+  };
+  /** A message from the worker to the panel. */
+  port.send = (message) => { for (const fn of [...port.listeners]) fn(message); };
+  return port;
+}
+
 /** A page of the test, with the document it draws in. */
-function makePage(worker = fakeWorker(), { language = 'en' } = {}) {
+function makePage(worker = fakeWorker(), { language = 'en', connectConfirmPort = null } = {}) {
   const document = new FakeDocument(IDS);
   setLanguage(language, document);
   const opened = [];
@@ -283,10 +352,14 @@ function makePage(worker = fakeWorker(), { language = 'en' } = {}) {
     document,
     request: worker.request,
     t,
+    connectConfirmPort,
     onOpenConnector: (id, opener) => opened.push({ id, opener }),
   });
   return { document, ui, worker, opened };
 }
+
+/** A tick of the event loop, so a promise of the page may end. */
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 test('the list of the connectors is drawn with the state of every one of them', async () => {
   const worker = fakeWorker();
@@ -664,4 +737,250 @@ test('the page asks the worker and never talks to a server itself', async () => 
 
   const types = worker.calls.map((one) => one.type);
   assert.deepEqual(types, ['connectors-list', 'connectors-review', 'connectors-test']);
+});
+
+// --- the sign-in with the server ----------------------------------------------
+
+test('no sign-in starts without a click of the user', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'oauth' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-signin'), false, 'nothing was signed in');
+  assert.equal(document.getElementById('connectorSignInRow').hidden, false, 'the sign-in is shown');
+  assert.equal(document.getElementById('connectorSignInBtn').disabled, false, 'the button is ready');
+  assert.match(document.getElementById('connectorSignInState').textContent, /Not signed in yet/);
+});
+
+test('the click of the user signs the connector in, and the connection is tested', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'oauth' })];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorSignInBtn').dispatch('click');
+  await tick();
+  // The page waits until the worker has the port of the questions.
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+
+  const call = worker.calls.find((one) => one.type === 'connectors-signin');
+  assert.ok(call, 'the worker was asked to sign the connector in');
+  assert.equal(call.payload.id, 'c_1');
+  assert.ok(worker.calls.some((one) => one.type === 'connectors-test'), 'the connection was tested after the sign-in');
+  assert.match(document.getElementById('connectorSignInState').textContent, /Signed in with auth\.acme\.test/);
+});
+
+test('the client id the user typed goes with the sign-in', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'oauth' })];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorClientIdInput').value = 'client_of_the_user';
+  document.getElementById('connectorSignInBtn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+
+  const call = worker.calls.find((one) => one.type === 'connectors-signin');
+  assert.equal(call.payload.clientId, 'client_of_the_user');
+});
+
+test('a connector that was signed in before asks to sign in again', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({
+    id: 'c_1',
+    authType: 'oauth',
+    auth: authState({ method: 'oauth', signedOut: true, needsSignIn: true, issuerHost: 'auth.acme.test' }),
+  })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  assert.equal(document.getElementById('connectorSignInBtn').textContent, 'Sign in again');
+  assert.match(document.getElementById('connectorSignInState').textContent, /has to be done again/);
+  assert.equal(document.getElementById('connectorSignOutBtn').hidden, true, 'there is nothing to sign out of');
+});
+
+test('a signed in connector can be signed out', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({
+    id: 'c_1',
+    authType: 'oauth',
+    auth: authState({ method: 'oauth', signedIn: true, issuerHost: 'auth.acme.test' }),
+  })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  assert.equal(document.getElementById('connectorSignOutBtn').hidden, false, 'the sign-out is shown');
+
+  document.getElementById('connectorSignOutBtn').dispatch('click');
+  await tick();
+
+  const call = worker.calls.find((one) => one.type === 'connectors-signout');
+  assert.ok(call, 'the worker was asked to sign the connector out');
+  assert.equal(call.payload.id, 'c_1');
+});
+
+test('the question of the worker is shown with its address, and the answer goes back', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'oauth' })];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  worker.state.onSignIn = () => {
+    port.send({
+      type: 'connectors-confirm',
+      id: 'q_1',
+      kind: 'private-address',
+      url: 'http://192.168.1.5/token',
+      reason: 'the token endpoint',
+    });
+  };
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorSignInBtn').dispatch('click');
+  await tick();
+  // The page waits until the worker has the port of the questions.
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+
+  const dialog = document.getElementById('connectorConfirmDialog');
+  assert.equal(dialog.open, true, 'the question is asked');
+  assert.equal(document.getElementById('connectorConfirmAddress').textContent, 'http://192.168.1.5/token', 'the address is shown as it is');
+  assert.match(document.getElementById('connectorConfirmText').textContent, /private network/);
+  assert.match(document.getElementById('connectorConfirmReason').textContent, /token endpoint/);
+
+  document.getElementById('connectorConfirmAllow').dispatch('click');
+  await tick();
+
+  const answer = port.posted.find((one) => one.type === 'connectors-confirm-answer');
+  assert.ok(answer, 'the answer went back on the port');
+  assert.equal(answer.id, 'q_1');
+  assert.equal(answer.allowed, true);
+  assert.equal(dialog.open, false, 'the dialog is closed');
+});
+
+test('a question the user says no to is answered no', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'oauth' })];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  worker.state.onSignIn = () => {
+    port.send({ type: 'connectors-confirm', id: 'q_2', kind: 'private-address', url: 'http://192.168.1.5/token', reason: 'the token endpoint' });
+  };
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorSignInBtn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+  document.getElementById('connectorConfirmDeny').dispatch('click');
+  await tick();
+
+  const answer = port.posted.find((one) => one.type === 'connectors-confirm-answer');
+  assert.equal(answer.allowed, false);
+});
+
+test('a question about a secret address names the server that would get it', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'oauth' })];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  worker.state.onSignIn = () => {
+    port.send({
+      type: 'connectors-confirm',
+      id: 'q_3',
+      kind: 'secret-resource',
+      url: 'https://acme.test/private-path',
+      reason: 'the whole address of this connector is a secret',
+      recipient: 'auth.acme.test',
+    });
+  };
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorSignInBtn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+
+  assert.match(document.getElementById('connectorConfirmText').textContent, /secret/);
+  assert.equal(document.getElementById('connectorConfirmAddress').textContent, 'https://acme.test/private-path');
+  assert.equal(document.getElementById('connectorConfirmRecipient').hidden, false);
+  assert.match(document.getElementById('connectorConfirmRecipient').textContent, /auth\.acme\.test/);
+});
+
+test('the focus goes back to the button that opened the question', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'oauth' })];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  worker.state.onSignIn = () => {
+    port.send({ type: 'connectors-confirm', id: 'q_4', kind: 'private-address', url: 'http://10.0.0.1/', reason: 'the server' });
+  };
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorSignInBtn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+  assert.equal(document.activeElement, document.getElementById('connectorConfirmAllow'), 'the question takes the focus');
+
+  document.getElementById('connectorConfirmAllow').dispatch('click');
+  await tick();
+  assert.equal(document.activeElement, document.getElementById('connectorSignInBtn'), 'the focus goes back to the button');
+});
+
+test('the client id is a plain field, and the sign-in button is ready', async () => {
+  const html = fs.readFileSync(new URL('../src/sidepanel/index.html', import.meta.url), 'utf8');
+  const field = html.match(/<input[^>]*id="connectorClientIdInput"[^>]*>/)?.[0] ?? '';
+  assert.match(field, /type="text"/, 'the client id is typed as it is');
+  assert.equal(field.includes('password'), false, 'the client id is not a secret');
+  const button = html.match(/<button[^>]*id="connectorSignInBtn"[^>]*>/)?.[0] ?? '';
+  assert.equal(button.includes('disabled'), false, 'the button of the sign-in is not a placeholder');
+});
+
+test('the add dialog says where the sign-in with the server is asked', async () => {  const worker = fakeWorker();
+  const { document, ui } = makePage(worker);
+
+  document.getElementById('connectorsAdd').dispatch('click');
+  assert.equal(document.getElementById('connectorOauthNote').hidden, true, 'the note is not shown for every sign-in');
+
+  document.getElementById('connectorAuthType').value = 'oauth';
+  document.getElementById('connectorAuthType').dispatch('change');
+  assert.equal(document.getElementById('connectorOauthNote').hidden, false, 'the note says where the sign-in is asked');
+  assert.equal(document.getElementById('connectorTokenField').hidden, true, 'the key field is not shown');
+});
+
+test('the page of the sign-in is in Arabic too', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'oauth' })];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { language: 'ar', connectConfirmPort: () => port });
+  worker.state.onSignIn = () => {
+    port.send({ type: 'connectors-confirm', id: 'q_5', kind: 'private-address', url: 'http://10.0.0.1/', reason: 'the token endpoint' });
+  };
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  assert.equal(document.getElementById('connectorSignInBtn').textContent, 'تسجيل دخول');
+  assert.match(document.getElementById('connectorSignInState').textContent, /لسه ما اتسجّلش الدخول/);
+
+  document.getElementById('connectorSignInBtn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+  assert.match(document.getElementById('connectorConfirmText').textContent, /شبكة خاصة/);
+  assert.match(document.getElementById('connectorConfirmReason').textContent, /نقطة تسليم التوكن/);
 });
