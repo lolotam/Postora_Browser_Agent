@@ -1,0 +1,363 @@
+// The connectors of the worker: the list the Settings page shows, the changes
+// it makes, and the tests it runs.
+//
+// The worker owns everything that matters: the keys, the connections and the
+// approvals. The panel edits the configuration and shows what the worker
+// answers, and it never holds a key — a stored key is never sent back, only
+// the fact that there is one.
+//
+// The registry that lives here is the one of the worker: it holds the clients
+// of the connectors and their tool lists, so the page can test a connection
+// and review the list of the tools. A task has a registry of its own (see
+// background/session-runner.js); this one never gives a tool to the model.
+
+import {
+  CONNECTOR_AUTH_PREFIX,
+  addConnector,
+  readConnectors,
+  removeConnector,
+  setConnectorEnabled,
+  updateConnector,
+} from '../connectors/store.js';
+import { createConnectorRegistry } from '../connectors/registry.js';
+import { validateConnectorUrl, addressNeedsConfirmation } from '../connectors/http-transport.js';
+
+/** The sign-in methods a connector can use. */
+const AUTH_TYPES = new Set(['none', 'bearer', 'headers', 'oauth']);
+
+/** The headers a request may not carry. */
+const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'cookie', 'connection', 'transfer-encoding']);
+
+/**
+ * The service of the connectors.
+ *
+ * It is built with `createConnectorService`; a test can hand it a registry of
+ * its own.
+ */
+export function createConnectorService({ registry = createConnectorRegistry() } = {}) {
+  /**
+   * The list of the connectors, as the page shows it.
+   *
+   * A key is never in it: only the fact that one is stored. The address of a
+   * connector the user called a secret shows its origin only, and an address
+   * with a query shows the query never, because a query may hold a secret.
+   */
+  async function list() {
+    const { revision, items } = await readConnectors();
+    const flags = await registry.readFlags();
+    const state = registry.state();
+    return {
+      revision,
+      connectors: items.map((item) => view(item, state, flags)),
+    };
+  }
+
+  /**
+   * One connector as the page shows it.
+   *
+   * The status and the error come from the registry: they are what the last
+   * test found. A list that changed since the approval is named as such, so
+   * the page can ask for a new review.
+   */
+  function view(item, state, flags) {
+    const entry = (state?.connectors ?? []).find((one) => one.id === item.id) ?? null;
+    const pinned = typeof item.pinned?.fingerprint === 'string' && item.pinned.fingerprint !== '';
+    const fingerprint = entry?.fingerprint ?? '';
+    return {
+      id: item.id,
+      name: item.name,
+      kind: item.kind,
+      enabled: item.enabled === true,
+      address: addressOf(item),
+      addressSecret: item.remote?.secretAddress === true,
+      authType: item.auth?.type ?? 'none',
+      // The fact that a key is stored, never the key itself.
+      hasKey: hasKeyOf(item),
+      hasHeaders: Object.keys(item.auth?.headers ?? {}).length > 0,
+      pinned,
+      approved: entry?.approved === true,
+      // The list the server shows now is not the list that was approved.
+      toolsChanged: Boolean(pinned && fingerprint && fingerprint !== item.pinned.fingerprint),
+      status: entry?.status ?? (item.enabled ? 'idle' : 'off'),
+      error: entry?.error ?? '',
+      toolCount: (entry?.tools ?? []).length,
+      askEveryCall: flags?.[item.id] === true,
+      // The id of the review of the list of the tools: it is used once, and
+      // the approval has to come back with it.
+      reviewId: entry?.reviewId ?? '',
+    };
+  }
+
+  /**
+   * Adds a connector from the add dialog.
+   *
+   * The name has to be free, the address has to be a web address, and the key
+   * goes into the key field and never into the address.
+   */
+  async function add(draft) {
+    const name = String(draft?.name ?? '').trim();
+    if (!name) throw new Error('A connector needs a name.');
+    const url = String(draft?.address ?? '').trim();
+    if (!url) throw new Error('A connector needs an address.');
+    // The rules of the address are the ones of the client: https, or http on
+    // the computer itself, and never a name and a password.
+    validateConnectorUrl(url);
+    // An address that is not protected, or that points into a network of the
+    // user's own, is used only when the user says so.
+    if (addressNeedsConfirmation(url) && draft?.confirmed !== true) {
+      const error = new Error('This address needs your confirmation.');
+      error.code = 'confirm-address';
+      throw error;
+    }
+    const { item } = await addConnector({
+      name,
+      kind: 'remote',
+      remote: { url, secretAddress: draft?.secretAddress === true },
+      auth: authOf(draft),
+    });
+    const answer = await list();
+    return { ...answer, id: item.id };
+  }
+
+  /**
+   * Changes one connector.
+   *
+   * The switch and the "ask before every call" choice are one change each and
+   * they are written at once, with the revision the page read: a page that
+   * holds an old revision is refused, so it never undoes what another panel
+   * changed in the meantime.
+   */
+  async function update(id, patch = {}) {
+    const wanted = connectorId(id);
+    if (patch.enabled !== undefined) {
+      await setConnectorEnabled(wanted, patch.enabled === true, { revision: patch.revision });
+      // A connector that was switched on is connected right away, so the page
+      // shows what it answers and which tools it has.
+      await registry.refreshOne(wanted, { force: false, connect: true });
+      return list();
+    }
+    if (patch.askEveryCall !== undefined) {
+      await updateConnector(wanted, { askEveryCall: patch.askEveryCall === true }, { revision: patch.revision });
+      return list();
+    }
+    const { items } = await readConnectors();
+    const item = items.find((one) => one.id === wanted);
+    if (!item) throw new Error('This connector is gone.');
+    const next = {};
+    if (typeof patch.name === 'string' && patch.name.trim()) next.name = patch.name.trim();
+    if (typeof patch.address === 'string' && patch.address.trim()) {
+      const url = patch.address.trim();
+      validateConnectorUrl(url);
+      if (addressNeedsConfirmation(url) && patch.confirmed !== true) {
+        const error = new Error('This address needs your confirmation.');
+        error.code = 'confirm-address';
+        throw error;
+      }
+      next.remote = { url, secretAddress: patch.secretAddress === true };
+    }
+    const auth = authAfter(item, patch);
+    if (auth) next.auth = auth;
+    if (!Object.keys(next).length) return list();
+    if (next.auth || next.remote) {
+      // A new destination or a new sign-in is a new server to the user: the
+      // approval of the old tool list does not carry over, and the sign-in
+      // that belonged to it is gone.
+      next.pinned = {};
+    }
+    await updateConnector(wanted, next, { revision: patch.revision });
+    // The old sign-in goes only once the change was really written: a page
+    // with a stale revision is refused and loses nothing.
+    if (next.auth || next.remote) await dropSignIn(wanted);
+    return list();
+  }
+
+  /** Removes a connector, and the sign-in that belonged to it. */
+  async function remove(id, revision) {
+    const wanted = connectorId(id);
+    await removeConnector(wanted, { revision });
+    await dropSignIn(wanted);
+    return list();
+  }
+
+  /**
+   * Tests a connector: the worker asks the server for its list of the tools.
+   *
+   * The list is asked for again, so a server that changed its tools since the
+   * last test is seen. The test works on a connector that is off as well: the
+   * user may want to know that it answers before switching it on.
+   */
+  async function test(id) {
+    const wanted = connectorId(id);
+    await registry.refreshOne(wanted, { force: true, connect: true });
+    const { items } = await readConnectors();
+    // A connector that is off holds no session open: the list it showed stays
+    // on the page, but the server sees no client of it.
+    if (!items.find((one) => one.id === wanted)?.enabled) await registry.closeClient(wanted);
+    return withConnector(wanted);
+  }
+
+  /**
+   * The review of the list of the tools of a connector.
+   *
+   * The list comes with a review id that is used once: the page sends it back
+   * with the approval, and a list that changed in the meantime is refused.
+   */
+  async function review(id) {
+    const wanted = connectorId(id);
+    await registry.refreshOne(wanted, { force: false, connect: true });
+    const reviewId = await registry.reviewOf(wanted);
+    return { ...(await withConnector(wanted)), reviewId };
+  }
+
+  /**
+   * The approval of the list of the tools of a connector.
+   *
+   * The choices are the switches of the tools and the marks the user gave
+   * them. The registry writes them together with the fingerprint of the list
+   * that was shown.
+   */
+  async function approve(id, reviewId, choices) {
+    const wanted = connectorId(id);
+    await registry.approveList(wanted, reviewId ?? null, choices ?? null);
+    return withConnector(wanted);
+  }
+
+  /** The answer of the page: the list and the connector that was asked about. */
+  async function withConnector(id) {
+    const answer = await list();
+    const connector = answer.connectors.find((one) => one.id === id) ?? null;
+    const tools = toolsOf(id);
+    return { ...answer, connector: connector ? { ...connector, tools } : null };
+  }
+
+  /** The tools of a connector, as the page shows them. */
+  function toolsOf(id) {
+    const entry = registry.state().connectors.find((one) => one.id === id);
+    return (entry?.tools ?? []).map((tool) => ({
+      name: tool.name,
+      protocolName: tool.protocolName,
+      description: tool.description,
+      // The hint of the server is a suggestion: it never marks a tool by
+      // itself, and the page says so.
+      hint: tool.hint === true,
+      access: tool.access,
+      enabled: tool.enabled,
+      // Whether the user chose anything for this tool. A tool of a list that
+      // was never approved has no choice yet.
+      chosen: tool.chosen === true,
+    }));
+  }
+
+  /** The id of a connector, or nothing when the page sent another thing. */
+  function connectorId(id) {
+    const wanted = typeof id === 'string' ? id.trim() : '';
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(wanted)) throw new Error('This connector is gone.');
+    return wanted;
+  }
+
+  /**
+   * The sign-in of a new connector.
+   *
+   * A key that is not given is no key: the field of the page is empty when
+   * the user typed nothing.
+   */
+  function authOf(draft) {
+    const type = AUTH_TYPES.has(draft?.authType) ? draft.authType : 'none';
+    const auth = { type, token: '', headers: {}, env: {} };
+    if (type === 'bearer') auth.token = String(draft?.token ?? '').trim();
+    if (type === 'headers') auth.headers = headersOf(draft?.headers);
+    return auth;
+  }
+
+  /**
+   * The sign-in of a connector after a change.
+   *
+   * Nothing is returned when nothing changed: a page that sends an empty
+   * field never empties a stored key.
+   */
+  function authAfter(item, patch) {
+    const current = item.auth ?? { type: 'none', token: '', headers: {}, env: {} };
+    const auth = { ...current, headers: { ...(current.headers ?? {}) } };
+    let changed = false;
+    if (typeof patch.authType === 'string' && AUTH_TYPES.has(patch.authType) && patch.authType !== current.type) {
+      auth.type = patch.authType;
+      auth.token = '';
+      auth.headers = {};
+      changed = true;
+    }
+    if (typeof patch.token === 'string' && patch.token.trim()) {
+      auth.token = patch.token.trim();
+      changed = true;
+    }
+    if (patch.headers && typeof patch.headers === 'object') {
+      const headers = headersOf(patch.headers);
+      if (Object.keys(headers).length) {
+        auth.headers = headers;
+        changed = true;
+      }
+    }
+    return changed ? auth : null;
+  }
+
+  /**
+   * The headers of a connector, with the names that a request may not carry
+   * refused.
+   */
+  function headersOf(raw) {
+    const headers = {};
+    if (!raw || typeof raw !== 'object') return headers;
+    for (const [name, value] of Object.entries(raw)) {
+      const key = String(name ?? '').trim();
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (!key || !text) continue;
+      if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(key)) throw new Error(`"${key}" is not a header name.`);
+      if (FORBIDDEN_HEADERS.has(key.toLowerCase()) || /^(sec|proxy)-/i.test(key)) {
+        throw new Error(`The header "${key}" may not be sent.`);
+      }
+      headers[key] = text;
+    }
+    return headers;
+  }
+
+  /** The sign-in record of a connector, which a change of the sign-in drops. */
+  async function dropSignIn(id) {
+    try {
+      await chrome.storage.local.remove(`${CONNECTOR_AUTH_PREFIX}${id}`);
+    } catch {
+      // A record that cannot be removed is a record that was never there.
+    }
+  }
+
+  return { list, add, update, remove, test, review, approve, registry };
+}
+
+/**
+ * The address of a connector, as the page may show it.
+ *
+ * The query and the fragment are left out: a query may hold a secret. An
+ * address the user called a secret shows its origin only.
+ */
+export function addressOf(item) {
+  if (item?.kind !== 'remote') return '';
+  const url = String(item.remote?.url ?? '');
+  let parsed = null;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return '';
+  }
+  if (item.remote?.secretAddress === true) return parsed.origin;
+  return `${parsed.origin}${parsed.pathname}`;
+}
+
+/**
+ * Whether a connector has a key stored.
+ *
+ * The key itself is never part of the answer: the page only needs to know
+ * that there is one, so it can say "saved" instead of showing it.
+ */
+export function hasKeyOf(item) {
+  const auth = item?.auth ?? {};
+  if (auth.type === 'bearer') return typeof auth.token === 'string' && auth.token.trim() !== '';
+  return Object.values(auth.headers ?? {}).some((value) => typeof value === 'string' && value.trim() !== '');
+}

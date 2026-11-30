@@ -15,6 +15,9 @@ export const SECTION_PARENT = {
   behavior: null,
   language: null,
   account: null,
+  connectors: null,
+  // The page of one connector goes back to the list of the connectors.
+  connector: 'connectors',
   'provider-main': 'models',
   'provider-backup': 'models',
 };

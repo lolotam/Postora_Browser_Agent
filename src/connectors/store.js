@@ -15,6 +15,11 @@
 // clean one (see connectors/model.js). A file that carries a field the design
 // does not know therefore never puts it into the model, and a change of one
 // connector never rewrites the others.
+//
+// The rows a read does not show are dropped by the next write, and the user
+// is not told about them: a row the page cannot read has no name to show,
+// and a count of rows nobody can see is noise. The list the user sees is
+// therefore always the list that is stored.
 
 import {
   cleanName,
@@ -108,9 +113,14 @@ export async function addConnector(draft) {
 /**
  * Changes one connector. The revision the caller read has to be the one that
  * is stored now, or the change is refused.
+ *
+ * `guard` is an optional check that runs while the write lock is held, right
+ * before the record is written. The caller uses it to be sure that what it
+ * showed the user is still what it is about to save: a guard that throws
+ * leaves the list exactly as it was.
  */
-export async function updateConnector(id, patch, { revision } = {}) {
-  return serial(() => updateItem(id, patch, revision));
+export async function updateConnector(id, patch, { revision, guard } = {}) {
+  return serial(() => updateItem(id, patch, revision, guard));
 }
 
 /** Switches one connector on or off, with the same compare-and-set. */
@@ -188,12 +198,15 @@ async function writeRaw(record) {
 }
 
 /** The change of one connector, with the compare-and-set on the revision. */
-async function updateItem(id, patch, revision) {
+async function updateItem(id, patch, revision, guard) {
   const record = await readRaw();
   assertRevision(record, revision);
   const index = record.items.findIndex((item) => item?.id === id);
   if (index === -1) throw new ConnectorStoreError('This connector is gone.', { code: 'not-found' });
   const current = record.items[index];
+  // The caller checks what it showed while the lock is held, so a list that
+  // changed in the meantime is refused before anything is written.
+  if (guard) await guard(current);
   // The id, the slug and the kind of a connector are fixed: a change never
   // turns a remote connector into a local one.
   const shown = normalizeConnector(current);

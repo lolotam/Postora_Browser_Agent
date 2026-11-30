@@ -20,7 +20,7 @@
 //   a remote tool the user marked "reads only" by hand.
 
 import { CONNECTORS_KEY, readConnectors, updateConnector } from './store.js';
-import { endpointHash, prefsForTools } from './model.js';
+import { endpointHash, normalizeConnector, prefsForTools } from './model.js';
 import { createClient, LIST_MAX_AGE_MS } from './mcp-client.js';
 import { connectorGateReady } from '../permissions/policy.js';
 import { fingerprintTools, hashText, pinRevisionOf } from './fingerprint.js';
@@ -132,12 +132,33 @@ export class ConnectorRegistry {
   }
 
   /**
+   * Reads one connector again and gives the state of it.
+   *
+   * The Settings page asks about one connector at a time, so only that one is
+   * connected; the others keep the state they had. `force` asks the server for
+   * its list again, and `connect` asks for the list of a connector that is off,
+   * which is what the Test connection of the page does.
+   */
+  async refreshOne(id, { force = false, connect = true } = {}) {
+    const { revision, items } = await readConnectors();
+    this.revision = revision;
+    const item = items.find((one) => one.id === id);
+    if (!item) throw new Error('This connector is gone.');
+    const flags = await this.readFlags();
+    await this.loadEntry(item, flags, force, { connect });
+    this.build();
+    return this.state();
+  }
+
+  /**
    * One connector of the store, as the registry holds it.
    *
    * The client of a connector is built when it is first needed and kept until
-   * the connector is switched off or its destination changes.
+   * the connector is switched off or its destination changes. `connect` asks
+   * for the list of a connector that is off: the Settings page tests a
+   * connector before the user switches it on.
    */
-  async loadEntry(item, flags, force) {
+  async loadEntry(item, flags, force, { connect = false } = {}) {
     let entry = this.entries.get(item.id);
     if (!entry) {
       entry = {
@@ -149,6 +170,7 @@ export class ConnectorRegistry {
         listedAt: 0,
         approved: false,
         reviewId: '',
+        usedReviewId: '',
         status: 'idle',
         error: '',
         lastUsedAt: 0,
@@ -174,7 +196,7 @@ export class ConnectorRegistry {
     entry.pinned = item.pinned;
     entry.toolPrefs = item.toolPrefs;
 
-    if (!entry.enabled) {
+    if (!entry.enabled && !connect) {
       // The connector is off: its session is closed and its tools are gone.
       await this.closeEntry(entry);
       entry.list = [];
@@ -319,6 +341,10 @@ export class ConnectorRegistry {
         simplified: schema.simplified,
         access: choice?.access === 'read' ? 'read' : 'write',
         enabled: choice ? choice.enabled === true : false,
+        // Whether the user chose anything for this tool. A tool of a list that
+        // was never approved has no choice yet: the page shows the default of
+        // the worker, which is a tool that is on and that writes.
+        chosen: choice !== null,
         // The hint of the server is a suggestion for the page of the
         // connector; it never lowers the kind of the tool by itself.
         hint: raw?.annotations?.readOnlyHint === true,
@@ -411,10 +437,15 @@ export class ConnectorRegistry {
         askEveryCall: entry.askEveryCall,
         tools: entry.tools.map((tool) => ({
           name: tool.modelName,
+          // The name the server gave the tool: the approval is written under
+          // it, so the page that reviews the list sends the choice back with
+          // the name it knows.
+          protocolName: tool.protocolName,
           alias: tool.alias,
           description: tool.description,
           access: tool.access,
           enabled: tool.enabled,
+          chosen: tool.chosen === true,
           eligible: tool.eligible === true,
           inTable: tool.inTable === true,
           hint: tool.hint === true,
@@ -607,15 +638,23 @@ export class ConnectorRegistry {
    *
    * The list that is approved is the list the worker holds now, and a review
    * id that the worker gave for that list has to come back with it: a list
-   * that changed in the meantime is not approved. The approval is written to
-   * the store, and only then the client is told that the calls may go on.
+   * that changed in the meantime is not approved.
+   *
+   * The check and the write are one step. The store lock is held while the
+   * list, the destination and the review id are checked again, so a list that
+   * changed while the panel was reading it can never be approved, and a review
+   * id is used once.
    */
   async approveList(connectorId, reviewId = null, choices = null) {
     const entry = this.entries.get(connectorId);
     if (!entry) throw new Error('This connector is gone.');
+    // A review id is used once: the same one cannot approve a list twice.
+    if (reviewId && entry.usedReviewId === reviewId) {
+      throw approvalError('This tool list was already approved.', 'already-approved');
+    }
     if (!entry.list.length) throw new Error('This connector has no tool list to approve.');
     if (entry.reviewId && reviewId !== entry.reviewId) {
-      throw new Error('The tool list changed since it was shown; look at it again.');
+      throw listChanged('The tool list changed since it was shown; look at it again.');
     }
     const shownFingerprint = entry.listFingerprint;
     const shownHash = entry.endpointHash;
@@ -623,46 +662,83 @@ export class ConnectorRegistry {
     const { revision, items } = await readConnectors();
     const item = items.find((one) => one.id === connectorId);
     if (!item) throw new Error('This connector is gone.');
-    // The list and the destination the user looked at have to be the ones
-    // that are written: anything that moved during the read starts over.
-    if (entry.listFingerprint !== shownFingerprint || entry.list !== shownList
-      || (await endpointHash(item)) !== shownHash || entry.reviewId !== reviewId && entry.reviewId) {
-      throw new Error('The tool list or the address changed since it was shown; look at it again.');
-    }
     const names = entry.list.map((tool) => asText(tool?.name));
     const prefs = prefsForTools(item.toolPrefs, names, entry.listFingerprint);
+    // The name the page knows a tool by: the one the model sees. A choice may
+    // come back under either name.
+    const shownNames = new Map((entry.tools ?? []).map((tool) => [tool.protocolName, tool.modelName]));
     const pinned = {};
     const toolPrefs = {};
     for (const name of names) {
-      const choice = choices?.[name] ?? prefs[name] ?? null;
+      const modelName = shownNames.get(name);
+      const choice = choiceFor(choices, name, modelName) ?? prefs[name] ?? null;
       const enabled = choice ? choice.enabled === true : true;
       const access = choice?.access === 'read' ? 'read' : 'write';
-      pinned[name] = { enabled, access };
-      toolPrefs[name] = { enabled, access, reference: entry.listFingerprint };
+      if (name !== '__proto__') {
+        pinned[name] = { enabled, access };
+        toolPrefs[name] = { enabled, access, reference: entry.listFingerprint };
+      }
     }
     await updateConnector(connectorId, {
       pinned: { fingerprint: entry.listFingerprint, approvedAt: this.now(), tools: pinned },
       toolPrefs,
-    }, { revision });
+    }, {
+      revision,
+      // The check runs while the store lock is held, so what the user saw and
+      // what is written are the same thing.
+      guard: async (current) => {
+        if (entry.listFingerprint !== shownFingerprint || entry.list !== shownList) {
+          throw listChanged('The tool list changed since it was shown; look at it again.');
+        }
+        if (entry.reviewId && entry.reviewId !== reviewId) {
+          throw listChanged('The tool list changed since it was shown; look at it again.');
+        }
+        if (reviewId && entry.usedReviewId === reviewId) {
+          throw approvalError('This tool list was already approved.', 'already-approved');
+        }
+        const stored = normalizeConnector(current);
+        if (!stored || (await endpointHash(stored)) !== shownHash) {
+          throw approvalError('The address changed since it was shown; look at it again.', 'address-changed');
+        }
+      },
+    });
     // The list is approved now, so the calls may go on.
     entry.client?.acknowledgeToolsChange?.();
     entry.approved = true;
     entry.reviewId = '';
+    entry.usedReviewId = reviewId ?? '';
     entry.status = 'ready';
     await this.refresh({ attached: this.attached });
     return this.state();
   }
 
   /**
-   * The id of the review of a list. It is bound to the connector, its
-   * destination, the fingerprint of the list that is shown, the hints the
-   * server gives about its tools and the revision of the store, and it is
-   * used once.
+   * The id of the review of a list.
+   *
+   * It is bound to the connector, its destination, the fingerprint of the list
+   * that is shown, the hints the server gives about its tools and the revision
+   * of the store, and it is used once.
    */
   async issueReviewId(entry) {
     const hints = (entry.tools ?? []).map((tool) => `${tool.protocolName}:${tool.hint === true ? 'read' : 'write'}`).join(',');
     const text = [entry.id, entry.endpointHash, entry.listFingerprint, hints, String(this.revision)].join('|');
     return `rv_${(await hashText(text)).slice(7, 31)}`;
+  }
+
+  /**
+   * The review of a list that is already approved.
+   *
+   * The page may change a switch of a tool after the list was approved, and
+   * that change is an approval of the same list, so it needs a review id of
+   * its own. The id covers the list, the destination and the hints of the
+   * tools, like every other one.
+   */
+  async reviewOf(connectorId) {
+    const entry = this.entries.get(connectorId);
+    if (!entry) throw new Error('This connector is gone.');
+    if (!entry.list.length) throw new Error('This connector has no tool list to review.');
+    if (!entry.reviewId) entry.reviewId = await this.issueReviewId(entry);
+    return entry.reviewId;
   }
 
   /** The switch that makes a connector ask before every call. */
@@ -696,12 +772,56 @@ export class ConnectorRegistry {
     }
   }
 
+  /**
+   * Closes the client of a connector and keeps the list it showed.
+   *
+   * A connector that is off does not hold a session open: the list the page
+   * showed stays, so the user can still review it.
+   */
+  async closeClient(connectorId) {
+    const entry = this.entries.get(connectorId);
+    if (!entry) return;
+    await this.closeEntry(entry);
+  }
+
   /** Closes every client of the registry. */
   async close() {
     for (const entry of [...this.entries.values()]) {
       await this.closeEntry(entry);
     }
   }
+}
+
+/**
+ * A failure the page can translate: the code names the problem, the text is
+ * the worker's own words.
+ */
+function approvalError(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/** The list of the tools changed while the user was looking at it. */
+function listChanged(message) {
+  return approvalError(message, 'list-changed');
+}
+
+/**
+ * The choice of the user for one tool, as it came back from the page.
+ *
+ * The page knows a tool by the name the model sees, and the approval is
+ * written under the name the server gave it, so both are looked at. A name
+ * that cannot be a key of a plain map is refused.
+ */
+function choiceFor(choices, name, modelName) {
+  if (!choices || typeof choices !== 'object') return null;
+  for (const key of [name, modelName]) {
+    if (typeof key !== 'string' || key === '__proto__') continue;
+    const choice = Object.hasOwn(choices, key) ? choices[key] : null;
+    if (choice && typeof choice === 'object') return choice;
+  }
+  return null;
 }
 
 /** The registry of the connectors of the worker. */

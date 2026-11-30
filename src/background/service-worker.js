@@ -2,6 +2,7 @@
 // answers settings and model-list requests, and owns the ChatGPT sign-in.
 
 import { SessionRunner } from './session-runner.js';
+import { createConnectorService } from './connectors.js';
 import { testProviderSlot } from '../agent/model-session.js';
 import { accountLoginState, cancelAccountLogin, requestedProvider, startAccountLogin, submitAccountInput, withKeepAlive } from './account-login.js';
 import { fastClientFor } from '../fast/clients.js';
@@ -54,6 +55,9 @@ const runners = new Map(); // sessionId → SessionRunner
 const accessPref = createAccessPreferenceStore();
 accessPref.init();
 accessPref.subscribe((preference) => postToPanels({ type: 'access-preference-state', accessPreference: preference }));
+// The connectors of the Settings page: the worker owns the keys, the
+// connections and the approvals of every connector.
+const connectorService = createConnectorService();
 const loading = new Map(); // sessionId → Promise<SessionRunner>
 const panels = new Set(); // every open panel port, for list updates and sign-in errors
 // The live panel connections, by their name. The name carries the session and
@@ -472,6 +476,25 @@ async function handleRequest(msg, sender) {
       broadcastSessions();
       return restored;
     }
+    // The Connectors page of the Settings. The panel never holds a key and
+    // never talks to a server: it asks the worker and shows the answer.
+    case 'connectors-list':
+      return connectorService.list();
+    case 'connectors-add':
+      return connectorService.add(msg.connector ?? {});
+    case 'connectors-update':
+      return connectorService.update(msg.id, {
+        ...(msg.patch && typeof msg.patch === 'object' ? msg.patch : {}),
+        revision: msg.revision,
+      });
+    case 'connectors-remove':
+      return connectorService.remove(msg.id, msg.revision);
+    case 'connectors-test':
+      return connectorService.test(msg.id);
+    case 'connectors-review':
+      return connectorService.review(msg.id);
+    case 'connectors-approve':
+      return connectorService.approve(msg.id, msg.reviewId, msg.choices);
     case 'tab-session':
       return sessionForTab(await chrome.tabs.get(msg.tabId));
     case 'bind-tab':

@@ -28,6 +28,7 @@ import { runNamedProvidersScenario } from './named-providers.mjs';
 import { runSessionRefreshRestartScenario } from './session-refresh-restart.mjs';
 import { extensionWorker } from './extension-worker.mjs';
 import { runDriveBackupScenario } from './drive-backup.mjs';
+import { runConnectorsScenario } from './connectors.mjs';
 import { runZenFastScenario } from './zen-fast.mjs';
 import { runComposerScenario } from './composer.mjs';
 import { runTabPanelsScenario } from './tab-panels.mjs';
@@ -1978,6 +1979,7 @@ async function main() {
       ...(await verify(runNamedProvidersScenario)),
       ...(await verify(runZenFastScenario)),
       ...(await verify(runDriveBackupScenario)),
+      ...(await verify(runConnectorsScenario)),
       ...(await verify(runParallelScenario)),
       ...(await verify(runVoiceScenario)),
       ...(await verify(runVoiceCleanupScenario)),

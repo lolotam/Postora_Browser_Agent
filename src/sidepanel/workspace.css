@@ -166,7 +166,31 @@ html[dir="rtl"] body { letter-spacing: 0; }
 #localModelProgress::-webkit-progress-value { background: var(--accent, #397bf6); transition: width .2s linear; }
 @media (prefers-reduced-motion: reduce) { #localModelProgress::-webkit-progress-value { transition: none; } }
 
+/* The Connectors page: a row per connector, the page of one connector, the
+   list of its tools and the review of that list. */
 .settings-theme-field { margin: 2px 0 6px; }
+.connector-list { display: flex; flex-direction: column; }
+.connector-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--border); }
+.connector-row:last-child { border-bottom: none; }
+.connector-open {
+  display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0;
+  text-align: start; border: 0; background: transparent; padding: 0; cursor: pointer; color: inherit;
+}
+.connector-open strong { display: block; font-weight: 600; font-size: 12.5px; }
+.connector-open small { display: block; font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.connector-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--muted); }
+.connector-dot.on { background: var(--success); }
+.connector-tools { display: flex; flex-direction: column; gap: 8px; }
+.connector-tool { display: flex; flex-direction: column; gap: 4px; padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-card); }
+.connector-tool strong { font-size: 12px; overflow-wrap: anywhere; }
+.connector-tool-desc { white-space: pre-wrap; overflow-wrap: anywhere; }
+.connector-tool-foot { gap: 10px; flex-wrap: wrap; }
+.connector-review-warning { margin: 0; color: var(--danger); font-size: 11.5px; }
+.connector-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.connector-tabs [role="tab"][aria-selected="true"] { border-color: var(--accent); color: var(--accent-text); }
+.connector-tabs [role="tab"][disabled] { opacity: .55; cursor: not-allowed; }
+.connector-dialog { max-height: 85vh; overflow-y: auto; }
+.key-saved-text { flex: 1; min-width: 0; }
 :root[data-ui-theme="classic"] {
   --bg: #ffffff; --surface: #f9f9f9; --surface-2: #f0f0f0;
   --border: #e6e6e6; --border-strong: #d4d4d4;

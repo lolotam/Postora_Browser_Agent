@@ -1,0 +1,292 @@
+// The connectors of the worker: the list the Settings page shows, the changes
+// it makes, and the tests it runs.
+//
+// The worker owns the keys, the connections and the approvals. The page never
+// gets a key back, a name is used once, and the approval of a list of the
+// tools is one step: the review id and the list the user saw are checked
+// again while the store lock is held.
+
+import { test, beforeEach, after } from 'node:test';
+import assert from 'node:assert/strict';
+
+// Minimal chrome.storage stand-in, the one the other storage tests use.
+const local = {};
+globalThis.chrome = {
+  storage: {
+    local: {
+      get: async (keys) => Object.fromEntries([].concat(keys).filter((key) => key in local).map((key) => [key, structuredClone(local[key])])),
+      set: async (obj) => Object.assign(local, structuredClone(obj)),
+      remove: async (key) => { delete local[key]; },
+    },
+  },
+};
+
+const { addConnector, readConnectors, setConnectorEnabled } = await import('../src/connectors/store.js');
+const { createConnectorRegistry } = await import('../src/connectors/registry.js');
+const { createConnectorService } = await import('../src/background/connectors.js');
+const { startFakeMcpServer } = await import('./helpers/fake-mcp-server.js');
+
+beforeEach(() => {
+  for (const key of Object.keys(local)) delete local[key];
+});
+
+// The registries hold a session of a server; they are closed when the tests
+// are over, so the run does not wait for a stream that stays open.
+const registries = [];
+after(async () => {
+  for (const registry of registries) await registry.close();
+});
+
+/** A registry of the test, closed when the run is over. */
+function newRegistry(options = {}) {
+  const registry = createConnectorRegistry(options);
+  registries.push(registry);
+  return registry;
+}
+
+/** A service of the test, with a registry of its own. */
+function newService(options = {}) {
+  return createConnectorService({ registry: newRegistry(options) });
+}
+
+/** A connector that points at a server and is switched on. */
+async function activeConnector(server, over = {}) {
+  const { revision, item } = await addConnector({
+    name: 'Acme',
+    kind: 'remote',
+    remote: { url: server.url },
+    ...over,
+  });
+  const switched = await setConnectorEnabled(item.id, true, { revision });
+  return switched.item;
+}
+
+test('the list of the page never holds a key', async () => {
+  const service = newService();
+  const answer = await service.add({
+    name: 'Acme',
+    address: 'https://acme.test/mcp',
+    authType: 'bearer',
+    token: 'the-secret-key',
+  });
+
+  assert.equal(answer.connectors.length, 1);
+  assert.equal(answer.connectors[0].hasKey, true, 'the page is told that there is a key');
+  assert.equal(JSON.stringify(answer).includes('the-secret-key'), false, 'the key is nowhere in the answer');
+});
+
+test('an address that is not protected is used only when the user says so', async () => {
+  const service = newService();
+  await assert.rejects(
+    () => service.add({ name: 'Acme', address: 'http://127.0.0.1:8080/mcp' }),
+    (error) => error.code === 'confirm-address',
+  );
+  const answer = await service.add({ name: 'Acme', address: 'http://127.0.0.1:8080/mcp', confirmed: true });
+  assert.equal(answer.connectors.length, 1);
+});
+
+test('the address of a connector is shown without its query', async () => {
+  const service = newService();
+  await service.add({ name: 'Acme', address: 'https://acme.test/mcp?key=secret' });
+  const answer = await service.list();
+  assert.equal(answer.connectors[0].address, 'https://acme.test/mcp');
+  assert.equal(JSON.stringify(answer).includes('secret'), false, 'a secret in the query is not shown');
+});
+
+test('an address the user called a secret shows its origin only', async () => {
+  const service = newService();
+  await service.add({ name: 'Acme', address: 'https://acme.test/secret-path', secretAddress: true });
+  const answer = await service.list();
+  assert.equal(answer.connectors[0].address, 'https://acme.test');
+  assert.equal(answer.connectors[0].addressSecret, true);
+});
+
+test('a name another connector has is refused, without case', async () => {
+  const service = newService();
+  await service.add({ name: 'Acme', address: 'https://acme.test/mcp' });
+  await assert.rejects(
+    () => service.add({ name: 'acme', address: 'https://other.test/mcp' }),
+    /Another connector has this name/,
+  );
+});
+
+test('the switch of a connector is written with the revision that was read', async () => {
+  const service = newService();
+  const { connectors } = await service.add({ name: 'Acme', address: 'https://acme.test/mcp' });
+  const id = connectors[0].id;
+  const list = await service.list();
+
+  const answer = await service.update(id, { enabled: true, revision: list.revision });
+  assert.equal(answer.connectors[0].enabled, true);
+
+  // An old revision may not switch it again.
+  await assert.rejects(
+    () => service.update(id, { enabled: false, revision: list.revision }),
+    /changed; read it again/,
+  );
+});
+
+test('the "ask before every call" choice is written where the registry reads it', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+    const list = await service.list();
+    await service.update(id, { askEveryCall: true, revision: list.revision });
+
+    // The registry reads the flag from the stored row itself.
+    const flags = await service.registry.readFlags();
+    assert.equal(flags[id], true);
+
+    const registry = newRegistry();
+    await registry.refresh({});
+    assert.equal(registry.state().connectors[0].askEveryCall, true);
+  } finally {
+    await server.close();
+  }
+});
+
+test('the review of a list comes with an id that covers the hint of the server', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+
+    const first = await service.review(id);
+    assert.ok(first.reviewId, 'the page has a review id');
+    assert.equal(first.connector.tools.length, 2);
+    assert.equal(first.connector.tools[0].chosen, false, 'no tool of a list that was never approved has a choice');
+
+    // The server now says another thing about the same tool.
+    server.config.tools = [
+      { ...server.config.tools[0], annotations: { readOnlyHint: true } },
+      server.config.tools[1],
+    ];
+    await service.test(id);
+    const second = await service.review(id);
+    assert.notEqual(second.reviewId, first.reviewId, 'the review id covers the hint the page shows');
+    assert.equal(second.connector.tools[0].hint, true, 'the hint is a suggestion the page shows');
+    assert.equal(second.connector.tools[0].chosen, false, 'the hint alone never marks a tool');
+  } finally {
+    await server.close();
+  }
+});
+
+test('the approval of a list is refused when the list changed in the meantime', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+    const review = await service.review(id);
+
+    // Another panel tested the connection: the server shows another list.
+    server.config.tools = [...server.config.tools, { name: 'third', description: 'A new tool.', inputSchema: { type: 'object', properties: {} } }];
+    await service.test(id);
+
+    await assert.rejects(
+      () => service.approve(id, review.reviewId, { echo: { enabled: true, access: 'read' } }),
+      (error) => error.code === 'list-changed',
+    );
+
+    // The pin of the connector is still empty: nothing was approved.
+    const { items } = await readConnectors();
+    assert.equal(items[0].pinned.fingerprint, '');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a review id is used once', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+    const review = await service.review(id);
+
+    await service.approve(id, review.reviewId, { echo: { enabled: true, access: 'read' } });
+    await assert.rejects(
+      () => service.approve(id, review.reviewId, { echo: { enabled: true, access: 'read' } }),
+      (error) => error.code === 'already-approved',
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test('the approval writes the pin and the choices of the tools together', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+    const review = await service.review(id);
+
+    await service.approve(id, review.reviewId, { echo: { enabled: true, access: 'read' } });
+
+    const { items } = await readConnectors();
+    const pinned = items[0].pinned;
+    assert.ok(pinned.fingerprint, 'the list is pinned');
+    assert.equal(pinned.tools.echo.enabled, true);
+    assert.equal(pinned.tools.echo.access, 'read');
+    assert.equal(pinned.tools.add.enabled, true, 'a tool the user never touched keeps the default');
+    assert.equal(pinned.tools.add.access, 'write');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a change of the address clears the approval of the old list', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+    const review = await service.review(id);
+    await service.approve(id, review.reviewId, { echo: { enabled: true, access: 'read' } });
+
+    const list = await service.list();
+    await service.update(id, { address: 'https://other.test/mcp', revision: list.revision });
+
+    const { items } = await readConnectors();
+    assert.equal(items[0].pinned.fingerprint, '', 'the approval of the old server is gone');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a removed connector takes its sign-in with it', async () => {
+  const service = newService();
+  const { connectors } = await service.add({ name: 'Acme', address: 'https://acme.test/mcp' });
+  const id = connectors[0].id;
+  await chrome.storage.local.set({ [`connectorAuth.${id}`]: { token: 'the-secret-token' } });
+
+  const list = await service.list();
+  await service.remove(id, list.revision);
+
+  assert.equal(local[`connectorAuth.${id}`], undefined, 'the sign-in of a connector that is gone is gone');
+  assert.equal((await service.list()).connectors.length, 0);
+});
+
+test('a list that changed since the approval is named as such', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+    const review = await service.review(id);
+    await service.approve(id, review.reviewId, { echo: { enabled: true, access: 'read' } });
+
+    server.config.tools = [...server.config.tools, { name: 'third', description: 'A new tool.', inputSchema: { type: 'object', properties: {} } }];
+    await service.test(id);
+
+    const answer = await service.list();
+    assert.equal(answer.connectors[0].pinned, true, 'the list was approved');
+    assert.equal(answer.connectors[0].toolsChanged, true, 'and the tools changed since');
+  } finally {
+    await server.close();
+  }
+});

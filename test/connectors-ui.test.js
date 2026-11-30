@@ -1,0 +1,652 @@
+// The Connectors page of the Settings.
+//
+// The page edits the configuration of the connectors and shows what the worker
+// answers. It never talks to a server and it never holds a key: the worker
+// sends the list, the tests and the approvals, and a stored key is never sent
+// back — the page only says that there is one.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createConnectorsUi } from '../src/sidepanel/connectors.js';
+import { setLanguage, t } from '../src/sidepanel/i18n.js';
+
+// A DOM with just enough of itself to draw in. It is deliberately plainer
+// than a browser: the page may only use what a real element offers.
+class FakeNode {
+  constructor(tag, doc) {
+    this.tagName = String(tag).toUpperCase();
+    this.ownerDocument = doc;
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.className = '';
+    this.id = '';
+    this.type = '';
+    this.value = '';
+    this.checked = false;
+    this.hidden = false;
+    this.disabled = false;
+    this.focusCount = 0;
+    this.open = false;
+    this._text = '';
+  }
+
+  get textContent() {
+    return this._text + this.children.map((child) => child.textContent).join('');
+  }
+
+  set textContent(value) {
+    this._text = value === null || value === undefined ? '' : String(value);
+    for (const child of this.children.splice(0)) child.parentNode = null;
+  }
+
+  /** The page may never build markup out of a word from the worker. */
+  get innerHTML() {
+    return this._innerHTML ?? '';
+  }
+
+  set innerHTML(value) {
+    this._innerHTML = value;
+    this.ownerDocument?.violations.push('innerHTML');
+  }
+
+  append(...nodes) {
+    for (const node of nodes) {
+      if (!node) continue;
+      node.parentNode?.removeChild(node);
+      node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+
+  replaceChildren(...nodes) {
+    for (const child of this.children.splice(0)) child.parentNode = null;
+    this.append(...nodes);
+  }
+
+  removeChild(node) {
+    const index = this.children.indexOf(node);
+    if (index >= 0) {
+      this.children.splice(index, 1);
+      node.parentNode = null;
+    }
+    return node;
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  addEventListener(type, handler) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(handler);
+    this.listeners.set(type, list);
+  }
+
+  dispatch(type, event = {}) {
+    for (const handler of [...(this.listeners.get(type) ?? [])]) {
+      handler({ type, target: this, preventDefault() {}, stopPropagation() {}, ...event });
+    }
+  }
+
+  focus() {
+    this.focusCount += 1;
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+
+  showModal() {
+    this.open = true;
+  }
+
+  close() {
+    this.open = false;
+  }
+
+  /** Every element in the tree, so a test can look for what was drawn. */
+  all() {
+    return this.children.flatMap((child) => [child, ...child.all()]);
+  }
+
+  /** The inputs of the tree, so a test can press one. */
+  inputs() {
+    return this.all().filter((node) => node.tagName === 'INPUT');
+  }
+}
+
+class FakeDocument {
+  constructor(ids = []) {
+    this.nodes = new Map();
+    this.activeElement = null;
+    this.violations = [];
+    this.documentElement = {};
+    for (const id of ids) this.nodes.set(id, new FakeNode('div', this));
+    // The fields of the keys hold their input, like the page of the extension
+    // does: the "saved" line is drawn beside it.
+    for (const id of ['connectorTokenInput', 'connectorHeaderValue']) {
+      const field = new FakeNode('label', this);
+      field.append(this.nodes.get(id));
+      this.nodes.get(id).parentNode = field;
+    }
+  }
+
+  createElement(tag) {
+    return new FakeNode(tag, this);
+  }
+
+  getElementById(id) {
+    return this.nodes.get(id) ?? null;
+  }
+
+  querySelectorAll() {
+    return [];
+  }
+}
+
+/** Every id the page looks for. */
+const IDS = [
+  'connectorsList', 'connectorsEmpty', 'connectorsError', 'connectorsAdd', 'sumConnectors',
+  'connectorName', 'connectorAddress', 'connectorSignIn', 'connectorSignInRow', 'connectorSignIn',
+  'connectorEnabled', 'connectorAskEveryCall', 'connectorTest', 'connectorEdit', 'connectorRemove',
+  'connectorStatus', 'connectorError', 'connectorLastError', 'connectorTools', 'connectorToolsNote', 'connectorReview',
+  'connectorDialog', 'connectorDialogTitle', 'connectorDialogError', 'connectorDialogCancel',
+  'connectorDialogSave', 'connectorNameInput', 'connectorAddressInput', 'connectorAuthType',
+  'connectorTokenField', 'connectorTokenInput', 'connectorHeadersField', 'connectorHeaderName',
+  'connectorHeaderValue', 'connectorSecretAddress', 'connectorTabWebsite', 'connectorTabLocal',
+  'connectorTabImport', 'connectorReviewDialog', 'connectorReviewTitle', 'connectorReviewTools',
+  'connectorReviewError', 'connectorReviewCancel', 'connectorReviewApprove', 'connectorRemoveDialog',
+  'connectorRemoveText', 'connectorRemoveCancel', 'connectorRemoveConfirm',
+];
+
+/** A connector as the worker shows it. */
+function connector(over = {}) {
+  return {
+    id: 'c_1',
+    name: 'Acme',
+    kind: 'remote',
+    enabled: false,
+    address: 'https://acme.test/mcp',
+    addressSecret: false,
+    authType: 'none',
+    hasKey: false,
+    hasHeaders: false,
+    pinned: false,
+    approved: false,
+    toolsChanged: false,
+    status: 'off',
+    error: '',
+    toolCount: 0,
+    askEveryCall: false,
+    reviewId: '',
+    ...over,
+  };
+}
+
+/** A tool as the worker shows it. */
+function tool(over = {}) {
+  return {
+    name: 'echo',
+    protocolName: 'echo',
+    description: 'Says back what it is given.',
+    hint: false,
+    access: 'write',
+    enabled: false,
+    chosen: false,
+    ...over,
+  };
+}
+
+/**
+ * A worker of the test: it holds the list of the connectors and the list of
+ * the tools, and it answers like the worker of the extension does.
+ */
+function fakeWorker() {
+  const state = {
+    revision: 3,
+    connectors: [],
+    tools: [tool()],
+    reviewId: 'rv_first',
+    /** The failure the next call runs into. */
+    failure: null,
+  };
+  const calls = [];
+
+  async function request(type, payload = {}) {
+    calls.push({ type, payload });
+    if (state.failure) {
+      const failure = state.failure;
+      state.failure = null;
+      throw failure;
+    }
+    if (type === 'connectors-list') return { revision: state.revision, connectors: state.connectors };
+    if (type === 'connectors-add') {
+      const added = connector({ id: 'c_2', name: payload.connector?.name, address: payload.connector?.address, hasKey: Boolean(payload.connector?.token) });
+      state.connectors = [...state.connectors, added];
+      state.revision += 1;
+      return { revision: state.revision, connectors: state.connectors, id: added.id };
+    }
+    if (type === 'connectors-update') {
+      state.connectors = state.connectors.map((one) => (one.id === payload.id
+        ? { ...one, ...(payload.patch?.enabled !== undefined ? { enabled: payload.patch.enabled } : {}), ...(payload.patch?.askEveryCall !== undefined ? { askEveryCall: payload.patch.askEveryCall } : {}), ...(payload.patch?.name ? { name: payload.patch.name } : {}) }
+        : one));
+      state.revision += 1;
+      return { revision: state.revision, connectors: state.connectors };
+    }
+    if (type === 'connectors-remove') {
+      state.connectors = state.connectors.filter((one) => one.id !== payload.id);
+      state.revision += 1;
+      return { revision: state.revision, connectors: state.connectors };
+    }
+    if (type === 'connectors-test') {
+      return {
+        revision: state.revision,
+        connectors: state.connectors,
+        connector: { ...state.connectors.find((one) => one.id === payload.id), tools: state.tools },
+      };
+    }
+    if (type === 'connectors-review') {
+      return {
+        revision: state.revision,
+        connectors: state.connectors,
+        reviewId: state.reviewId,
+        connector: { ...state.connectors.find((one) => one.id === payload.id), tools: state.tools },
+      };
+    }
+    if (type === 'connectors-approve') {
+      const found = state.connectors.find((one) => one.id === payload.id);
+      state.connectors = state.connectors.map((one) => (one.id === payload.id ? { ...one, pinned: true, approved: true } : one));
+      state.revision += 1;
+      return {
+        revision: state.revision,
+        connectors: state.connectors,
+        connector: { ...found, pinned: true, approved: true, tools: state.tools.map((one) => ({ ...one, chosen: true, enabled: payload.choices?.[one.protocolName]?.enabled !== false })) },
+      };
+    }
+    throw new Error(`Unknown request ${type}`);
+  }
+
+  return { state, calls, request };
+}
+
+/** A page of the test, with the document it draws in. */
+function makePage(worker = fakeWorker(), { language = 'en' } = {}) {
+  const document = new FakeDocument(IDS);
+  setLanguage(language, document);
+  const opened = [];
+  const ui = createConnectorsUi({
+    document,
+    request: worker.request,
+    t,
+    onOpenConnector: (id, opener) => opened.push({ id, opener }),
+  });
+  return { document, ui, worker, opened };
+}
+
+test('the list of the connectors is drawn with the state of every one of them', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_1', name: 'Acme', enabled: true, status: 'ready', approved: true, toolCount: 2 }),
+    connector({ id: 'c_2', name: 'Notion', status: 'off' }),
+  ];
+  const { document, ui } = makePage(worker);
+
+  await ui.refresh();
+
+  const rows = document.getElementById('connectorsList').children;
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].textContent, /Acme/);
+  assert.match(rows[0].textContent, /Connected/);
+  assert.match(rows[1].textContent, /Notion/);
+  assert.match(rows[1].textContent, /Off/);
+  assert.equal(document.getElementById('connectorsEmpty').hidden, true);
+  assert.match(document.getElementById('sumConnectors').textContent, /2/);
+  assert.deepEqual(document.violations, []);
+});
+
+test('a connector is added from the dialog, with its key in the key field', async () => {
+  const worker = fakeWorker();
+  const { document, ui } = makePage(worker);
+
+  document.getElementById('connectorsAdd').dispatch('click');
+  assert.equal(document.getElementById('connectorDialog').open, true);
+  document.getElementById('connectorNameInput').value = 'Acme';
+  document.getElementById('connectorAddressInput').value = 'https://acme.test/mcp';
+  document.getElementById('connectorAuthType').value = 'bearer';
+  document.getElementById('connectorAuthType').dispatch('change');
+  document.getElementById('connectorTokenInput').value = 'the-secret-key';
+  document.getElementById('connectorDialogSave').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-add');
+  assert.ok(call, 'the worker was asked to add the connector');
+  assert.equal(call.payload.connector.name, 'Acme');
+  assert.equal(call.payload.connector.address, 'https://acme.test/mcp');
+  assert.equal(call.payload.connector.token, 'the-secret-key');
+  assert.equal(call.payload.connector.authType, 'bearer');
+  assert.equal(document.getElementById('connectorDialog').open, false);
+});
+
+test('a name another connector already has is refused and the page says why', async () => {
+  const worker = fakeWorker();
+  const { document, ui } = makePage(worker);
+
+  document.getElementById('connectorsAdd').dispatch('click');
+  document.getElementById('connectorNameInput').value = 'Acme';
+  document.getElementById('connectorAddressInput').value = 'https://acme.test/mcp';
+  worker.state.failure = Object.assign(new Error('Another connector has this name.'), { code: 'duplicate-name' });
+  document.getElementById('connectorDialogSave').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(document.getElementById('connectorDialogError').hidden, false);
+  assert.match(document.getElementById('connectorDialogError').textContent, /Another connector has this name/);
+  assert.equal(document.getElementById('connectorDialog').open, true, 'the dialog stays open');
+});
+
+test('a change of a connector is written to the worker', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', name: 'Acme' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorEdit').dispatch('click');
+  document.getElementById('connectorNameInput').value = 'Acme Tools';
+  document.getElementById('connectorDialogSave').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-update');
+  assert.ok(call, 'the worker was asked to change the connector');
+  assert.equal(call.payload.id, 'c_1');
+  assert.equal(call.payload.patch.name, 'Acme Tools');
+  assert.equal(call.payload.revision, worker.state.revision - 1, 'the revision the page read is sent');
+});
+
+test('a connector is removed only after the confirmation', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', name: 'Acme' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorRemove').dispatch('click');
+  assert.equal(document.getElementById('connectorRemoveDialog').open, true);
+  assert.match(document.getElementById('connectorRemoveText').textContent, /Acme/);
+  assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove').length, 0, 'nothing is removed yet');
+
+  document.getElementById('connectorRemoveConfirm').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-remove');
+  assert.ok(call, 'the worker was asked to remove the connector');
+  assert.equal(call.payload.id, 'c_1');
+  assert.equal(document.getElementById('connectorRemoveDialog').open, false);
+});
+
+test('the switch of a connector is saved at once, with the revision the page read', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  const row = document.getElementById('connectorsList').children[0];
+  const box = row.inputs()[0];
+  box.checked = true;
+  box.dispatch('change');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-update');
+  assert.ok(call, 'the worker was asked to switch the connector');
+  assert.equal(call.payload.id, 'c_1');
+  assert.equal(call.payload.patch.enabled, true);
+  assert.equal(call.payload.revision, 3);
+});
+
+test('a stale revision is refused and the page reads the list again', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  worker.state.failure = Object.assign(new Error('The connector list changed; read it again.'), { code: 'conflict' });
+  const box = document.getElementById('connectorsList').children[0].inputs()[0];
+  box.checked = true;
+  box.dispatch('change');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(document.getElementById('connectorsError').hidden, false);
+  assert.match(document.getElementById('connectorsError').textContent, /another panel/);
+  assert.ok(worker.calls.filter((one) => one.type === 'connectors-list').length >= 2, 'the list is read again');
+});
+
+test('the review shows the tools of the server and the approval sends the review id', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', name: 'Acme', enabled: true })];
+  worker.state.tools = [tool({ name: 'echo', hint: true }), tool({ name: 'add', description: 'Adds two numbers.' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorReview').dispatch('click');
+  const rows = document.getElementById('connectorReviewTools').children;
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].textContent, /echo/);
+  assert.match(rows[0].textContent, /Says back what it is given/);
+  assert.match(rows[0].textContent, /The server says this tool only reads/);
+  assert.match(rows[1].textContent, /Adds two numbers/);
+
+  // The mark of a tool that only reads is the user's own: the hint alone
+  // never sets it.
+  const marks = rows[0].inputs().filter((box) => box.dataset.field === 'access');
+  assert.equal(marks[0].checked, false);
+
+  document.getElementById('connectorReviewApprove').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-approve');
+  assert.ok(call, 'the worker was asked to approve the list');
+  assert.equal(call.payload.id, 'c_1');
+  assert.equal(call.payload.reviewId, 'rv_first');
+});
+
+test('a tool the user marked as reading is sent with the approval', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorReview').dispatch('click');
+  const mark = document.getElementById('connectorReviewTools').children[0].inputs().find((box) => box.dataset.field === 'access');
+  mark.checked = true;
+  mark.dispatch('change');
+  document.getElementById('connectorReviewApprove').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-approve');
+  assert.deepEqual(call.payload.choices, { echo: { enabled: true, access: 'read' } });
+});
+
+test('a list that changed while the user was looking at it is refused', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+  document.getElementById('connectorReview').dispatch('click');
+
+  // Another panel tested the connection and the server showed another list.
+  worker.state.failure = Object.assign(new Error('The tool list changed since it was shown; look at it again.'), { code: 'list-changed' });
+  document.getElementById('connectorReviewApprove').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(document.getElementById('connectorReviewError').hidden, false);
+  assert.match(document.getElementById('connectorReviewError').textContent, /changed since you saw them/);
+  assert.ok(worker.calls.filter((one) => one.type === 'connectors-review').length >= 2, 'the list is asked for again');
+});
+
+test('two panels: the test of one panel changes the list the other one reviews', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true })];
+  const panelA = makePage(worker);
+  const panelB = makePage(worker);
+  await panelA.ui.refresh();
+  await panelA.ui.openConnector('c_1');
+  panelA.document.getElementById('connectorReview').dispatch('click');
+
+  // Panel B tests the connection: the server shows another list now.
+  worker.state.tools = [tool({ name: 'echo' }), tool({ name: 'third', description: 'A new tool.' })];
+  worker.state.reviewId = 'rv_second';
+  await panelB.ui.refresh();
+  await panelB.ui.openConnector('c_1');
+
+  const refused = Object.assign(new Error('The tool list changed since it was shown; look at it again.'), { code: 'list-changed' });
+  worker.state.failure = refused;
+  panelA.document.getElementById('connectorReviewApprove').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(panelA.document.getElementById('connectorReviewError').hidden, false);
+  assert.match(panelA.document.getElementById('connectorReviewError').textContent, /changed since you saw them/);
+});
+
+test('a list that changed is named as such in the list of the connectors', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, pinned: true, toolsChanged: true, status: 'review' })];
+  const { document, ui } = makePage(worker);
+
+  await ui.refresh();
+
+  const row = document.getElementById('connectorsList').children[0];
+  assert.match(row.textContent, /The tools changed/);
+});
+
+test('a tool of the page is switched at once, with the review id of the list', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  const box = document.getElementById('connectorTools').children[0].inputs().find((one) => one.dataset.field === 'enabled');
+  box.checked = false;
+  box.dispatch('change');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-approve');
+  assert.ok(call, 'the worker was asked to save the choice');
+  assert.equal(call.payload.reviewId, 'rv_first', 'the choice comes with the review id of the list');
+  assert.deepEqual(call.payload.choices, { echo: { enabled: false, access: 'write' } });
+});
+
+test('the "ask before every call" choice is written to the worker', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  const box = document.getElementById('connectorAskEveryCall');
+  box.checked = true;
+  box.dispatch('change');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-update');
+  assert.ok(call, 'the worker was asked to change the connector');
+  assert.equal(call.payload.patch.askEveryCall, true);
+  assert.equal(call.payload.id, 'c_1');
+});
+
+test('the last error of the connector is shown on its page', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, status: 'error', error: 'The connector did not answer in time.' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  assert.equal(document.getElementById('connectorLastError').hidden, false);
+  assert.match(document.getElementById('connectorLastError').textContent, /did not answer/);
+});
+
+test('a key is never shown again after it was saved', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', authType: 'bearer', hasKey: true })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  document.getElementById('connectorEdit').dispatch('click');
+  const field = document.getElementById('connectorTokenInput');
+  assert.equal(field.hidden, true, 'the field of the key is hidden');
+  assert.equal(field.value, '', 'the key is not in the page');
+  const saved = document.getElementById('connectorTokenInput').parentNode.children.find((node) => node.className === 'key-saved');
+  assert.ok(saved, 'the page says that a key is stored');
+  assert.match(saved.textContent, /Saved/);
+  assert.equal(saved.textContent.includes('the-secret-key'), false);
+});
+
+test('the key the user typed is gone from the page after it was saved', async () => {
+  const worker = fakeWorker();
+  const { document, ui } = makePage(worker);
+
+  document.getElementById('connectorsAdd').dispatch('click');
+  document.getElementById('connectorNameInput').value = 'Acme';
+  document.getElementById('connectorAddressInput').value = 'https://acme.test/mcp';
+  document.getElementById('connectorAuthType').value = 'bearer';
+  document.getElementById('connectorAuthType').dispatch('change');
+  document.getElementById('connectorTokenInput').value = 'the-secret-key';
+  document.getElementById('connectorDialogSave').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const field = document.getElementById('connectorTokenInput');
+  assert.equal(field.value, '', 'the key is not left in the field');
+  const texts = document.getElementById('connectorDialog').all().map((node) => node.textContent).join(' ');
+  assert.equal(texts.includes('the-secret-key'), false, 'the key is nowhere in the dialog');
+  assert.equal(document.getElementById('connectorTokenInput').getAttribute('value'), null);
+});
+
+test('the focus goes back to the button that opened the dialog', async () => {
+  const worker = fakeWorker();
+  const { document, ui } = makePage(worker);
+
+  document.getElementById('connectorsAdd').dispatch('click');
+  assert.equal(document.getElementById('connectorDialog').open, true);
+  document.getElementById('connectorDialogCancel').dispatch('click');
+  assert.equal(document.getElementById('connectorDialog').open, false);
+  assert.equal(document.activeElement, document.getElementById('connectorsAdd'));
+});
+
+test('the page is in Arabic, and the layout follows the direction of the text', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', name: 'أكمه', enabled: true, status: 'ready', approved: true, toolCount: 2 })];
+  const { document, ui } = makePage(worker, { language: 'ar' });
+
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  const row = document.getElementById('connectorsList').children[0];
+  assert.match(row.textContent, /أكمه/);
+  assert.match(row.textContent, /متصل/);
+  assert.match(row.textContent, /2 أداة/);
+  assert.equal(document.getElementById('connectorsEmpty').hidden, true);
+  assert.equal(document.getElementById('sumConnectors').textContent, '1 موصّلات');
+  // The words the page writes itself are Arabic too.
+  assert.equal(document.getElementById('connectorSignIn').textContent, 'من غير تسجيل دخول');
+});
+
+test('the page asks the worker and never talks to a server itself', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+  document.getElementById('connectorTest').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const types = worker.calls.map((one) => one.type);
+  assert.deepEqual(types, ['connectors-list', 'connectors-review', 'connectors-test']);
+});
