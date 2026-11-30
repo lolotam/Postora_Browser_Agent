@@ -188,7 +188,10 @@ export class NativeTransport {
     // The messages of the handshake of a new channel go through the channel
     // that is being made; every other call waits until it is ready.
     const ownHandshake = this.#inHandshake
-      && (message?.method === 'initialize' || message?.method === 'notifications/initialized');
+      && (message?.method === 'initialize'
+        || message?.method === 'notifications/initialized'
+        // The answer of the client to a request the server made meanwhile.
+        || (message?.method === undefined && message?.id !== undefined));
     if (!ownHandshake) await this.#ensureChannel();
     if (signal?.aborted) throw new McpError('The call was cancelled.', { code: 'cancelled' });
     if (!this.#port) throw new McpError('This local connector is not running.', { code: 'not-started' });

@@ -201,9 +201,14 @@ async function startConnectorMode(firstMessage, { stdin, stdout, rest }) {
   };
 
   let handle = null;
+  // Nothing the program writes reaches the extension, and nothing the
+  // extension sends reaches the program, before the program was checked again
+  // once it was running.
+  let trusted = false;
+  let cancelled = false;
   try {
     handle = startConnector({ ...plan, envValues: firstMessage.connector?.env ?? {} }, {
-      onMessage: (message) => sendBounded({ type: 'connector-message', message }),
+      onMessage: (message) => { if (trusted) sendBounded({ type: 'connector-message', message }); },
       onStderr: (text) => sendStderr(text),
       onClosed: ({ code, stderr }) => {
         sendStderr(stderr, true);
@@ -216,14 +221,6 @@ async function startConnectorMode(firstMessage, { stdin, stdout, rest }) {
     return async () => {};
   }
 
-  // The program is said to be ready only after the file was read again once it
-  // was running: a program that was replaced while it started never answers.
-  if (!(await handle.verified)) {
-    await handle.stop();
-    return async () => {};
-  }
-  sendBounded({ type: 'connector-ready', program: plan.program, programHash: plan.programHash, commandHash: plan.commandHash });
-
   let stopped = false;
   const stop = async () => {
     if (stopped) return;
@@ -233,10 +230,12 @@ async function startConnectorMode(firstMessage, { stdin, stdout, rest }) {
 
   const parser = createFrameParser((message) => {
     if (message?.type === 'connector-send') {
-      handle?.send(message.message);
+      if (trusted) handle?.send(message.message);
       return;
     }
     if (message?.type === 'connector-close' || message?.type === 'cancel') {
+      // A close that arrives while the start is still being checked ends it.
+      cancelled = true;
       void stop();
     }
   }, { maxBuffered: MAX_MESSAGE_BYTES * 2, maxMessage: MAX_MESSAGE_BYTES });
@@ -256,6 +255,14 @@ async function startConnectorMode(firstMessage, { stdin, stdout, rest }) {
       // Ignore malformed trailing bytes.
     }
   });
+  // The program is said to be ready only after the file was read again once it
+  // was running: a program that was replaced while it started never answers.
+  if (!(await handle.verified) || cancelled) {
+    await stop();
+    return async () => {};
+  }
+  trusted = true;
+  sendBounded({ type: 'connector-ready', program: plan.program, programHash: plan.programHash, commandHash: plan.commandHash });
   return stop;
 }
 
