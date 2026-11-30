@@ -1279,10 +1279,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const env = {};
     for (const row of varRows) {
       const name = String(row.name ?? '').trim();
-      // A name without a value is not a variable of the program.
-      if (!name || !row.value) continue;
+      // A name without a value is not a variable of the program, unless a
+      // value is already stored for it: the worker keeps that value.
+      if (!name || (!row.value && !row.saved)) continue;
       envNames.push(name);
-      env[name] = row.value;
+      if (row.value) env[name] = row.value;
     }
     return {
       preset: '',
@@ -1410,6 +1411,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       local.approval.hidden = !needs;
       local.approval.textContent = needs ? t('connector.localNeedsApproval') : '';
     }
+    if (local.start) local.start.hidden = localState.running === true;
     if (local.stop) local.stop.hidden = localState.running !== true;
     if (local.program) {
       const program = String(localState.program ?? '');

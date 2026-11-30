@@ -388,6 +388,9 @@ export class NativeTransport {
     }
     if (type === 'connector-closed') {
       this.#port = null;
+      // A program that stopped is started again only by the user's click: a
+      // tool call of the agent never opens a new one.
+      this.allowStart = false;
       this.#failPending(new McpError('The program of the local connector stopped.', { code: 'closed' }));
       return;
     }
@@ -419,6 +422,8 @@ export class NativeTransport {
   /** The channel is gone. */
   #onDisconnect() {
     this.#port = null;
+    // A lost channel is not a license to start again from a tool call.
+    this.allowStart = false;
     const error = new McpError('The private native host closed the channel.', { code: 'network' });
     if (this.#ready) {
       this.#ready.reject(error);

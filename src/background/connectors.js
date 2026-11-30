@@ -238,7 +238,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     // changed is a new program, so the approval of the old one is gone.
     if (patch.local !== undefined) {
       if (item.kind !== 'local') throw new Error('This connector is not local.');
-      const local = localOf(patch);
+      const local = localOf(patch, item.auth?.env ?? {});
       const env = {};
       for (const name of local.envNames) {
         // A value the user gave wins; the value that was stored stays for a
@@ -559,7 +559,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    * a name. The values of the variables are secrets: they are stored with the
    * keys of the connector and never come back to the page.
    */
-  function localOf(draft) {
+  function localOf(draft, stored = null) {
     const command = String(draft?.local?.command ?? '').trim();
     if (!command) {
       const error = new Error('A local connector needs a command.');
@@ -589,7 +589,12 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       }
       // A variable without a value is not a variable of the program.
       const value = draft?.local?.env?.[text];
-      if (typeof value !== 'string' || !value) continue;
+      if (typeof value !== 'string' || !value) {
+        // A name that already has a stored value stays, with its value: an
+        // edit that does not touch the value never drops it.
+        if (stored && Object.hasOwn(stored, text)) envNames.push(text);
+        continue;
+      }
       envNames.push(text);
       env[text] = value;
     }

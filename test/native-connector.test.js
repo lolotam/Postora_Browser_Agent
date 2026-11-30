@@ -530,7 +530,7 @@ test('a local connector speaks the protocol over the native channel', { skip: pr
   }
 });
 
-test('a call after the channel was lost opens a new one and says who the client is again', { skip: process.platform !== 'win32' }, async () => {
+test('a call after the channel was lost is refused until the user starts the program again', { skip: process.platform !== 'win32' }, async () => {
   hostDirectoryOfTest = hostDirectory();
   try {
     const looked = await inspectLocal({ command: 'node', args: [FAKE_SERVER] }, { runtime: globalThis.chrome.runtime });
@@ -550,9 +550,14 @@ test('a call after the channel was lost opens a new one and says who the client 
     // The host of the channel is gone: the program went with it.
     for (const child of [...hosts]) child.kill();
     await new Promise((resolve) => setTimeout(resolve, 300));
+    // A tool call of the agent never starts the program again.
+    await assert.rejects(() => client.callTool('echo', { text: 'again' }), /not running|not started|closed|stopped/i);
+    assert.equal(transport.channelEpoch, before, 'no new channel was opened by a call');
+    // The user starts it again with the button: then it answers.
+    transport.allowStart = true;
     const answer = await client.callTool('echo', { text: 'again' });
     assert.equal(answer.content[0].text, 'again');
-    assert.ok(transport.channelEpoch > before, 'the channel was not opened again');
+    assert.ok(transport.channelEpoch > before, 'the channel was not opened again by the user');
     await client.close();
   } finally {
     removeHostDirectory(hostDirectoryOfTest);
