@@ -8,7 +8,8 @@ import { keyGroup, shareKeys } from './keys.js';
 import { credentialOf } from './credentials.js';
 import { ACCOUNT_STORAGE_KEYS, migrateLegacyAccounts, storeCredential } from '../providers/account-auth.js';
 import { CONNECTOR_AUTH_PREFIX, readConnectors, replaceConnectors } from '../connectors/store.js';
-import { normalizeConnector, secretIdentityHash } from '../connectors/model.js';
+import { normalizeConnector, secretIdentityHash, endpointHash, blankValues } from '../connectors/model.js';
+import { CONNECTOR_AUTH_VERSION, writeAuthRecord } from '../connectors/auth-store.js';
 import { exportSessions, importSessions, validateSessions } from '../sessions/store.js';
 import { sanitizeSessionBody } from '../agent/redaction.js';
 
@@ -198,7 +199,8 @@ export async function exportBackup({ includeSessions = true, includeCredentials 
   await migrateLegacyAccounts();
   const stored = await chrome.storage.local.get(['settings', ...ACCOUNT_STORAGE_KEYS]);
   const merged = mergeSettings(stored.settings);
-  const { items } = await readConnectors();
+  // The list of the connectors and their sign-ins are read as one snapshot.
+  const { items, auth } = await connectorSnapshot();
   const connectors = connectorMap(items);
   return {
     format: FORMAT,
@@ -208,8 +210,29 @@ export async function exportBackup({ includeSessions = true, includeCredentials 
     accounts: includeCredentials ? signedInAccounts(stored) : {},
     sessions: includeSessions ? (await exportSessions()).map(({ meta, body }) => ({ meta, body: sanitizeSessionBody(body) })) : [],
     connectors: includeCredentials ? connectors : stripConnectorCredentials(connectors),
-    connectorAuth: includeCredentials ? await connectorAuthMap(items) : {},
+    connectorAuth: includeCredentials ? auth : {},
   };
+}
+
+/**
+ * The list of the connectors and their sign-ins, read as one snapshot.
+ *
+ * The list is read, then the sign-ins, and then the list again: a list that
+ * moved in between is read once more, so the file never holds a new list
+ * with the sign-ins of the old one.
+ */
+async function connectorSnapshot() {
+  let items = [];
+  let auth = {};
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const before = await readConnectors();
+    const records = await connectorAuthMap(before.items);
+    const after = await readConnectors();
+    items = before.items;
+    auth = records;
+    if (after.revision === before.revision) break;
+  }
+  return { items, auth };
 }
 
 /** The connectors of a backup, as a map of connector id to connector. */
@@ -271,15 +294,6 @@ function stripConnector(item) {
     clean.local.argsOmitted = true;
   }
   return clean;
-}
-
-/** The values of a map, blanked. The names stay, so the shape does. */
-function blankValues(values = {}) {
-  const out = {};
-  for (const [name, value] of Object.entries(values ?? {})) {
-    if (typeof value === 'string') out[name] = '';
-  }
-  return out;
 }
 
 /** An address without its query and its fragment, where a secret can hide. */
@@ -472,11 +486,16 @@ async function restoredConnector(raw, localItem, { preserveLocalCredentials }) {
 }
 
 /**
- * The sign-ins of the connectors. A record in the file is the user's own and
- * is written as it is, when the connector it belongs to is really in the list
- * and the address is the file's own. A record of this computer is kept only
- * for the connector it was made for, and is dropped when the destination
- * changed.
+ * The sign-ins of the connectors.
+ *
+ * A record in the file is the user's own and is written as it is, when the
+ * connector it belongs to is really in the list, the address is the file's
+ * own, and the record belongs to that connector: the list and the record are
+ * written in two steps, and the binding of the record is what tells them
+ * apart. A record that does not match is dropped.
+ *
+ * A record of this computer is kept only for the connector it was made for,
+ * and is dropped when the destination changed.
  */
 async function restoreConnectorAuth(auth, pairs, { preserveLocalCredentials }) {
   const records = auth && typeof auth === 'object' && !Array.isArray(auth) ? auth : {};
@@ -484,7 +503,11 @@ async function restoreConnectorAuth(auth, pairs, { preserveLocalCredentials }) {
     const key = `${CONNECTOR_AUTH_PREFIX}${item.id}`;
     const record = Object.hasOwn(records, item.id) ? records[item.id] : null;
     if (!fromLocal && record && typeof record === 'object' && !Array.isArray(record)) {
-      await chrome.storage.local.set({ [key]: record });
+      if (await recordBelongsTo(record, item)) {
+        await writeAuthRecord(item.id, record);
+      } else {
+        await chrome.storage.local.remove(key);
+      }
       continue;
     }
     const stored = await chrome.storage.local.get(key);
@@ -493,6 +516,21 @@ async function restoreConnectorAuth(auth, pairs, { preserveLocalCredentials }) {
     if (preserveLocalCredentials && localItem && await sameDestination(item, localItem)) continue;
     await chrome.storage.local.remove(key);
   }
+}
+
+/**
+ * True when a sign-in record belongs to the connector it is restored with.
+ *
+ * The record carries the version of its own shape, the id of the connector
+ * and the identity of the endpoint it was made for. A record that does not
+ * match is of another connector, or of an older shape, and it is of no use
+ * here.
+ */
+async function recordBelongsTo(record, item) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+  if (record.version !== CONNECTOR_AUTH_VERSION) return false;
+  if (record.connectorId !== item.id) return false;
+  return record.endpointHash === await endpointHash(item);
 }
 
 /** True when two connectors point at the same place, down to the last part of the address. */

@@ -402,6 +402,19 @@ function stringMap(value) {
   return out;
 }
 
+/**
+ * The values of a map, blanked. The names stay, so the shape of the map does:
+ * a value that is taken out takes its name with it.
+ */
+export function blankValues(values = {}) {
+  if (!isObject(values)) return {};
+  const out = {};
+  for (const [key, entry] of Object.entries(values)) {
+    if (typeof entry === 'string') out[key] = '';
+  }
+  return out;
+}
+
 /** True for a slug the model can use: lower case letters, digits and underscores. */
 function validSlug(value) {
   return typeof value === 'string' && /^[a-z0-9_]{1,40}$/.test(value);

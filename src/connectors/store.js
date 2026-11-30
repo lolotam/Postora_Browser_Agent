@@ -19,6 +19,7 @@
 import {
   cleanName,
   endpointHash,
+  secretIdentityHash,
   findByName,
   keepFirst,
   validId,
@@ -27,13 +28,15 @@ import {
   normalizeConnector,
   normalizeToolPrefs,
   slugFor,
+  blankValues,
 } from './model.js';
+import { CONNECTOR_AUTH_PREFIX, deleteAuthRecord } from './auth-store.js';
 
 /** The storage key the list of connectors lives under. */
 export const CONNECTORS_KEY = 'connectors';
 
 /** The prefix of the storage key a connector sign-in lives under. */
-export const CONNECTOR_AUTH_PREFIX = 'connectorAuth.';
+export { CONNECTOR_AUTH_PREFIX };
 
 /** The shape of the record in that key. */
 export const CONNECTORS_VERSION = 1;
@@ -120,7 +123,8 @@ export async function setConnectorEnabled(id, enabled, { revision } = {}) {
 
 /**
  * Removes one connector and keeps its id and its slug, so neither is ever
- * given out again.
+ * given out again. Its sign-in goes with it: the record of a connector that
+ * is gone is a secret of nothing.
  */
 export async function removeConnector(id, { revision } = {}) {
   return serial(async () => {
@@ -132,6 +136,7 @@ export async function removeConnector(id, { revision } = {}) {
     record.items = record.items.filter((item) => item?.id !== id);
     record.tombstones = addTombstone(record.tombstones, removed);
     const saved = await writeRaw(record);
+    await deleteAuthRecord(id);
     return { revision: saved.revision };
   });
 }
@@ -152,11 +157,18 @@ export async function replaceConnectors(items, { revision } = {}) {
     const kept = keepFirst(items).map((entry) => entry.raw);
     // A connector the restore drops is removed like any other: its id and its
     // slug are never given out again.
+    const dropped = [];
     for (const old of record.items) {
-      if (old && !kept.some((entry) => entry?.id === old.id)) record.tombstones = addTombstone(record.tombstones, old);
+      if (old && !kept.some((entry) => entry?.id === old.id)) {
+        record.tombstones = addTombstone(record.tombstones, old);
+        dropped.push(old.id);
+      }
     }
     record.items = kept;
     const saved = await writeRaw(record);
+    // The sign-ins of the connectors that are gone go with them: a record of
+    // a connector that is not in the list is a secret of nothing.
+    for (const id of dropped) await deleteAuthRecord(id);
     return { revision: saved.revision, items: normalizeConnectors(record.items) };
   });
 }
@@ -216,10 +228,26 @@ async function updateItem(id, patch, revision) {
     next.name = name;
   }
   // A new address, command or sign-in method is a new destination: the
-  // approval of the old tool list does not carry over.
+  // approval of the old tool list does not carry over, the key of the old
+  // one is of no use here, and the sign-in of the old one goes with it.
   const after = normalizeConnector(next);
-  if (after && ((await endpointHash(shown)) !== (await endpointHash(after)) || shown.auth.type !== after.auth.type)) {
+  const destinationChanged = Boolean(after)
+    && ((await endpointHash(shown)) !== (await endpointHash(after))
+      // The query is part of what a key is bound to.
+      || (await secretIdentityHash(shown)) !== (await secretIdentityHash(after))
+      || shown.auth.type !== after.auth.type);
+  if (destinationChanged) {
     next.pinned = {};
+    // New credentials in the same change are the user's own and stay; only
+    // the old ones are blanked.
+  }
+  if (destinationChanged && patch.auth === undefined) {
+    next.auth = {
+      ...(next.auth ?? {}),
+      token: '',
+      headers: blankValues(next.auth?.headers),
+      env: blankValues(next.auth?.env),
+    };
   }
   if (patch.enabled !== undefined) next.enabled = patch.enabled === true;
   // A connector restored without its arguments or its address is not ready:
@@ -240,6 +268,9 @@ async function updateItem(id, patch, revision) {
   if (!clean) throw new ConnectorStoreError('This connector is not complete.', { code: 'invalid' });
   record.items = [...record.items.slice(0, index), next, ...record.items.slice(index + 1)];
   const saved = await writeRaw(record);
+  // The sign-in of the old destination is dropped once the change is written,
+  // so a sign-out that comes late cannot keep a record of another server.
+  if (destinationChanged) await deleteAuthRecord(current.id);
   return { revision: saved.revision, item: clean };
 }
 

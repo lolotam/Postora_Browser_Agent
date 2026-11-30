@@ -1,0 +1,470 @@
+// The sign-in of a connector, as the worker sees it.
+//
+// The transport asks this for the headers of a request; the panel asks it for
+// the state of a sign-in. The token only ever travels in the header of a
+// request to the server it was made for: it is not in a tool definition, not
+// in a result, not in a log line and not in the chat.
+//
+// The rules it keeps:
+// - the record of a sign-in is bound to the connector that made it, and a
+//   record that does not match is dropped instead of used,
+// - the `resource` parameter travels in the authorization request and in the
+//   token request, so the token is made for this server,
+// - the issuer of the sign-in server is the one the metadata of the protected
+//   resource named, and never the address of the MCP server,
+// - a refresh uses the token endpoint that was stored, and a rediscovery that
+//   names another one is refused,
+// - one refresh at a time: two calls that arrive together share it,
+// - a refresh that fails does not try again and leaves the connector asking
+//   to sign in again,
+// - the state and the verifier of a flow live in memory only and are used
+//   once, so a flow that outlives the worker is cancelled, not resumed.
+
+import { buildAuth, McpError } from './http-transport.js';
+import { endpointHash } from './model.js';
+import {
+  CONNECTOR_AUTH_VERSION,
+  authRecordMatches,
+  deleteAuthRecord,
+  hasTokens,
+  invalidationOf,
+  readAuthRecord,
+  secretsOfRecord,
+  signOutAuth,
+  writeAuthRecord,
+} from './auth-store.js';
+import {
+  canonicalUri,
+  CLIENT_NAME,
+  discoverAuthorizationServer,
+  discoverProtectedResource,
+  exchangeCode,
+  pkceChallenge,
+  randomText,
+  refreshAccessToken,
+  registerClient,
+  sameIssuer,
+  buildAuthorizationUrl,
+  parseAuthorizationCallback,
+  REDIRECT_PATH,
+  checkDiscoveredAddress,
+} from './oauth.js';
+
+/** How long before the end of its life a token is refreshed. */
+const REFRESH_MARGIN_MS = 60 * 1000;
+
+/**
+ * The name of the resource a connector is: the address of its server, in the
+ * canonical form of the specification.
+ *
+ * A connector whose address the user called a secret does not give its whole
+ * address to the sign-in server unless the user confirmed it. Without the
+ * confirmation the name of the resource is the origin, which says the same
+ * server without giving the secret part of the path away.
+ */
+export async function resourceIdentifier(item, { confirm = null } = {}) {
+  const raw = String(item?.remote?.url ?? '');
+  const full = canonicalUri(raw);
+  if (!full) throw new McpError('This connector has no address.', { code: 'invalid-url' });
+  if (item?.remote?.secretAddress !== true) {
+    return { value: full, full, secret: false, confirmed: true, reduced: false };
+  }
+  const origin = canonicalUri(new URL(raw).origin);
+  const allowed = await confirm?.({
+    kind: 'secret-resource',
+    url: full,
+    reason: 'the whole address of this connector is a secret',
+  });
+  return allowed
+    ? { value: full, full, secret: true, confirmed: true, reduced: false }
+    : { value: origin, full, secret: true, confirmed: false, reduced: true };
+}
+
+/** True when the metadata of the server names the resource of the connector. */
+function sameResource(metadataResource, identifier) {
+  if (!metadataResource) return false;
+  // A connector whose address is a secret names only its origin, so any
+  // resource of that origin is the one of this connector.
+  if (identifier.reduced) {
+    return originOf(metadataResource) === originOf(identifier.full);
+  }
+  return canonicalUri(metadataResource) === identifier.full;
+}
+
+/** The origin of an address, in the canonical form. */
+function originOf(value) {
+  try {
+    return canonicalUri(new URL(String(value ?? '')).origin);
+  } catch {
+    return '';
+  }
+}
+
+/** The headers of a bearer token. */
+function bearerHeaders(record) {
+  const token = record?.tokens?.access;
+  if (typeof token !== 'string' || !token) return [];
+  return [{ name: 'Authorization', value: `Bearer ${token}` }];
+}
+
+/** True when the token of a record is at the end of its life. */
+function needsRefresh(record, now) {
+  const expiresAt = Number(record?.tokens?.expiresAt);
+  if (!Number.isFinite(expiresAt) || expiresAt <= 0) return false;
+  return expiresAt - now <= REFRESH_MARGIN_MS;
+}
+
+/** The binding a record is compared with: the connector it belongs to. */
+async function bindingOf(item) {
+  return {
+    connectorId: item?.id ?? '',
+    endpointHash: await endpointHash(item),
+    resourceFull: canonicalUri(item?.remote?.url ?? ''),
+  };
+}
+
+/**
+ * The sign-in of the connectors of this computer.
+ *
+ * It is built with `createAuthProvider`; every part it needs from the
+ * browser (the window the user signs in in, the address the user confirms)
+ * is given to it, so a test can answer for them.
+ */
+let shared = null;
+
+/**
+ * The one provider of the worker. Its sign-in attempts and its refresh queue
+ * live in memory, so every part of the worker has to use the same one.
+ */
+export function sharedAuthProvider() {
+  shared ??= createAuthProvider();
+  return shared;
+}
+
+export function createAuthProvider({
+  fetch: fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+  launchWebAuthFlow = null,
+  getRedirectUrl = null,
+  confirm = null,
+  clientName = CLIENT_NAME,
+} = {}) {
+  // The sign-in attempts that may still come back, by connector id. They
+  // live in memory only: a flow that outlives the worker is cancelled.
+  const pending = new Map();
+  // The refresh that is running for a connector, so a second caller waits
+  // for it instead of starting another one.
+  const refreshes = new Map();
+  // The addresses the user already confirmed: they are asked once, not on
+  // every request of the flow.
+  const approved = new Set();
+  // The secret address of a connector, asked once and kept in its record.
+  const secretApproved = new Set();
+
+  /** Asks the user about an address, and remembers the answer. */
+  async function ask(info) {
+    if (!info?.url) return false;
+    const key = `${info.kind}:${info.url}`;
+    if (approved.has(key)) return true;
+    const allowed = await confirm?.(info);
+    if (allowed) approved.add(key);
+    return Boolean(allowed);
+  }
+
+  /** Asks the user about the secret address of a connector, once. */
+  async function askSecret(info) {
+    if (!info?.url) return false;
+    if (secretApproved.has(info.url)) return true;
+    const allowed = await confirm?.(info);
+    if (allowed) secretApproved.add(info.url);
+    return Boolean(allowed);
+  }
+
+  /** The window the user signs in in. */
+  async function runFlow(url) {
+    const launch = launchWebAuthFlow ?? defaultLaunchWebAuthFlow;
+    if (typeof launch !== 'function') {
+      throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
+    }
+    return launch({ url, interactive: true });
+  }
+
+  /** The address the sign-in server sends the user back to. */
+  function redirectUri() {
+    const build = getRedirectUrl ?? defaultRedirectUrl;
+    if (typeof build !== 'function') {
+      throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
+    }
+    return build(REDIRECT_PATH);
+  }
+
+  /**
+   * The metadata of the server and of its sign-in server, with the issuer
+   * and the endpoints that are needed.
+   */
+  async function discover(item, { issuer = '' } = {}) {
+    const resource = String(item?.remote?.url ?? '');
+    const protectedResource = await discoverProtectedResource({ resource, fetch: fetchImpl, confirm: ask });
+    const servers = protectedResource.authorizationServers;
+    const wanted = issuer || servers[0];
+    if (!wanted) {
+      throw new McpError('This server did not name a sign-in server.', { code: 'no-metadata' });
+    }
+    // The issuer of the record is the one that is looked up again: a server
+    // that names another one is not the server of this sign-in.
+    if (issuer && !servers.some((entry) => sameIssuer(entry, issuer))) {
+      throw new McpError('This server named another sign-in server than the one of this sign-in.', { code: 'issuer-mismatch' });
+    }
+    const server = await discoverAuthorizationServer({ issuer: wanted, fetch: fetchImpl, confirm: ask });
+    return { protectedResource, server, issuer: server.issuer ?? wanted };
+  }
+
+  /** The credential of a connector: the headers of its requests. */
+  async function credential(item) {
+    const type = item?.auth?.type ?? 'none';
+    if (type !== 'oauth') {
+      const built = buildAuth(item?.auth ?? {});
+      return { headers: built.headers, secrets: built.secrets, signedIn: type === 'none' || built.headers.length > 0 };
+    }
+    const record = await readAuthRecord(item.id);
+    if (!record) return { headers: [], secrets: [], signedIn: false };
+    const binding = await bindingOf(item);
+    // A record that does not belong to this connector is of no use here.
+    if (!authRecordMatches(record, binding)) {
+      await deleteAuthRecord(item.id);
+      return { headers: [], secrets: [], signedIn: false };
+    }
+    if (!hasTokens(record)) return { headers: [], secrets: [], signedIn: false };
+    if (!needsRefresh(record, now())) {
+      return { headers: bearerHeaders(record), secrets: secretsOfRecord(record), signedIn: true };
+    }
+    return refresh(item, record);
+  }
+
+  /** The refresh of a connector. One at a time: a second caller waits. */
+  function refresh(item, record) {
+    const running = refreshes.get(item.id);
+    if (running) return running;
+    const run = doRefresh(item, record).finally(() => refreshes.delete(item.id));
+    refreshes.set(item.id, run);
+    return run;
+  }
+
+  /** The refresh of a connector, with the checks the design asks for. */
+  async function doRefresh(item, record) {
+    const generation = invalidationOf(item.id);
+    try {
+      const found = await discover(item, { issuer: record.issuer });
+      // The token endpoint of the record is the one that may be used: a
+      // rediscovery that names another one is refused.
+      if (record.tokenEndpoint && found.server.token_endpoint !== record.tokenEndpoint) {
+        throw new McpError('The sign-in server named another token endpoint than the one of this sign-in.', { code: 'token-endpoint-mismatch' });
+      }
+      if (!record.tokens?.refresh) {
+        throw new McpError('This sign-in has no refresh token.', { code: 'no-refresh-token' });
+      }
+      const tokens = await refreshAccessToken({
+        tokenEndpoint: record.tokenEndpoint,
+        refreshToken: record.tokens.refresh,
+        clientId: record.clientId,
+        resource: record.resource,
+        fetch: fetchImpl,
+        confirm: ask,
+        now,
+      });
+      if (invalidationOf(item.id) !== generation) {
+        // A sign-out or a removal happened while the refresh was running.
+        return { headers: [], secrets: [], signedIn: false, error: 'This sign-in was ended while it was refreshed.' };
+      }
+      const next = await writeAuthRecord(item.id, { ...record, tokens, signedOut: false }, { expectedGeneration: Number.isSafeInteger(record?.generation) ? record.generation : 0 });
+      return { headers: bearerHeaders(next), secrets: secretsOfRecord(next), signedIn: true };
+    } catch (error) {
+      // A refresh that fails does not try again: the connector asks to sign
+      // in again.
+      if (invalidationOf(item.id) === generation) await signOutAuth(item.id);
+      return {
+        headers: [],
+        secrets: [],
+        signedIn: false,
+        error: String(error?.message ?? 'The sign-in could not be refreshed.'),
+      };
+    }
+  }
+
+  /** The state of the sign-in of a connector, for the pages that show it. */
+  async function state(item) {
+    const type = item?.auth?.type ?? 'none';
+    if (type !== 'oauth') {
+      const built = buildAuth(item?.auth ?? {});
+      return { method: type, signedIn: type === 'none' || built.headers.length > 0, needsSignIn: false, issuer: '', clientId: '', expiresAt: 0 };
+    }
+    const record = await readAuthRecord(item.id);
+    if (!record) return { method: 'oauth', signedIn: false, needsSignIn: true, issuer: '', clientId: '', expiresAt: 0 };
+    return {
+      method: 'oauth',
+      signedIn: hasTokens(record),
+      needsSignIn: !hasTokens(record),
+      issuer: record.issuer ?? '',
+      clientId: record.clientId ?? '',
+      expiresAt: record.tokens?.expiresAt ?? 0,
+      error: record.signedOut ? 'This connector has to be signed in again.' : '',
+    };
+  }
+
+  /** The secrets of a sign-in, for the scrubber of the worker. */
+  async function secretsFor(item) {
+    if (item?.auth?.type !== 'oauth') return [];
+    const record = await readAuthRecord(item.id);
+    return secretsOfRecord(record);
+  }
+
+  /**
+   * Signs a connector in.
+   *
+   * The flow is the one of the MCP authorization specification: discovery of
+   * the protected resource and of the sign-in server, a client id, PKCE, a
+   * single-use state, and the `resource` parameter in both requests.
+   */
+  async function signIn(item, { clientId: given = '' } = {}) {
+    const identifier = await resourceIdentifier(item, { confirm: askSecret });
+    const found = await discover(item);
+    if (!sameResource(found.protectedResource.resource, identifier)) {
+      throw new McpError('This sign-in server named another server.', { code: 'resource-mismatch' });
+    }
+    const server = found.server;
+    // The specification asks the client to refuse a server that does not say
+    // it supports the secure code check.
+    const methods = Array.isArray(server.code_challenge_methods_supported) ? server.code_challenge_methods_supported : [];
+    if (!methods.includes('S256')) {
+      throw new McpError('This sign-in server does not support the secure code check the specification asks for.', { code: 'no-pkce' });
+    }
+    if (!server.authorization_endpoint || !server.token_endpoint) {
+      throw new McpError('This sign-in server did not say where to sign in.', { code: 'no-metadata' });
+    }
+    const target = redirectUri();
+    let client = { clientId: String(given ?? '') };
+    if (!client.clientId) {
+      if (!server.registration_endpoint) {
+        throw new McpError('This sign-in server needs a client id; type one in the page of the connector.', { code: 'client-id-needed' });
+      }
+      client = await registerClient({
+        endpoint: server.registration_endpoint,
+        redirectUri: target,
+        clientName,
+        fetch: fetchImpl,
+        confirm: ask,
+      });
+    }
+    // The page of the sign-in is a discovered address too.
+    await checkDiscoveredAddress(server.authorization_endpoint, { confirm: ask, reason: 'the page of the sign-in' });
+    const verifier = randomText(32);
+    const challenge = await pkceChallenge(verifier);
+    const state = randomText(16);
+    const scope = (found.protectedResource.scope ?? []).join(' ');
+    const url = buildAuthorizationUrl({
+      endpoint: server.authorization_endpoint,
+      clientId: client.clientId,
+      redirectUri: target,
+      codeChallenge: challenge,
+      state,
+      scope,
+      resource: identifier.value,
+    });
+    // The attempt lives in memory only and is used once. A second sign-in of
+    // the same connector waits for the first to end.
+    if (pending.has(item.id)) {
+      throw new McpError('A sign-in of this connector is already open.', { code: 'sign-in-running' });
+    }
+    // The generation the result may be stored at: anything that ends or
+    // replaces the sign-in meanwhile makes the result void.
+    const startGeneration = Number.isSafeInteger((await readAuthRecord(item.id))?.generation)
+      ? (await readAuthRecord(item.id)).generation : 0;
+    pending.set(item.id, { state, verifier, redirectUri: target });
+    try {
+      const callback = await runFlow(url);
+      const attempt = pending.get(item.id);
+      pending.delete(item.id);
+      if (!attempt) {
+        throw new McpError('The sign-in is not running any more, so it was cancelled.', { code: 'no-attempt' });
+      }
+      const { code } = parseAuthorizationCallback(callback, { expectedState: attempt.state, redirectUri: attempt.redirectUri, expectedIssuer: found.issuer });
+      const tokens = await exchangeCode({
+        tokenEndpoint: server.token_endpoint,
+        code,
+        codeVerifier: attempt.verifier,
+        clientId: client.clientId,
+        redirectUri: attempt.redirectUri,
+        resource: identifier.value,
+        fetch: fetchImpl,
+        confirm: ask,
+        now,
+      });
+      const record = await writeAuthRecord(item.id, {
+        connectorId: item.id,
+        resource: identifier.value,
+        resourceFull: identifier.full,
+        resourceConfirmed: identifier.confirmed,
+        issuer: found.issuer,
+        clientId: client.clientId,
+        endpointHash: await endpointHash(item),
+        tokenEndpoint: server.token_endpoint,
+        authorizationEndpoint: server.authorization_endpoint,
+        scopes: scope,
+        tokens,
+        signedOut: false,
+        version: CONNECTOR_AUTH_VERSION,
+      }, { expectedGeneration: startGeneration });
+      return {
+        signedIn: true,
+        issuer: record.issuer,
+        clientId: record.clientId,
+        expiresAt: record.tokens?.expiresAt ?? 0,
+      };
+    } catch (error) {
+      pending.delete(item.id);
+      throw error;
+    }
+  }
+
+  /** Signs a connector out and drops the sign-in it had. */
+  async function signOut(item) {
+    pending.delete(item.id);
+    await signOutAuth(item.id);
+    return { signedIn: false, needsSignIn: true };
+  }
+
+  /**
+   * Drops the token of a sign-in that the server refused. The record stays,
+   * so the page of the connector can say what has to be done.
+   */
+  async function invalidate(item) {
+    const record = await readAuthRecord(item.id);
+    if (!record || !hasTokens(record)) return;
+    await signOutAuth(item.id);
+  }
+
+  return {
+    credential,
+    secretsFor,
+    signIn,
+    signOut,
+    invalidate,
+    state,
+  };
+}
+
+/** The window of the browser, when the extension has one. */
+function defaultLaunchWebAuthFlow(options) {
+  if (typeof chrome === 'undefined' || !chrome?.identity?.launchWebAuthFlow) {
+    throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
+  }
+  return chrome.identity.launchWebAuthFlow(options);
+}
+
+/** The address of the extension, when it has one. */
+function defaultRedirectUrl(path) {
+  if (typeof chrome === 'undefined' || !chrome?.identity?.getRedirectURL) {
+    throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
+  }
+  return chrome.identity.getRedirectURL(path);
+}

@@ -54,16 +54,17 @@ export const REFRESH_TIMEOUT_MS = 10_000;
  * can hold one of its own.
  */
 export class ConnectorRegistry {
-  constructor({ fetch: fetchImpl, now = () => Date.now(), gate = connectorGateReady, listMaxAgeMs = LIST_MAX_AGE_MS, refreshTimeoutMs = REFRESH_TIMEOUT_MS } = {}) {
+  constructor({ fetch: fetchImpl, now = () => Date.now(), gate = connectorGateReady, listMaxAgeMs = LIST_MAX_AGE_MS, refreshTimeoutMs = REFRESH_TIMEOUT_MS, authProvider = null } = {}) {
     this.refreshTimeoutMs = refreshTimeoutMs;
     this.fetch = fetchImpl;
     this.now = now;
     this.gate = gate;
     this.listMaxAgeMs = listMaxAgeMs;
+    // The sign-in of the connectors. It is given to the client of a
+    // connector, so the token of a connector never sits in the list.
+    this.authProvider = authProvider;
     /** The connectors, by their id. */
     this.entries = new Map();
-    /** The secrets each client was built with, so a call is scrubbed with the ones it used. */
-    this.secretsByClient = new WeakMap();
     /** The bridge between the tools and the executor. */
     this.bridge = new ToolBridge({ registry: this });
     /** The revision of the store the table was built from. */
@@ -199,8 +200,10 @@ export class ConnectorRegistry {
       entry.listedAt = 0;
       entry.list = [];
       entry.listFingerprint = '';
-      this.secretsByClient.set(entry.client, secretsOf(item));
     }
+    // The secrets of the connector are read again: a token that was refreshed
+    // or signed out since the last time has to be taken out of the results.
+    entry.secrets = await this.secretsFor(item);
 
     const stale = force || !entry.listedAt || (this.now() - entry.listedAt > this.listMaxAgeMs);
     if (stale) {
@@ -216,8 +219,15 @@ export class ConnectorRegistry {
         if (seq !== entry.loadSeq) return entry;
         entry.list = [];
         entry.listFingerprint = '';
-        entry.status = 'error';
-        entry.error = String(error?.message ?? 'The connector could not be reached.');
+        // A connector that signs in with OAuth and whose sign-in is over
+        // asks for a sign-in, not for another try.
+        if (error?.code === 'unauthorized' && item.auth?.type === 'oauth') {
+          entry.status = 'sign-in';
+          entry.error = 'This connector has to be signed in again.';
+        } else {
+          entry.status = 'error';
+          entry.error = String(error?.message ?? 'The connector could not be reached.');
+        }
       }
     }
 
@@ -245,12 +255,34 @@ export class ConnectorRegistry {
       url: item.remote?.url ?? '',
       auth: item.auth ?? {},
       fetch: this.fetch,
+      // The sign-in of the connector: a connector that signs in with OAuth
+      // asks it for the token of every request.
+      authProvider: this.authProvider,
+      connector: item,
       onToolsChanged: ({ tools, reason }) => {
         // The server says its list changed: every tool of this connector is
         // disabled until the user approves the new list.
         void this.handleToolsChanged(entry, tools, reason);
       },
     });
+  }
+
+  /**
+   * The secrets of a connector: the key, the header values, the values of
+   * the environment variables, the query of the address, and the token of a
+   * sign-in. They are taken out of every result and every description.
+   */
+  async secretsFor(item) {
+    const secrets = [...secretsOf(item)];
+    if (this.authProvider?.secretsFor) {
+      try {
+        const extra = await this.authProvider.secretsFor(item);
+        if (Array.isArray(extra)) secrets.push(...extra);
+      } catch {
+        // the secrets of the sign-in are optional; the rest still hold
+      }
+    }
+    return secrets;
   }
 
   /** The list of a connector changed under the registry. */
@@ -299,7 +331,7 @@ export class ConnectorRegistry {
         skipped.push({ name: protocolName, reason: 'unusable-name' });
         return;
       }
-      const secrets = this.secretsByClient.get(entry.client) ?? [];
+      const secrets = entry.secrets ?? [];
       const schema = cleanSchema(scrubSchemaStrings(raw?.inputSchema, secrets));
       if (!schema) {
         skipped.push({ name: modelName, reason: 'unusable-schema' });
@@ -573,10 +605,15 @@ export class ConnectorRegistry {
       throw new Error('This connector changed since the task started, so nothing was called; start the call again.');
     }
     entry.lastUsedAt = this.now();
-    const secrets = this.secretsByClient.get(entry.client) ?? [];
+    // The secrets are read again now: a token that was rotated while the
+    // task ran is still taken out of the result.
+    const secrets = await this.secretsFor(item);
     try {
       const result = await entry.client.callTool(toolName, args ?? {}, { signal });
-      return { result, secrets };
+      // The call may have refreshed the token: the secrets are read once more
+      // so the new token is taken out of the answer too.
+      const after = await this.secretsFor(item);
+      return { result, secrets: [...new Set([...secrets, ...after])] };
     } catch (error) {
       // The text of the error is scrubbed as well: a server may put the key of
       // the connector into the message it refuses a call with.
