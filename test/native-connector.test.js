@@ -127,7 +127,7 @@ test('an argument of a batch program stays inside the conservative character set
 
 test('the working directory and the names of the variables are checked', () => {
   assert.throws(() => planConnector({ command: process.execPath, cwd: 'relative/dir' }), /absolute path/);
-  assert.throws(() => planConnector({ command: process.execPath, cwd: 'C:/nowhere/at/all' }), /does not exist/);
+  assert.throws(() => planConnector({ command: process.execPath, cwd: path.join(os.tmpdir(), 'nowhere-at-all-9f3a') }), /does not exist/);
   assert.throws(() => planConnector({ command: process.execPath, envNames: ['NOT A NAME'] }), /usable name/);
   const plan = planConnector({ command: process.execPath, cwd: ROOT, envNames: ['TOKEN'] });
   assert.equal(plan.cwd, ROOT);
