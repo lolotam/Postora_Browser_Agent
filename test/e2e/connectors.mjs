@@ -61,7 +61,7 @@ export async function runConnectorsScenario(context, extensionId) {
     await panel.waitForFunction(() => (document.querySelector('#connectorsList .connector-row small')?.textContent ?? '').includes('review'));
 
     // The page of the connector shows the tools of the server.
-    await panel.click('#connectorsList .connector-open');
+    await panel.click('#connectorsList .connector-row-open');
     await panel.waitForSelector('#page-connector:not([hidden])');
     await panel.waitForSelector('#connectorTools .connector-tool');
     const tools = await panel.textContent('#connectorTools');
@@ -108,7 +108,7 @@ export async function runConnectorsScenario(context, extensionId) {
     assert.ok(box.sw <= box.cw + 1, `the Arabic page overflows its column (${box.sw} > ${box.cw})`);
 
     // The connector is removed after the confirmation.
-    await panel.click('#connectorsList .connector-open');
+    await panel.click('#connectorsList .connector-row-open');
     await panel.waitForSelector('#page-connector:not([hidden])');
     await panel.click('#connectorRemove');
     await panel.waitForSelector('#connectorRemoveDialog[open]');
