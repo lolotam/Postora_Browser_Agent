@@ -152,6 +152,12 @@ export function createPermissionUi({ container, t, getSessionId, getConnection, 
         destination: typeof detail.destination === 'string' ? detail.destination : '',
         tool: typeof detail.tool === 'string' ? detail.tool : '',
         args: typeof detail.args === 'string' ? detail.args : '',
+        // The start of a local connector: the program, its arguments, the
+        // working directory and the names of the variables.
+        localProgram: typeof detail.localProgram === 'string' ? detail.localProgram : '',
+        localArgs: Array.isArray(detail.localArgs) ? detail.localArgs.filter((one) => typeof one === 'string') : [],
+        localCwd: typeof detail.localCwd === 'string' ? detail.localCwd : '',
+        localEnvNames: Array.isArray(detail.localEnvNames) ? detail.localEnvNames.filter((one) => typeof one === 'string') : [],
       } : null,
     };
   }

@@ -101,9 +101,9 @@ test('native command validation rejects invalid limits, directories and empty co
 test('Windows native host executes framed commands, reports failures, and times out', { skip: process.platform !== 'win32' }, async () => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'postora-host-test-'));
   const origin = `chrome-extension://${'a'.repeat(32)}/`;
-  fs.copyFileSync(new URL('../native/host.mjs', import.meta.url), path.join(temporary, 'host.mjs'));
-  fs.copyFileSync(new URL('../native/project.mjs', import.meta.url), path.join(temporary, 'project.mjs'));
-  fs.copyFileSync(new URL('../native/speech.mjs', import.meta.url), path.join(temporary, 'speech.mjs'));
+  for (const name of ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs']) {
+    fs.copyFileSync(new URL(`../native/${name}`, import.meta.url), path.join(temporary, name));
+  }
   fs.writeFileSync(path.join(temporary, 'config.json'), JSON.stringify({ origin }));
   const run = (message, caller = origin) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(temporary, 'host.mjs'), caller], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -152,9 +152,9 @@ test('Windows native host executes framed commands, reports failures, and times 
     assert.throws(() => process.kill(pid, 0), /ESRCH/, 'Closing the native port left PowerShell running');
   } finally {
     // Only known files from this test; never recursively delete a computed path.
-    fs.unlinkSync(path.join(temporary, 'host.mjs'));
-    fs.unlinkSync(path.join(temporary, 'project.mjs'));
-    fs.unlinkSync(path.join(temporary, 'speech.mjs'));
+    for (const name of ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs']) {
+      fs.unlinkSync(path.join(temporary, name));
+    }
     fs.unlinkSync(path.join(temporary, 'config.json'));
     fs.rmdirSync(temporary);
   }
@@ -165,7 +165,7 @@ test('Windows native host executes framed commands, reports failures, and times 
 test('Windows native host handles coalesced stream frames and refuses an oversized one', { skip: process.platform !== 'win32' }, async () => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'postora-host-stream-'));
   const origin = `chrome-extension://${'a'.repeat(32)}/`;
-  const copied = ['host.mjs', 'project.mjs', 'speech.mjs', 'nemotron.mjs', 'speech-stream.mjs'];
+  const copied = ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs', 'nemotron.mjs', 'speech-stream.mjs'];
   for (const name of copied) fs.copyFileSync(new URL(`../native/${name}`, import.meta.url), path.join(temporary, name));
   fs.writeFileSync(path.join(temporary, 'config.json'), JSON.stringify({ origin }));
   const child = spawn(process.execPath, [path.join(temporary, 'host.mjs'), origin], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });

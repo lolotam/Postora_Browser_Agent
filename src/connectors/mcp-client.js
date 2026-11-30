@@ -139,6 +139,9 @@ function keepWorkerAwake() {
  *
  * `createClient({url, auth, fetch, signal, now})` gives a client with
  * `connect`, `listTools`, `callTool` and `close`.
+ *
+ * A local connector speaks the same protocol over the native channel, so it
+ * brings its own transport instead of the HTTP one.
  */
 export function createClient({
   url,
@@ -155,8 +158,9 @@ export function createClient({
   // of the connectors.
   authProvider = null,
   connector = null,
+  transport: givenTransport = null,
 } = {}) {
-  const transport = new HttpTransport({ url, auth, fetch: fetchImpl, authProvider, connector });
+  const transport = givenTransport ?? new HttpTransport({ url, auth, fetch: fetchImpl, authProvider, connector });
   const limitsUsed = { ...DEFAULT_LIMITS, ...limits };
   const timesUsed = { ...DEFAULT_TIMEOUTS, ...timeouts };
 
@@ -320,6 +324,22 @@ export function createClient({
   }
 
   /**
+   * The channel of the transport was replaced.
+   *
+   * A local connector that lost its channel opens a new one, and the program
+   * of the new channel is a new program: the handshake runs again, so the
+   * call that follows it goes to a server that was told who the client is.
+   */
+  async function channelReplaced() {
+    if (closed) return;
+    await reinitialize();
+  }
+
+  // A transport that opens a channel of its own tells the client, so the
+  // handshake runs again on the new channel. The HTTP transport never does.
+  transport.onNewChannel = channelReplaced;
+
+  /**
    * The optional event stream of the server. A server that has no stream
    * answers 405, which is not a failure; the stream is closed with the client.
    */
@@ -345,6 +365,20 @@ export function createClient({
    * refuses the list, so nothing is pinned from a list that is not whole.
    */
   async function discover() {
+    // A discovery of a local connector never starts a program: the transport
+    // is told that a list is fetched, so a program that is not running stays
+    // not running.
+    const discovery = typeof transport.beginDiscovery === 'function';
+    if (discovery) transport.beginDiscovery();
+    try {
+      return await runDiscovery();
+    } finally {
+      if (discovery && typeof transport.endDiscovery === 'function') transport.endDiscovery();
+    }
+  }
+
+  /** The discovery itself, without the guard of the flag. */
+  async function runDiscovery() {
     const started = now();
     const found = [];
     const cursors = new Set();

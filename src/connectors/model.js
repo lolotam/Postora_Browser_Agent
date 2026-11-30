@@ -209,6 +209,10 @@ export function normalizeConnector(raw) {
       args: stringList(raw.local.args),
       cwd: typeof raw.local.cwd === 'string' ? raw.local.cwd : '',
       envNames: stringList(raw.local.envNames),
+      // The program the host resolved, once it looked at it. It is part of
+      // the identity of the connector, so a program that moved is a
+      // different destination.
+      program: typeof raw.local.program === 'string' ? raw.local.program : '',
       // A backup that leaves out the arguments marks that, so the connector
       // is not started with half a command line.
       ...(raw.local.argsOmitted === true ? { argsOmitted: true } : {}),
@@ -321,7 +325,7 @@ function localItem(item) {
     // @store-strip-start
     { ...item, local: { ...item.local, ...omitted } },
     // @store-strip-end
-    { ...item, enabled: false, local: { preset: '', command: '', args: [], cwd: '', envNames: [], ...omitted } },
+    { ...item, enabled: false, local: { preset: '', command: '', args: [], cwd: '', envNames: [], program: '', ...omitted } },
   ][0];
 }
 
@@ -352,7 +356,11 @@ function endpointIdentity(item) {
   if (item?.kind === 'local') {
     const local = item.local ?? {};
     const names = [...new Set([...stringList(local.envNames), ...Object.keys(item.auth?.env ?? {})])].sort();
-    return JSON.stringify(['local', String(local.command ?? ''), stringList(local.args), String(local.cwd ?? ''), names]);
+    // The program the host resolved is the program that runs, so it is part
+    // of the identity. Before the first look the command itself stands for
+    // it.
+    const program = String(local.program ?? '') || String(local.command ?? '');
+    return JSON.stringify(['local', program, stringList(local.args), String(local.cwd ?? ''), names]);
   }
   const url = parseUrl(item?.remote?.url);
   return JSON.stringify(['remote', url?.origin ?? '', url?.pathname ?? '']);

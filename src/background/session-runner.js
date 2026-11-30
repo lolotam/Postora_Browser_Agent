@@ -11,7 +11,7 @@ import { Notebook } from '../agent/notebook.js';
 import { createFastLayer } from '../fast/fast-layer.js';
 import { createConnectorRegistry } from '../connectors/registry.js';
 import { sharedAuthProvider } from '../connectors/auth.js';
-import { AccessAuthority, ALLOW, ASK_FIRST, DENY, FULL_ACCESS, isConnectorCall } from '../permissions/policy.js';
+import { AccessAuthority, ALLOW, ASK_FIRST, DENY, FULL_ACCESS, isConnectorCall, LOCAL_EXECUTION } from '../permissions/policy.js';
 import { estimateConversationTokens } from '../agent/trimming.js';
 import { projectToolArgs, redactSecretReadOutput, sanitizeSessionBody } from '../agent/redaction.js';
 import { isSidePanelSender } from '../permissions/panel-sender.js';
@@ -161,6 +161,23 @@ function publicExecDetail(action, args, target = null, connector = null) {
   if (isConnectorCall(action)) {
     return publicConnectorDetail(connector && typeof connector === 'object' ? connector : {}, args, action);
   }
+  // @store-strip-start
+  // The start of a local connector: the program the host resolved, every
+  // argument, the working directory and the names of the variables. The
+  // values of the variables are secrets and never show.
+  if (action === 'connector_start') {
+    return Object.freeze({
+      connectorName: typeof connector?.name === 'string' ? connector.name : '',
+      connectorKind: 'local',
+      destination: typeof connector?.destination === 'string' ? connector.destination : '',
+      localProgram: typeof args?.program === 'string' ? args.program : '',
+      localArgs: stringList(args?.args),
+      localCwd: typeof args?.cwd === 'string' ? args.cwd : '',
+      localEnvNames: stringList(args?.envNames),
+      args: '',
+    });
+  }
+  // @store-strip-end
   if (action === 'run_terminal' || action === 'project_run') {
     return Object.freeze({
       command: typeof args?.command === 'string' ? args.command : '',
@@ -255,6 +272,12 @@ function maskedDestination(value) {
 function shortConnectorId(id) {
   const hex = String(id ?? '').replace(/^c_/, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
   return hex.slice(0, 4);
+}
+
+/** The strings of a list, and nothing else. */
+function stringList(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry) => typeof entry === 'string');
 }
 
 /** A value as the card shows it: the whole JSON, one line per row. */
@@ -353,7 +376,12 @@ export class SessionRunner {
     // worker.
     // The registry of the connectors comes first: the authority asks it about
     // every tool of a connector.
-    this.connectors = createConnectorRegistry({ authProvider: sharedAuthProvider() });
+    this.connectors = createConnectorRegistry({
+      authProvider: sharedAuthProvider(),
+      // A program of the computer of the user starts only after the card of
+      // the user. The agent never starts one.
+      askStart: (detail) => this.askLocalStart(detail),
+    });
     this.access = new AccessAuthority({
       sessionId: this.id,
       initialMode: initialAccessMode,
@@ -712,6 +740,47 @@ export class SessionRunner {
     if (!result.ok) return this.refusal(result.reason);
     return { ok: true, changed: true, ...this.access.state() };
   }
+
+  /**
+   * The card of the user before a program of a local connector starts.
+   *
+   * The card is always shown, in every access mode: a program on the
+   * computer of the user does not start on the say-so of the agent. The
+   * question goes through the authority of the session, so the panel answers
+   * it the way it answers every other question.
+   */
+  // @store-strip-start
+  async askLocalStart(detail) {
+    const { promise } = this.access.requestApproval({
+      action: 'connector_start',
+      kind: LOCAL_EXECUTION,
+      args: {
+        program: String(detail?.program ?? ''),
+        args: stringList(detail?.args),
+        cwd: String(detail?.cwd ?? ''),
+        envNames: stringList(detail?.envNames),
+      },
+      connector: {
+        id: String(detail?.connectorId ?? ''),
+        name: String(detail?.name ?? ''),
+        kind: 'local',
+        destination: String(detail?.program ?? ''),
+      },
+    });
+    const answer = await promise;
+    return answer.approved === true;
+  }
+
+  /**
+   * Starts a local connector from the page of the connector.
+   *
+   * The card of the user is asked for when there is no approval, or when the
+   * command or the program changed since the last one.
+   */
+  async startLocalConnector(id) {
+    return this.connectors.startLocal(String(id ?? ''), { reason: 'test' });
+  }
+  // @store-strip-end
 
   /**
    * The mode moved: lowering access stops the task; raising it lets it go on. The
