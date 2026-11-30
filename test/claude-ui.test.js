@@ -51,14 +51,25 @@ test('empty canvas renders an inline SVG watermark and hides #chatLogSummary via
   assert.match(PANEL_CSS, /--bg:\s*#FAF9F5;/i);
 });
 
-test('composer popovers expose only real Postora actions (+ upload/project and Manual/Auto access)', () => {
+test('composer popovers expose only real Postora actions (+ upload/project/connectors and Manual/Auto access)', () => {
   const plusBlock = extractSlice(HTML, '<div id="composerPlusMenu"', '<div id="accessMenu"');
   const plusButtons = plusBlock.match(/<button\b/g) ?? [];
-  assert.equal(plusButtons.length, 2);
+  // The three rows of the menu, the two buttons of the question that asks to
+  // turn a connector on, and the row that opens the Settings page.
+  assert.equal(plusButtons.length, 6);
   assert.match(plusBlock, /id="uploadFilesBtn"/);
   assert.match(plusBlock, />Ctrl\+U</);
   assert.match(plusBlock, /id="projectBtn"/);
   assert.match(plusBlock, /data-i18n="project\.addToProject"/);
+  // The Connectors row and the list it opens. The attach checkbox and the
+  // switch of every connector are drawn by the menu, not by the page.
+  assert.match(plusBlock, /id="connectorsMenuBtn"/);
+  assert.match(plusBlock, /data-i18n="composer\.connectors"/);
+  assert.match(plusBlock, /id="connectorsMenuList"/);
+  assert.match(plusBlock, /id="connectorsMenuAskOn"/);
+  assert.match(plusBlock, /id="connectorsMenuAskNo"/);
+  assert.match(plusBlock, /id="connectorsMenuManage"/);
+  assert.doesNotMatch(plusBlock, /id="connectorChips"/, 'the chips are above the text box, not in the menu');
 
   const accessBlock = extractSlice(HTML, '<div id="accessMenu"', '<textarea id="input"');
   assert.match(accessBlock, /data-i18n="access\.menuTitle"/);

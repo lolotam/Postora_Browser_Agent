@@ -13,6 +13,7 @@ import { escapeAttr } from './model-picker.js';
 import { createModelDialog } from './model-dialog.js';
 import { createSettingsNav } from './settings-nav.js';
 import { createConnectorsUi } from './connectors.js';
+import { createConnectorsMenu } from './connectors-menu.js';
 import { createSettingsSaver, settingsEdits, settingsFieldEdit } from './settings-save.js';
 import { authMessage, authView, changedProviders, withLoginEvent } from './auth-ui.js';
 import { createKeyStore } from './key-store.js';
@@ -75,13 +76,29 @@ setLanguage(resolveLanguage('auto', chrome.i18n.getUILanguage()));
 // so it reconnects lazily on the next message instead of looping on restarts.
 let port = null;
 let sessionId = null;
+// The connectors of the `+` menu. It is made before the composer, because the
+// `@` of the composer offers the connectors that are on, and before the
+// project, because the project leaves the `@` to them when one is on.
+const connectorsMenu = createConnectorsMenu({
+  document,
+  request,
+  t,
+  getSessionId: () => sessionId,
+  onManage: () => {
+    closeComposerMenus();
+    toggleSettings(true, 'connectors');
+  },
+});
 const projectUi = createProjectUi({ getSessionId: () => sessionId, send: (...args) => send(...args), request,
-  input: $('input'), isRunning: () => ui.running, t, resize: resizeComposer });
+  input: $('input'), isRunning: () => ui.running, t, resize: resizeComposer,
+  hasConnectors: () => connectorsMenu.hasActiveConnectors() });
 const composerAutocomplete = createComposerAutocomplete({
   input: $('input'),
   list: $('composerSuggest'),
   getSessionId: () => sessionId,
   getProject: () => projectUi.current?.(),
+  getConnectors: () => connectorsMenu.activeConnectors(),
+  onAttachConnector: (id) => { connectorsMenu.attach(id); },
   request,
   t,
   resize: resizeComposer,
@@ -478,6 +495,12 @@ function errorText(event) {
 
 function onEvent(event) {
   switch (event.type) {
+    case 'connectors-state':
+      // A connector was switched somewhere else: the Settings page and the
+      // `+` menu show the same state now, in every open panel.
+      connectorsMenu.applyState({ revision: event.revision, connectors: event.connectors });
+      connectorsUi.refresh();
+      break;
     case 'access-mode-note':
       add('msg mode-note', `${t('access.changed')}: ${t(event.mode === FULL_ACCESS ? 'access.full' : 'access.askFirst')}`);
       break;
@@ -1546,6 +1569,10 @@ function submitComposer(text, { tabId, signal, expectedSessionId } = {}) {
   $('input').value = '';
   resizeComposer();
   const message = { text: packed.task, display: packed.display, images: packed.images };
+  // The connectors the user attached to this chat travel with the task: the
+  // worker lists them first in the block it gives the model.
+  const attached = connectorsMenu.attachedIds();
+  if (attached.length) message.attachedConnectors = attached;
   const options = { signal, expectedSessionId };
   let sent;
   if (ui.question) {
@@ -1614,6 +1641,10 @@ function closeComposerMenus() {
   $('attachBtn').setAttribute('aria-expanded', 'false');
   $('accessMenu').hidden = true;
   $('accessControl').classList.remove('open');
+  // The list of the connectors goes with the menu: it opens again on the rows
+  // of the menu, not on the list.
+  connectorsMenu.closeList();
+  $('connectorsMenuBtn')?.setAttribute('aria-expanded', 'false');
 }
 
 function toggleComposerPlusMenu() {
@@ -1628,6 +1659,9 @@ function toggleComposerPlusMenu() {
   menu.hidden = false;
   $('attachBtn').classList.add('active');
   $('attachBtn').setAttribute('aria-expanded', 'true');
+  // The list of the connectors is read when the menu opens, so the row is
+  // never a list of nothing.
+  connectorsMenu.refresh();
 }
 
 function syncAccessMenuState() {
@@ -1663,6 +1697,19 @@ $('uploadFilesBtn')?.addEventListener('click', () => {
   $('fileInput').click();
 });
 $('projectBtn')?.addEventListener('click', closeComposerMenus);
+// The Connectors row opens the list of the connectors inside the same menu.
+$('connectorsMenuBtn')?.addEventListener('click', () => {
+  const open = $('connectorsMenu')?.hidden !== false;
+  if (open) connectorsMenu.openList();
+  else connectorsMenu.closeList();
+  $('connectorsMenuBtn').setAttribute('aria-expanded', String(open));
+});
+// The rows of the list are reachable with the keyboard alone.
+$('connectorsMenu')?.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  e.preventDefault();
+  connectorsMenu.moveFocus(e.key === 'ArrowDown' ? 1 : -1);
+});
 $('accessSelect').addEventListener('mousedown', (e) => {
   if ($('accessMenu')) e.preventDefault();
 });
@@ -2581,6 +2628,9 @@ async function openSession(id) {
   voiceController?.close();
   clearMessages();
   $('emptyState').hidden = false;
+  // The connectors the user attached belong to the chat that is left: the
+  // chips of the new chat are its own.
+  connectorsMenu.renderChips();
   connect();
   renderSessionTitle();
 }
@@ -3097,6 +3147,10 @@ function applyLanguage(language) {
   renderAccessError();
   renderRemember();
   renderFiles();
+  // The words of the connectors change too: the menu and the chips are drawn
+  // again in the language the panel settled on.
+  connectorsMenu.render();
+  connectorsMenu.renderChips();
   projectUi.render();
   if (!settings) return;
   for (const provider of ACCOUNT_PROVIDERS) if (authState[provider]) showAuth(provider, authState[provider]);
@@ -3543,6 +3597,9 @@ async function init() {
   if (!activeModel()) toggleSettings(true, 'models');
   mainForm.loadModels();
   loadFastModels();
+  // The list of the connectors is read once, so the `@` of the composer has
+  // the names of the connectors that are on even before the menu is opened.
+  connectorsMenu.refresh();
 }
 
 $('emptyState')?.addEventListener?.('click', (event) => {

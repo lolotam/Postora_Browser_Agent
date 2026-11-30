@@ -274,6 +274,18 @@ function broadcastSessions() {
   }
 }
 
+/**
+ * Sends the new state of the connectors to every open panel.
+ *
+ * A connector that was switched in one panel is switched everywhere, so the
+ * Settings page and the `+` menu of every panel show the same thing. The
+ * state is the list the worker holds: the panel never decides it.
+ */
+function broadcastConnectors(answer) {
+  if (!Array.isArray(answer?.connectors)) return;
+  postToPanels({ type: 'connectors-state', revision: answer.revision ?? 0, connectors: answer.connectors });
+}
+
 chrome.runtime.onConnect.addListener((port) => {
   // Authenticate before the port joins any panel set: an untrusted port gets
   // no replay, no queued message and no place in the worker's state.
@@ -480,15 +492,24 @@ async function handleRequest(msg, sender) {
     // never talks to a server: it asks the worker and shows the answer.
     case 'connectors-list':
       return connectorService.list();
-    case 'connectors-add':
-      return connectorService.add(msg.connector ?? {});
-    case 'connectors-update':
-      return connectorService.update(msg.id, {
+    case 'connectors-add': {
+      const answer = await connectorService.add(msg.connector ?? {});
+      broadcastConnectors(answer);
+      return answer;
+    }
+    case 'connectors-update': {
+      const answer = await connectorService.update(msg.id, {
         ...(msg.patch && typeof msg.patch === 'object' ? msg.patch : {}),
         revision: msg.revision,
       });
-    case 'connectors-remove':
-      return connectorService.remove(msg.id, msg.revision);
+      broadcastConnectors(answer);
+      return answer;
+    }
+    case 'connectors-remove': {
+      const answer = await connectorService.remove(msg.id, msg.revision);
+      broadcastConnectors(answer);
+      return answer;
+    }
     case 'connectors-test':
       return connectorService.test(msg.id);
     case 'connectors-review':

@@ -1,4 +1,4 @@
-export function createProjectUi({ getSessionId, send, request, input, isRunning, t, resize }) {
+export function createProjectUi({ getSessionId, send, request, input, isRunning, t, resize, hasConnectors = () => false }) {
   const el = (id) => document.getElementById(id);
   let project = null, directory = '.', revision = 0, owner = null;
   const showError = (error) => { el('projectError').textContent = error?.message || String(error || ''); };
@@ -58,7 +58,10 @@ export function createProjectUi({ getSessionId, send, request, input, isRunning,
     } catch (error) { if (mine === revision) el('projectFiles').textContent = error.message; }
   }
   el('projectParent').onclick = () => openFiles(directory.includes('/') ? directory.slice(0, directory.lastIndexOf('/')) : '.');
-  input.addEventListener('input', () => { if (project && /@$/.test(input.value)) void openFiles('.'); });
+  // A bare `@` opens the file chooser. When a connector is on, the composer
+  // offers the connectors with the same `@` instead, and the two lists would
+  // fight over the same keypress.
+  input.addEventListener('input', () => { if (project && /@$/.test(input.value) && !hasConnectors()) void openFiles('.'); });
   return {
     apply(value, error) {
       if (error) { showError(error); return; }

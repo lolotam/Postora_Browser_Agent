@@ -333,6 +333,12 @@ main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .file-chips li { display: flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 4px 2px 8px; border: 1px solid var(--border); border-radius: 9999px; background: var(--surface); font-size: 12px; }
 .file-chips .text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
 .file-chips button { border: 0; background: none; padding: 0 4px; cursor: pointer; color: var(--muted); }
+/* The connectors the user attached to this chat: a chip like a file chip. */
+.connector-chips { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.connector-chips[hidden] { display: none; }
+.connector-chips li { display: flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 4px 2px 8px; border: 1px solid var(--border); border-radius: 9999px; background: var(--surface); font-size: 12px; }
+.connector-chips .text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+.connector-chips button { border: 0; background: none; padding: 0 4px; cursor: pointer; color: var(--muted); }
 .composer-suggest { list-style: none; margin: 0 0 6px; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow-y: auto; }
 .composer-suggest[hidden] { display: none; }
 .composer-suggest .suggest-item { width: 100%; border: 0; border-radius: 8px; background: transparent; color: var(--text); padding: 5px 8px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; text-align: start; cursor: pointer; font: 12px var(--font); }

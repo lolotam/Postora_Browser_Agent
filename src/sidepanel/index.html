@@ -175,20 +175,50 @@
     <form id="composer">
       <ul id="pending" class="pending" hidden></ul>
       <ul id="fileChips" class="file-chips" hidden></ul>
+      <!-- The connectors the user attached to this chat. They are a hint for
+           the agent, and they belong to this chat alone. -->
+      <ul id="connectorChips" class="connector-chips" hidden></ul>
       <div id="projectChip" class="project-chip" hidden></div>
       <ul id="composerSuggest" class="composer-suggest" role="listbox" hidden></ul>
       <div class="composer-box" id="composerBox">
         <div id="composerPlusMenu" class="composer-popover plus-popover" role="menu" hidden>
-          <button type="button" class="menu-row" id="uploadFilesBtn" role="menuitem">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.82-2.83l8.48-8.48" /></svg>
-            <span class="grow" data-i18n="composer.uploadFiles"></span>
-            <kbd class="menu-shortcut" dir="ltr">Ctrl+U</kbd>
-          </button>
-          <button type="button" class="menu-row" id="projectBtn" role="menuitem" aria-haspopup="dialog" data-i18n-title="project.link">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2-3h9v16H3z" /><path d="M8 4h8" /></svg>
-            <span class="grow" data-i18n="project.addToProject"></span>
-            <svg class="submenu-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
-          </button>
+          <div id="composerPlusMain" role="group">
+            <button type="button" class="menu-row" id="uploadFilesBtn" role="menuitem">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.82-2.83l8.48-8.48" /></svg>
+              <span class="grow" data-i18n="composer.uploadFiles"></span>
+              <kbd class="menu-shortcut" dir="ltr">Ctrl+U</kbd>
+            </button>
+            <button type="button" class="menu-row" id="projectBtn" role="menuitem" aria-haspopup="dialog" data-i18n-title="project.link">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2-3h9v16H3z" /><path d="M8 4h8" /></svg>
+              <span class="grow" data-i18n="project.addToProject"></span>
+              <svg class="submenu-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+            </button>
+            <button type="button" class="menu-row" id="connectorsMenuBtn" role="menuitem" aria-haspopup="menu" aria-expanded="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 13.5a4 4 0 0 0 6 .5l2-2a4 4 0 0 0-6-6l-1 1" /><path d="M13.5 10.5a4 4 0 0 0-6-.5l-2 2a4 4 0 0 0 6 6l1-1" /></svg>
+              <span class="grow" data-i18n="composer.connectors"></span>
+              <svg class="submenu-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+            </button>
+          </div>
+          <!-- The connectors of the menu: a checkbox that attaches one to this
+               chat, and the switch that turns it on everywhere. -->
+          <div id="connectorsMenu" role="group" hidden>
+            <div class="access-popover-header" data-i18n="composer.connectorsTitle"></div>
+            <ul id="connectorsMenuList" class="connector-menu-list" role="none"></ul>
+            <p id="connectorsMenuEmpty" class="muted connector-menu-note" hidden data-i18n="composer.connectorsEmpty"></p>
+            <p id="connectorsMenuHint" class="muted connector-menu-note" hidden data-i18n="composer.connectorsHint"></p>
+            <p id="connectorsMenuError" class="connector-review-warning" hidden></p>
+            <div id="connectorsMenuAsk" class="connector-menu-ask" hidden>
+              <strong id="connectorsMenuAskTitle"></strong>
+              <p id="connectorsMenuAskText" class="muted"></p>
+              <div class="row connector-menu-ask-buttons">
+                <button type="button" class="menu-row" id="connectorsMenuAskOn" data-i18n="composer.connectorAskOn"></button>
+                <button type="button" class="menu-row" id="connectorsMenuAskNo" data-i18n="composer.connectorAskNo"></button>
+              </div>
+            </div>
+            <button type="button" class="menu-row" id="connectorsMenuManage" role="menuitem">
+              <span class="grow" data-i18n="composer.connectorsManage"></span>
+            </button>
+          </div>
         </div>
         <div id="accessMenu" class="composer-popover access-popover" role="menu" hidden>
           <div class="access-popover-header" data-i18n="access.menuTitle"></div>
