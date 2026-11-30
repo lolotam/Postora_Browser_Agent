@@ -3345,11 +3345,13 @@ $('settingsSearch').addEventListener('keydown', (e) => {
 });
 
 // The Connectors page. The worker owns the connectors: this page asks it for
-// the list and shows what it answers.
+// the list and shows what it answers. The port of the questions is opened
+// for a sign-in: the worker asks the user through it.
 const connectorsUi = createConnectorsUi({
   document,
   request,
   t,
+  connectConfirmPort: () => chrome.runtime.connect({ name: `connectors:${sessionId ?? ''}` }),
   onOpenConnector: (id, opener) => settingsNav.show('connector', { from: opener }),
   onCloseConnector: () => settingsNav.back(),
 });

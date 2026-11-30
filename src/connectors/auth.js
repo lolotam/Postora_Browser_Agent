@@ -62,7 +62,7 @@ const REFRESH_MARGIN_MS = 60 * 1000;
  * confirmation the name of the resource is the origin, which says the same
  * server without giving the secret part of the path away.
  */
-export async function resourceIdentifier(item, { confirm = null } = {}) {
+export async function resourceIdentifier(item, { confirm = null, recipient = '' } = {}) {
   const raw = String(item?.remote?.url ?? '');
   const full = canonicalUri(raw);
   if (!full) throw new McpError('This connector has no address.', { code: 'invalid-url' });
@@ -74,6 +74,9 @@ export async function resourceIdentifier(item, { confirm = null } = {}) {
     kind: 'secret-resource',
     url: full,
     reason: 'the whole address of this connector is a secret',
+    // The server that would get the address. It is named, so the user knows
+    // who would learn it.
+    recipient: String(recipient ?? ''),
   });
   return allowed
     ? { value: full, full, secret: true, confirmed: true, reduced: false }
@@ -133,11 +136,36 @@ async function bindingOf(item) {
 let shared = null;
 
 /**
+ * The parts of the browser the sign-in of the worker needs: the window the
+ * user signs in in, and the questions the user is asked.
+ *
+ * The worker hands them over when it starts. A test hands over its own, so
+ * the flow can be run without a browser.
+ */
+let sharedHandlers = { launchWebAuthFlow: null, getRedirectUrl: null, confirm: null };
+
+/**
+ * Gives the provider of the worker the parts it needs from the browser.
+ *
+ * Only the parts that are named are replaced; the others stay as they are.
+ */
+export function setSharedAuthHandlers(handlers = {}) {
+  sharedHandlers = { ...sharedHandlers, ...handlers };
+}
+
+/**
  * The one provider of the worker. Its sign-in attempts and its refresh queue
  * live in memory, so every part of the worker has to use the same one.
  */
 export function sharedAuthProvider() {
-  shared ??= createAuthProvider();
+  shared ??= createAuthProvider({
+    // The window and the questions are read when they are needed, so the
+    // worker may give them after the provider was made.
+    launchWebAuthFlow: (options) => (sharedHandlers.launchWebAuthFlow ?? defaultLaunchWebAuthFlow)(options),
+    getRedirectUrl: (path) => (sharedHandlers.getRedirectUrl ?? defaultRedirectUrl)(path),
+    // A question nobody can answer is refused.
+    confirm: async (info) => (sharedHandlers.confirm ? Boolean(await sharedHandlers.confirm(info)) : false),
+  });
   return shared;
 }
 
@@ -174,9 +202,12 @@ export function createAuthProvider({
   /** Asks the user about the secret address of a connector, once. */
   async function askSecret(info) {
     if (!info?.url) return false;
-    if (secretApproved.has(info.url)) return true;
+    // The consent names the server that would get the address, and it is kept
+    // for that server alone: another sign-in server asks again.
+    const key = `${info.recipient ?? ''}:${info.url}`;
+    if (secretApproved.has(key)) return true;
     const allowed = await confirm?.(info);
-    if (allowed) secretApproved.add(info.url);
+    if (allowed) secretApproved.add(key);
     return Boolean(allowed);
   }
 
@@ -202,9 +233,9 @@ export function createAuthProvider({
    * The metadata of the server and of its sign-in server, with the issuer
    * and the endpoints that are needed.
    */
-  async function discover(item, { issuer = '' } = {}) {
+  async function discover(item, { issuer = '', confirm: confirmWith = ask } = {}) {
     const resource = String(item?.remote?.url ?? '');
-    const protectedResource = await discoverProtectedResource({ resource, fetch: fetchImpl, confirm: ask });
+    const protectedResource = await discoverProtectedResource({ resource, fetch: fetchImpl, confirm: confirmWith });
     const servers = protectedResource.authorizationServers;
     const wanted = issuer || servers[0];
     if (!wanted) {
@@ -215,8 +246,32 @@ export function createAuthProvider({
     if (issuer && !servers.some((entry) => sameIssuer(entry, issuer))) {
       throw new McpError('This server named another sign-in server than the one of this sign-in.', { code: 'issuer-mismatch' });
     }
-    const server = await discoverAuthorizationServer({ issuer: wanted, fetch: fetchImpl, confirm: ask });
+    const server = await discoverAuthorizationServer({ issuer: wanted, fetch: fetchImpl, confirm: confirmWith });
     return { protectedResource, server, issuer: server.issuer ?? wanted };
+  }
+
+  /**
+   * The questions of a refresh in the background. The user is not there to
+   * answer, so a private address is allowed only when it is on a site the
+   * user already said yes to when they signed in (the sign-in server of the
+   * record). Anything else is refused and the user signs in again.
+   */
+  function confirmFromRecord(record) {
+    const known = new Set();
+    for (const value of [record?.tokenEndpoint, record?.authorizationEndpoint, record?.issuer]) {
+      try {
+        known.add(new URL(String(value ?? '')).origin);
+      } catch {
+        // an address that cannot be read is no site
+      }
+    }
+    return async (info) => {
+      try {
+        return known.has(new URL(String(info?.url ?? '')).origin);
+      } catch {
+        return false;
+      }
+    };
   }
 
   /** The credential of a connector: the headers of its requests. */
@@ -254,7 +309,7 @@ export function createAuthProvider({
   async function doRefresh(item, record) {
     const generation = invalidationOf(item.id);
     try {
-      const found = await discover(item, { issuer: record.issuer });
+      const found = await discover(item, { issuer: record.issuer, confirm: confirmFromRecord(record) });
       // The token endpoint of the record is the one that may be used: a
       // rediscovery that names another one is refused.
       if (record.tokenEndpoint && found.server.token_endpoint !== record.tokenEndpoint) {
@@ -269,7 +324,7 @@ export function createAuthProvider({
         clientId: record.clientId,
         resource: record.resource,
         fetch: fetchImpl,
-        confirm: ask,
+        confirm: confirmFromRecord(record),
         now,
       });
       if (invalidationOf(item.id) !== generation) {
@@ -296,10 +351,13 @@ export function createAuthProvider({
     const type = item?.auth?.type ?? 'none';
     if (type !== 'oauth') {
       const built = buildAuth(item?.auth ?? {});
-      return { method: type, signedIn: type === 'none' || built.headers.length > 0, needsSignIn: false, issuer: '', clientId: '', expiresAt: 0 };
+      return { method: type, signedIn: type === 'none' || built.headers.length > 0, needsSignIn: false, issuer: '', clientId: '', expiresAt: 0, signedOut: false };
     }
     const record = await readAuthRecord(item.id);
-    if (!record) return { method: 'oauth', signedIn: false, needsSignIn: true, issuer: '', clientId: '', expiresAt: 0 };
+    if (!record) return { method: 'oauth', signedIn: false, needsSignIn: true, issuer: '', clientId: '', expiresAt: 0, signedOut: false };
+    // A record that was signed out, or whose token is gone, asks to sign in
+    // again: the page says so, and the button says so too.
+    const signedOut = record.signedOut === true || Number.isFinite(record.signedOutAt);
     return {
       method: 'oauth',
       signedIn: hasTokens(record),
@@ -307,7 +365,8 @@ export function createAuthProvider({
       issuer: record.issuer ?? '',
       clientId: record.clientId ?? '',
       expiresAt: record.tokens?.expiresAt ?? 0,
-      error: record.signedOut ? 'This connector has to be signed in again.' : '',
+      signedOut,
+      error: signedOut ? 'This connector has to be signed in again.' : '',
     };
   }
 
@@ -326,8 +385,10 @@ export function createAuthProvider({
    * single-use state, and the `resource` parameter in both requests.
    */
   async function signIn(item, { clientId: given = '' } = {}) {
-    const identifier = await resourceIdentifier(item, { confirm: askSecret });
+    // The sign-in server is known first: the consent of a secret address has
+    // to name the server that would get that address.
     const found = await discover(item);
+    const identifier = await resourceIdentifier(item, { confirm: askSecret, recipient: found.issuer });
     if (!sameResource(found.protectedResource.resource, identifier)) {
       throw new McpError('This sign-in server named another server.', { code: 'resource-mismatch' });
     }

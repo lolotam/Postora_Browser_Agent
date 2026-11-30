@@ -220,6 +220,20 @@ html[dir="rtl"] body { letter-spacing: 0; }
 .connector-import-row small { display: block; font-size: 11px; overflow-wrap: anywhere; }
 .connector-import-row.refused { opacity: .8; }
 .connector-import-problem { color: var(--text-2); }
+/* The sign-in with the server: the state of it, the buttons and the client
+   id. The address of a question is shown as it is, in its own direction. */
+.connector-signin { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.connector-signin .row { flex-wrap: wrap; gap: 8px; }
+.connector-confirm-address {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
 .key-saved-text { flex: 1; min-width: 0; }
 :root[data-ui-theme="classic"] {
   --bg: #ffffff; --surface: #f9f9f9; --surface-2: #f0f0f0;

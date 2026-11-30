@@ -785,9 +785,21 @@
         </div>
         <p class="muted" id="connectorAddress" dir="ltr" hidden></p>
         <p class="muted" id="connectorSignIn"></p>
-        <div class="row" id="connectorSignInRow" hidden>
-          <button type="button" id="connectorSignInBtn" disabled data-i18n="connector.signInAction"></button>
-          <small class="muted" data-i18n="connector.signInNote"></small>
+        <!-- The sign-in with the server: what it is now, the button that
+             starts it, the client id the server may ask for, and the button
+             that ends it. The button starts a sign-in only when the user
+             clicks it. -->
+        <div class="connector-signin" id="connectorSignInRow" hidden>
+          <p class="muted" id="connectorSignInState" role="status"></p>
+          <div class="row">
+            <button type="button" id="connectorSignInBtn" data-i18n="connector.signInAction"></button>
+            <button type="button" id="connectorSignOutBtn" data-i18n="connector.signOutAction" hidden></button>
+          </div>
+          <label class="field" id="connectorClientIdField">
+            <span data-i18n="connector.clientId"></span>
+            <input id="connectorClientIdInput" type="text" dir="ltr" autocomplete="off" />
+          </label>
+          <p class="muted" id="connectorClientIdNote" data-i18n="connector.clientIdNote"></p>
         </div>
         <p class="muted" id="connectorStatus"></p>
         <p class="error" id="connectorLastError" role="status" hidden></p>
@@ -978,6 +990,9 @@
           <input id="connectorHeaderValue" type="password" dir="ltr" autocomplete="off" />
         </label>
       </div>
+      <!-- The sign-in with the server is not made here: it is asked on the
+           page of the connector, after it is saved. -->
+      <p class="muted" id="connectorOauthNote" data-i18n="connector.oauthNote" hidden></p>
       <label class="check connector-confirm" id="connectorConfirmField" hidden>
         <input type="checkbox" id="connectorConfirm" />
         <span data-i18n="connector.confirmAddress"></span>
@@ -1017,6 +1032,22 @@
     <div class="row end">
       <button type="button" id="connectorRemoveCancel" data-i18n="common.cancel"></button>
       <button type="button" class="primary" id="connectorRemoveConfirm" data-i18n="connector.removeConfirm"></button>
+    </div>
+  </dialog>
+
+  <!-- The question of the worker: an address of a private network, or an
+       address the user called a secret. The address is shown as it is, so
+       the user knows what they are agreeing to, and the server that would get
+       it is named. -->
+  <dialog id="connectorConfirmDialog" class="access-warning" aria-labelledby="connectorConfirmTitle">
+    <h2 id="connectorConfirmTitle" data-i18n="connector.confirmTitle"></h2>
+    <p id="connectorConfirmText" class="muted"></p>
+    <p id="connectorConfirmReason" class="muted"></p>
+    <p id="connectorConfirmAddress" class="connector-confirm-address" dir="ltr"></p>
+    <p id="connectorConfirmRecipient" class="muted" hidden></p>
+    <div class="row end">
+      <button type="button" id="connectorConfirmDeny" data-i18n="connector.confirmDeny"></button>
+      <button type="button" class="primary" id="connectorConfirmAllow" data-i18n="connector.confirmAllow"></button>
     </div>
   </dialog>
 
