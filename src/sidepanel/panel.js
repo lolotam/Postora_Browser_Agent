@@ -3297,6 +3297,7 @@ const connectorsUi = createConnectorsUi({
   request,
   t,
   onOpenConnector: (id, opener) => settingsNav.show('connector', { from: opener }),
+  onCloseConnector: () => settingsNav.back(),
 });
 $('settingsRowConnectors').addEventListener('click', () => {
   connectorsUi.refresh();

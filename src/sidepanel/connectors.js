@@ -89,7 +89,7 @@ const ERROR_WORDS = {
  * The panel hands it the document, the way it asks the worker and the way it
  * says things; the page decides nothing about the connectors themselves.
  */
-export function createConnectorsUi({ document: doc = globalThis.document, request, t = (key) => key, onOpenConnector = () => {} } = {}) {
+export function createConnectorsUi({ document: doc = globalThis.document, request, t = (key) => key, onOpenConnector = () => {}, onCloseConnector = () => {} } = {}) {
   const $ = (id) => doc.getElementById(id);
   const ask = typeof request === 'function' ? request : async () => { throw new Error('no worker'); };
 
@@ -153,6 +153,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** The review is open: the choices wait for the button that approves. */
   let reviewing = false;
+  // The address the confirmation box was last asked about.
+  let confirmedFor = '';
 
   /** The "saved" line of every key field, so the key is never shown again. */
   const savedLines = new Map();
@@ -272,13 +274,23 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     state.opener = opener;
     state.choices = {};
     hide(el.detailError);
+    const wanted = state.current;
     try {
-      const answer = await ask('connectors-review', { id: state.current });
+      const answer = await ask('connectors-review', { id: wanted });
+      // A later click on another connector makes this answer stale: it may
+      // not draw the tools of one connector under the name of another.
+      if (state.current !== wanted) return;
       take(answer);
       renderList();
       renderDetail();
       onOpenConnector(state.current, opener);
     } catch (error) {
+      if (state.current !== wanted) return;
+      // A connector that cannot be reached still has a page: it is where the
+      // address and the key are fixed, where it is tested and removed.
+      renderList();
+      renderDetail();
+      onOpenConnector(state.current, opener);
       show(el.detailError, messageOf(error));
     }
   }
@@ -426,6 +438,13 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const current = choiceOf(tool);
     state.choices[key] = { ...current, [field]: field === 'access' ? (value ? 'read' : 'write') : value === true };
     if (reviewing) return;
+    // A list that was not approved is approved only in the review, where the
+    // user sees the whole list: one switch never approves the others.
+    const connector = state.connectors.find((one) => one.id === state.current);
+    if (!connector?.approved) {
+      openReview();
+      return;
+    }
     saveChoices();
   }
 
@@ -502,6 +521,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** Opens the dialog that adds a connector. */
   function openAdd() {
+    state.current = '';
     state.opener = el.add;
     if (el.dialogTitle) el.dialogTitle.textContent = t('connector.addTitle');
     if (el.nameInput) el.nameInput.value = '';
@@ -582,9 +602,14 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         take(answer);
       }
       closeDialog(el.dialog);
-      // The key the user typed is not in the page any more.
+      // Nothing the user typed stays in the page: not the key, and not an
+      // address that may hold a secret.
       if (el.tokenInput) el.tokenInput.value = '';
       if (el.headerValue) el.headerValue.value = '';
+      if (el.headerName) el.headerName.value = '';
+      if (el.addressInput) el.addressInput.value = '';
+      if (el.confirm) el.confirm.checked = false;
+      if (el.secretAddress) el.secretAddress.checked = false;
       renderList();
       renderDetail();
     } catch (error) {
@@ -602,6 +627,12 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   function showConfirmation() {
     const address = (el.addressInput?.value ?? '').trim();
     const needed = addressNeedsConfirmation(address);
+    // The confirmation is for the address that is typed now: another address
+    // asks again.
+    if (address !== confirmedFor) {
+      confirmedFor = address;
+      if (el.confirm) el.confirm.checked = false;
+    }
     if (el.confirmField) el.confirmField.hidden = !needed;
     if (el.confirmNote) {
       el.confirmNote.hidden = !needed;
@@ -688,7 +719,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       // that are approved now.
       await openReviewData();
     } catch (error) {
-      reviewing = false;
+      // The review stays a review: a switch changed now waits for the button.
+      reviewing = true;
       show(el.reviewError, messageOf(error));
       // The list changed: the tools are asked for again, so the user reviews
       // the list that is there now.
@@ -725,7 +757,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       state.review = null;
       state.choices = {};
       renderList();
-      renderDetail();
+      onCloseConnector();
     } catch (error) {
       await refresh();
       show(el.detailError, messageOf(error));

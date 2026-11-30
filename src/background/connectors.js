@@ -132,8 +132,9 @@ export function createConnectorService({ registry = createConnectorRegistry() } 
     if (patch.enabled !== undefined) {
       await setConnectorEnabled(wanted, patch.enabled === true, { revision: patch.revision });
       // A connector that was switched on is connected right away, so the page
-      // shows what it answers and which tools it has.
-      await registry.refreshOne(wanted, { force: false, connect: true });
+      // shows what it answers and which tools it has. One that was switched
+      // off is let go: no session stays open for it.
+      await registry.refreshOne(wanted, { force: false, connect: patch.enabled === true });
       return list();
     }
     if (patch.askEveryCall !== undefined) {

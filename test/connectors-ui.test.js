@@ -525,9 +525,24 @@ test('a list that changed is named as such in the list of the connectors', async
   assert.match(row.textContent, /The tools changed/);
 });
 
+test('one switch of a list that was not approved approves nothing', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, approved: false })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  const box = document.getElementById('connectorTools').children[0].inputs().find((one) => one.dataset.field === 'enabled');
+  box.checked = false;
+  box.dispatch('change');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-approve'), false, 'nothing was approved by one switch');
+});
+
 test('a tool of the page is switched at once, with the review id of the list', async () => {
   const worker = fakeWorker();
-  worker.state.connectors = [connector({ id: 'c_1', enabled: true })];
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, approved: true })];
   const { document, ui } = makePage(worker);
   await ui.refresh();
   await ui.openConnector('c_1');

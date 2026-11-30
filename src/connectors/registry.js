@@ -359,7 +359,10 @@ export class ConnectorRegistry {
         skipped.push({ name: modelName, reason: 'unusable-schema' });
         return;
       }
-      const choice = prefs[protocolName] ?? entry.pinned?.tools?.[protocolName] ?? null;
+      // The choices of an older list are not the choices of this one: a tool
+      // whose list changed is chosen again, and starts as a write.
+      const pinnedNow = entry.pinned?.fingerprint === entry.listFingerprint;
+      const choice = prefs[protocolName] ?? (pinnedNow ? entry.pinned?.tools?.[protocolName] : null) ?? null;
       tools.push({
         connectorId: entry.id,
         connectorNumber: entry.number,
@@ -690,7 +693,13 @@ export class ConnectorRegistry {
       throw approvalError('This tool list was already approved.', 'already-approved');
     }
     if (!entry.list.length) throw new Error('This connector has no tool list to approve.');
-    if (entry.reviewId && reviewId !== entry.reviewId) {
+    // A list that is not approved yet needs the review id of the list that was
+    // shown. A list that is approved takes a change of the choices only for
+    // the same list, which the guard below checks.
+    if (!entry.approved && (!reviewId || reviewId !== entry.reviewId)) {
+      throw listChanged('The tool list changed since it was shown; look at it again.');
+    }
+    if (entry.approved && entry.reviewId && reviewId !== entry.reviewId) {
       throw listChanged('The tool list changed since it was shown; look at it again.');
     }
     const shownFingerprint = entry.listFingerprint;
@@ -701,14 +710,10 @@ export class ConnectorRegistry {
     if (!item) throw new Error('This connector is gone.');
     const names = entry.list.map((tool) => asText(tool?.name));
     const prefs = prefsForTools(item.toolPrefs, names, entry.listFingerprint);
-    // The name the page knows a tool by: the one the model sees. A choice may
-    // come back under either name.
-    const shownNames = new Map((entry.tools ?? []).map((tool) => [tool.protocolName, tool.modelName]));
     const pinned = {};
     const toolPrefs = {};
     for (const name of names) {
-      const modelName = shownNames.get(name);
-      const choice = choiceFor(choices, name, modelName) ?? prefs[name] ?? null;
+      const choice = choiceFor(choices, name) ?? prefs[name] ?? null;
       const enabled = choice ? choice.enabled === true : true;
       const access = choice?.access === 'read' ? 'read' : 'write';
       if (name !== '__proto__') {
@@ -727,7 +732,10 @@ export class ConnectorRegistry {
         if (entry.listFingerprint !== shownFingerprint || entry.list !== shownList) {
           throw listChanged('The tool list changed since it was shown; look at it again.');
         }
-        if (entry.reviewId && entry.reviewId !== reviewId) {
+        if (!entry.approved && (!reviewId || entry.reviewId !== reviewId)) {
+          throw listChanged('The tool list changed since it was shown; look at it again.');
+        }
+        if (entry.approved && entry.reviewId && entry.reviewId !== reviewId) {
           throw listChanged('The tool list changed since it was shown; look at it again.');
         }
         if (reviewId && entry.usedReviewId === reviewId) {
@@ -851,9 +859,10 @@ function listChanged(message) {
  * written under the name the server gave it, so both are looked at. A name
  * that cannot be a key of a plain map is refused.
  */
-function choiceFor(choices, name, modelName) {
+function choiceFor(choices, name) {
   if (!choices || typeof choices !== 'object') return null;
-  for (const key of [name, modelName]) {
+  // The page keys its choices by the name the server knows, only.
+  for (const key of [name]) {
     if (typeof key !== 'string' || key === '__proto__') continue;
     const choice = Object.hasOwn(choices, key) ? choices[key] : null;
     if (choice && typeof choice === 'object') return choice;

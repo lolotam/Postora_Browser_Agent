@@ -806,3 +806,30 @@ test('a call is refused when the connector changed since the table was built', a
     await server.close();
   }
 });
+
+test('a list that is not approved needs the review id of the list that was shown', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const item = await activeConnector(server);
+    const registry = newRegistry();
+    await registry.refresh({});
+    await assert.rejects(registry.approveList(item.id, null, null), /changed since it was shown/);
+    await assert.rejects(registry.approveList(item.id, 'rv_not_the_one', null), /changed since it was shown/);
+    await registry.approveList(item.id, registry.state().connectors[0].reviewId, null);
+  } finally {
+    await server.close();
+  }
+});
+
+test('the choices of an older list are not inherited by a changed list', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const { registry, item } = await readyRegistry(server, { choices: { echo: { enabled: true, access: 'read' } } });
+    server.config.tools = server.config.tools.map((tool) => (tool.name === 'echo' ? { ...tool, description: 'Changed.' } : tool));
+    await registry.refresh({ force: true });
+    const echo = registry.state().connectors.find((one) => one.id === item.id).tools.find((tool) => tool.protocolName === 'echo');
+    assert.equal(echo.access, 'write', 'the read mark of the old list is gone');
+  } finally {
+    await server.close();
+  }
+});
