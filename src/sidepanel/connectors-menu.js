@@ -90,6 +90,8 @@ export function createConnectorsMenu({
     connectors: [],
     /** The connector the menu is asking to turn on, if any. */
     asking: '',
+    // The chat the question was asked in: the answer attaches there.
+    askingChat: '',
     /** The list has been read at least once. */
     loaded: false,
   };
@@ -120,6 +122,9 @@ export function createConnectorsMenu({
 
   /** Takes what the worker answered: the revision and the list. */
   function take(answer) {
+    // An answer older than what the menu already has is not taken: a late
+    // reply never undoes a newer broadcast.
+    if (Number.isSafeInteger(answer?.revision) && answer.revision < state.revision) return;
     if (Number.isSafeInteger(answer?.revision)) state.revision = answer.revision;
     if (Array.isArray(answer?.connectors)) state.connectors = answer.connectors;
     state.loaded = true;
@@ -288,8 +293,16 @@ export function createConnectorsMenu({
 
   /** Attaches a connector to this chat. */
   function attach(id) {
-    if (isAttached(id)) return;
-    setOf(chatId()).add(id);
+    attachTo(chatId(), id);
+  }
+
+  /** Attaches a connector to a chat; one that is gone or off is not attached. */
+  function attachTo(chat, id) {
+    const connector = state.connectors.find((one) => one.id === id);
+    if (!connector || connector.enabled !== true) return;
+    const set = setOf(chat);
+    if (set.has(id)) return;
+    set.add(id);
     render();
     renderChips();
   }
@@ -305,6 +318,7 @@ export function createConnectorsMenu({
   /** Asks whether an off connector should be turned on. */
   function askToTurnOn(connector) {
     state.asking = connector.id;
+    state.askingChat = chatId();
     if (el.ask) el.ask.hidden = false;
     if (el.askTitle) el.askTitle.textContent = t('composer.connectorAskTitle', { name: connector.name });
     if (el.askText) el.askText.textContent = t('composer.connectorAskText');
@@ -325,10 +339,13 @@ export function createConnectorsMenu({
    */
   async function turnOnAndAttach() {
     const id = state.asking;
+    const chat = state.askingChat;
     if (!id) return;
     closeAsk();
     const answer = await switchConnector(id, true);
-    if (answer) attach(id);
+    // The connector is attached to the chat the question was asked in, even if
+    // the user moved to another chat meanwhile.
+    if (answer) attachTo(chat, id);
   }
 
   // --- the switch -----------------------------------------------------------
