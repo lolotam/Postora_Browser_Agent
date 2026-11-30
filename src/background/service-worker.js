@@ -390,6 +390,19 @@ async function handleRequest(msg, sender) {
       const runner = await runnerFor(msg.sessionId);
       return runner.startLocalConnector(msg.id);
     }
+    case 'connectors-local-stop': {
+      // The stop comes from the panel too: only the user stops a program.
+      if (!isSidePanelSender(sender)) throw new Error('Stopping a local connector requires the extension panel.');
+      const runner = await runnerFor(msg.sessionId);
+      return runner.stopLocalConnector(msg.id);
+    }
+    case 'connectors-local-state': {
+      // The page reads the state of the program: what it is, and what it
+      // wrote to its error output.
+      if (!isSidePanelSender(sender)) throw new Error('Reading a local connector requires the extension panel.');
+      const runner = await runnerFor(msg.sessionId);
+      return runner.localConnectorState(msg.id);
+    }
     // @store-strip-end
     case 'overlay-stop':
       return stopFromPage(sender);

@@ -168,7 +168,14 @@ const IDS = [
   'connectorDialogSave', 'connectorNameInput', 'connectorAddressInput', 'connectorAuthType',
   'connectorTokenField', 'connectorTokenInput', 'connectorHeadersField', 'connectorHeaderName',
   'connectorHeaderValue', 'connectorSecretAddress', 'connectorTabWebsite', 'connectorTabLocal',
-  'connectorTabImport', 'connectorReviewDialog', 'connectorReviewTitle', 'connectorReviewTools',
+  'connectorTabImport', 'connectorPanelWebsite', 'connectorPanelLocal',
+  'connectorLocalPresets', 'connectorLocalFields', 'connectorLocalCustomBtn', 'connectorLocalCustom',
+  'connectorLocalCommandInput', 'connectorLocalArgsInput', 'connectorLocalCwdInput',
+  'connectorLocalVars', 'connectorLocalVarAdd', 'connectorLocalLine',
+  'connectorLocalCard', 'connectorLocalStatus', 'connectorLocalApproval', 'connectorLocalStart',
+  'connectorLocalStop', 'connectorLocalProgram', 'connectorLocalHashes', 'connectorLocalStderr',
+  'connectorLocalError',
+  'connectorReviewDialog', 'connectorReviewTitle', 'connectorReviewTools',
   'connectorReviewError', 'connectorReviewCancel', 'connectorReviewApprove', 'connectorRemoveDialog',
   'connectorRemoveText', 'connectorRemoveCancel', 'connectorRemoveConfirm',
   'connectorConfirmDialog', 'connectorConfirmText', 'connectorConfirmReason', 'connectorConfirmAddress',
@@ -214,6 +221,16 @@ function connector(over = {}) {
   };
 }
 
+/** A local connector, as the worker shows it. */
+function localConnector(over = {}) {
+  return connector({
+    kind: 'local',
+    address: '',
+    local: { command: 'node', args: [], cwd: '', envNames: [], hasEnv: false },
+    ...over,
+  });
+}
+
 /** A tool as the worker shows it. */
 function tool(over = {}) {
   return {
@@ -242,6 +259,20 @@ function fakeWorker() {
     failure: null,
     /** The question the worker asks while it signs a connector in. */
     onSignIn: null,
+    /** The state of the program of a local connector. */
+    local: {
+      id: 'c_1',
+      name: 'Files',
+      running: false,
+      status: 'not-started',
+      error: '',
+      toolCount: 0,
+      program: '',
+      programHash: '',
+      commandHash: '',
+      needsApproval: false,
+      stderr: '',
+    },
   };
   const calls = [];
 
@@ -254,14 +285,28 @@ function fakeWorker() {
     }
     if (type === 'connectors-list') return { revision: state.revision, connectors: state.connectors };
     if (type === 'connectors-add') {
-      const added = connector({ id: 'c_2', name: payload.connector?.name, address: payload.connector?.address, hasKey: Boolean(payload.connector?.token) });
+      const isLocal = payload.connector?.kind === 'local';
+      const added = connector({
+        id: 'c_2',
+        name: payload.connector?.name,
+        kind: isLocal ? 'local' : 'remote',
+        address: isLocal ? '' : payload.connector?.address,
+        hasKey: Boolean(payload.connector?.token),
+        local: isLocal ? { ...payload.connector.local, hasEnv: Object.keys(payload.connector.local?.env ?? {}).length > 0 } : null,
+      });
       state.connectors = [...state.connectors, added];
       state.revision += 1;
       return { revision: state.revision, connectors: state.connectors, id: added.id };
     }
     if (type === 'connectors-update') {
       state.connectors = state.connectors.map((one) => (one.id === payload.id
-        ? { ...one, ...(payload.patch?.enabled !== undefined ? { enabled: payload.patch.enabled } : {}), ...(payload.patch?.askEveryCall !== undefined ? { askEveryCall: payload.patch.askEveryCall } : {}), ...(payload.patch?.name ? { name: payload.patch.name } : {}) }
+        ? {
+          ...one,
+          ...(payload.patch?.enabled !== undefined ? { enabled: payload.patch.enabled } : {}),
+          ...(payload.patch?.askEveryCall !== undefined ? { askEveryCall: payload.patch.askEveryCall } : {}),
+          ...(payload.patch?.name ? { name: payload.patch.name } : {}),
+          ...(payload.patch?.local ? { local: { ...payload.patch.local, hasEnv: Object.keys(payload.patch.local.env ?? {}).length > 0 } } : {}),
+        }
         : one));
       state.revision += 1;
       return { revision: state.revision, connectors: state.connectors };
@@ -312,6 +357,15 @@ function fakeWorker() {
       state.revision += 1;
       return { revision: state.revision, connectors: state.connectors, connector: { ...found, auth } };
     }
+    if (type === 'connectors-local-state') return { ...state.local, id: payload.id };
+    if (type === 'connectors-local-start') {
+      state.local = { ...state.local, running: true, status: 'review', toolCount: 3 };
+      return { revision: state.revision, connectors: state.connectors };
+    }
+    if (type === 'connectors-local-stop') {
+      state.local = { ...state.local, running: false, status: 'not-started' };
+      return { ...state.local, id: payload.id };
+    }
     throw new Error(`Unknown request ${type}`);
   }
 
@@ -353,6 +407,7 @@ function makePage(worker = fakeWorker(), { language = 'en', connectConfirmPort =
     request: worker.request,
     t,
     connectConfirmPort,
+    getSessionId: () => 'session-1',
     onOpenConnector: (id, opener) => opened.push({ id, opener }),
   });
   return { document, ui, worker, opened };
