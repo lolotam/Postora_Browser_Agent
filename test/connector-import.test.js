@@ -640,3 +640,12 @@ test('a selection that is not a whole number selects nothing', async () => {
   const { createConnectorService } = await import('../src/background/connectors.js');
   assert.equal(typeof createConnectorService, 'function');
 });
+
+test('a credential that sits in the path makes the address a secret, and a local name never repeats an env value', () => {
+  const parsed = parseImport(fileOf({
+    acme: { url: 'https://acme.test/mcp/abcd-1234', headers: { 'X-Api-Key': 'abcd-1234' } },
+    'files-val-env-one': { command: 'npx', env: { TOKEN: 'val-env-one' } },
+  }));
+  assert.ok(parsed.entries[0].problems.includes('connector.import.secretAddress'));
+  assert.equal(JSON.stringify(parsed.entries).includes('val-env-one'), false);
+});

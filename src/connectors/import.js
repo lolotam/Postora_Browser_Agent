@@ -259,6 +259,10 @@ function buildRemote(initialLabel, raw) {
 
   // The address is a secret when a part of it looks like a key: the user has
   // to say so, the page shows the origin only, and a backup leaves it out.
+  // The credentials of the file: a name never repeats one, and an address that
+  // holds one is a secret address whatever its path looks like.
+  const secretsOfEntry = [token, ...Object.values(headers)].filter((value) => typeof value === 'string' && value.length >= 4);
+  if (!secret && secretsOfEntry.some((value) => address.pathname.includes(value))) secret = true;
   if (!secret && pathHasKey(address.pathname)) secret = true;
   if (!secret && kept.some(([, value]) => looksLikeKey(value))) secret = true;
   if (secret) problems.push('connector.import.secretAddress');
@@ -270,7 +274,6 @@ function buildRemote(initialLabel, raw) {
 
   // A name that repeats a credential would show it on the page: the name of
   // the host stands in for it.
-  const secretsOfEntry = [token, ...Object.values(headers)].filter((value) => typeof value === 'string' && value.length >= 4);
   if (secretsOfEntry.some((value) => label.includes(value))) label = fallbackName('', raw);
   const type = token ? 'bearer' : (Object.keys(headers).length ? 'headers' : 'none');
   if (token && Object.keys(headers).length) problems.push('connector.import.oneSignIn');
@@ -299,7 +302,8 @@ function buildRemote(initialLabel, raw) {
  * credential fields. The store build has no native host, so there the entry
  * is listed and not saved.
  */
-function buildLocal(label, raw) {
+function buildLocal(initialLabel, raw) {
+  let label = initialLabel;
   const problems = [];
   const command = String(raw.command ?? '').trim();
   if (!command) {
@@ -321,6 +325,8 @@ function buildLocal(label, raw) {
     else if (typeof value === 'number') env[name] = String(value);
     else problems.push('connector.import.badEnv');
   }
+  // A name never repeats a value of the environment.
+  if (Object.values(env).some((value) => value.length >= 4 && label.includes(value))) label = fallbackName('', raw);
   // A local connector runs a program on the computer of the user: it needs
   // the private build and its own approval before it runs.
   problems.push('connector.import.localApproval');
