@@ -790,3 +790,9 @@ test('a variable that changes which code runs is refused by name', () => {
   }
   assert.doesNotThrow(() => planConnector({ command: process.execPath, envNames: ['API_TOKEN'] }));
 });
+
+test('a relative path that ends in an allowed name is refused, not turned into the bare name', () => {
+  for (const command of ['./node', '..\\npx', 'bin/uvx']) {
+    assert.throws(() => resolveProgram(command), { code: 'not-allowed' });
+  }
+});

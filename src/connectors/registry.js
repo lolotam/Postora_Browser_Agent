@@ -537,7 +537,7 @@ export class ConnectorRegistry {
         // The last error of the program of a local connector. It is kept for
         // the page of the connector and never reaches the model.
         // @store-strip-start
-        stderr: entry.localTransport?.stderrText ?? '',
+        stderr: scrubConnectorText(entry.localTransport?.stderrText ?? '', entry.secrets ?? []),
         // @store-strip-end
         tools: entry.tools.map((tool) => ({
           name: tool.modelName,
@@ -823,6 +823,8 @@ export class ConnectorRegistry {
     }
     const entry = this.entries.get(connectorId);
     if (entry) {
+      // The client goes with the program: a new start builds a new one.
+      await this.closeEntry(entry);
       entry.list = [];
       entry.listFingerprint = '';
       entry.listedAt = 0;

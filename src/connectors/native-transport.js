@@ -394,7 +394,9 @@ export class NativeTransport {
     // Every message goes to the client, the answer of a call and the others.
     this.#onMessage?.(message);
     const id = message.id;
-    if (id !== undefined && id !== null) {
+    // A request of the server has an id of its own: it is never taken for the
+    // answer to a call of the client, whatever the id is.
+    if (id !== undefined && id !== null && message.method === undefined) {
       const key = String(id);
       const waiting = this.#pending.get(key);
       if (waiting) {

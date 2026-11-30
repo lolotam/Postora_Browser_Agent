@@ -149,7 +149,12 @@ export function resolveProgram(command, { env = process.env, platform = process.
     }
     return { program, kind: kindOf(program) };
   }
-  const name = path.basename(text).toLowerCase();
+  // A bare name has no folder in it: a relative path that ends in an allowed
+  // name is not the same thing, and is not turned into one.
+  if (/[\\/]/.test(text)) {
+    throw new ConnectorError(`The command "${text}" must be a bare name or an absolute path.`, { code: 'not-allowed' });
+  }
+  const name = text.toLowerCase();
   if (!ALLOWED_COMMANDS.includes(name)) {
     throw new ConnectorError(`The command "${text}" is not one of the programs a local connector may start.`, { code: 'not-allowed' });
   }
@@ -284,6 +289,7 @@ export function startConnector(plan, {
 
   let stderr = '';
   let line = '';
+  let discarding = false;
   let closed = false;
   // The program is trusted only after the file was read again once it was
   // running. The host waits for this before it says ready.
@@ -293,8 +299,21 @@ export function startConnector(plan, {
 
   child.stdout?.setEncoding('utf8');
   child.stdout?.on('data', (chunk) => {
-    line += chunk;
-    if (line.length > MAX_LINE_BYTES) line = line.slice(-MAX_LINE_BYTES);
+    // A line longer than the limit is dropped whole, up to its end: the tail
+    // of a long line is never read as a message of its own.
+    if (discarding) {
+      const end = chunk.indexOf('\n');
+      if (end < 0) return;
+      discarding = false;
+      line = chunk.slice(end + 1);
+    } else {
+      line += chunk;
+    }
+    if (line.length > MAX_LINE_BYTES && line.indexOf('\n') < 0) {
+      line = '';
+      discarding = true;
+      return;
+    }
     let index = line.indexOf('\n');
     while (index >= 0) {
       const text = line.slice(0, index).trim();
