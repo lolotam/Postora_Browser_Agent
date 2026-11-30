@@ -237,9 +237,13 @@ export class HttpTransport {
     this.#baseSecrets = [...this.#auth.secrets];
     this.#secrets = [...this.#baseSecrets];
     this.#credentialHeaders = [...this.#auth.headers];
-    // A key that travels in the query is a secret like any other.
+    // A key that travels in the query is a secret like any other, and it
+    // stays one when the credential is read again.
     for (const value of this.#url.searchParams.values()) {
-      if (value) this.#secrets.push(value);
+      if (value) {
+        this.#baseSecrets.push(value);
+        this.#secrets.push(value);
+      }
     }
   }
 
@@ -261,10 +265,13 @@ export class HttpTransport {
    */
   async credential() {
     if (!this.#auth.needsProvider) return this.#auth;
-    if (!this.#authProvider) return { headers: [], secrets: [] };
+    // A sign-in that is missing stops the request here: nothing is sent to a
+    // server that would only be asked to refuse it.
+    if (!this.#authProvider) throw new McpError('This connector needs you to sign in.', { code: 'unauthorized' });
     const result = await this.#authProvider.credential(this.#connector);
     const headers = Array.isArray(result?.headers) ? result.headers : [];
     const secrets = Array.isArray(result?.secrets) ? result.secrets : [];
+    if (!headers.length) throw new McpError('This connector needs you to sign in.', { code: 'unauthorized' });
     this.#credentialHeaders = headers;
     // The token is a secret like any other: it never shows up in a message.
     this.#secrets = [...this.#baseSecrets, ...secrets];

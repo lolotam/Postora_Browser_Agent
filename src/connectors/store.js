@@ -19,6 +19,7 @@
 import {
   cleanName,
   endpointHash,
+  secretIdentityHash,
   findByName,
   keepFirst,
   validId,
@@ -231,9 +232,16 @@ async function updateItem(id, patch, revision) {
   // one is of no use here, and the sign-in of the old one goes with it.
   const after = normalizeConnector(next);
   const destinationChanged = Boolean(after)
-    && ((await endpointHash(shown)) !== (await endpointHash(after)) || shown.auth.type !== after.auth.type);
+    && ((await endpointHash(shown)) !== (await endpointHash(after))
+      // The query is part of what a key is bound to.
+      || (await secretIdentityHash(shown)) !== (await secretIdentityHash(after))
+      || shown.auth.type !== after.auth.type);
   if (destinationChanged) {
     next.pinned = {};
+    // New credentials in the same change are the user's own and stay; only
+    // the old ones are blanked.
+  }
+  if (destinationChanged && patch.auth === undefined) {
     next.auth = {
       ...(next.auth ?? {}),
       token: '',

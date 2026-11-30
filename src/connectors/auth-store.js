@@ -55,9 +55,19 @@ export async function readAuthRecord(id) {
  * Writes the record of a connector. The generation moves on, so a result
  * that was made from an older record cannot be mistaken for the current one.
  */
-export async function writeAuthRecord(id, record) {
+export async function writeAuthRecord(id, record, { expectedGeneration = null } = {}) {
   return enqueue(id, async () => {
     const current = await readAuthRecord(id);
+    // A result made from an older record is refused: a sign-out, a removal or
+    // another sign-in that came first wins.
+    if (expectedGeneration !== null) {
+      const now = Number.isSafeInteger(current?.generation) ? current.generation : 0;
+      if (now !== expectedGeneration) {
+        const error = new Error('The sign-in changed while it was being made, so the result was dropped.');
+        error.code = 'generation-changed';
+        throw error;
+      }
+    }
     const next = {
       ...record,
       version: CONNECTOR_AUTH_VERSION,

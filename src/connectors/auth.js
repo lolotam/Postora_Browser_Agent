@@ -47,6 +47,7 @@ import {
   buildAuthorizationUrl,
   parseAuthorizationCallback,
   REDIRECT_PATH,
+  checkDiscoveredAddress,
 } from './oauth.js';
 
 /** How long before the end of its life a token is refreshed. */
@@ -129,6 +130,17 @@ async function bindingOf(item) {
  * browser (the window the user signs in in, the address the user confirms)
  * is given to it, so a test can answer for them.
  */
+let shared = null;
+
+/**
+ * The one provider of the worker. Its sign-in attempts and its refresh queue
+ * live in memory, so every part of the worker has to use the same one.
+ */
+export function sharedAuthProvider() {
+  shared ??= createAuthProvider();
+  return shared;
+}
+
 export function createAuthProvider({
   fetch: fetchImpl = globalThis.fetch,
   now = () => Date.now(),
@@ -264,7 +276,7 @@ export function createAuthProvider({
         // A sign-out or a removal happened while the refresh was running.
         return { headers: [], secrets: [], signedIn: false, error: 'This sign-in was ended while it was refreshed.' };
       }
-      const next = await writeAuthRecord(item.id, { ...record, tokens, signedOut: false });
+      const next = await writeAuthRecord(item.id, { ...record, tokens, signedOut: false }, { expectedGeneration: Number.isSafeInteger(record?.generation) ? record.generation : 0 });
       return { headers: bearerHeaders(next), secrets: secretsOfRecord(next), signedIn: true };
     } catch (error) {
       // A refresh that fails does not try again: the connector asks to sign
@@ -343,6 +355,8 @@ export function createAuthProvider({
         confirm: ask,
       });
     }
+    // The page of the sign-in is a discovered address too.
+    await checkDiscoveredAddress(server.authorization_endpoint, { confirm: ask, reason: 'the page of the sign-in' });
     const verifier = randomText(32);
     const challenge = await pkceChallenge(verifier);
     const state = randomText(16);
@@ -356,7 +370,15 @@ export function createAuthProvider({
       scope,
       resource: identifier.value,
     });
-    // The attempt lives in memory only and is used once.
+    // The attempt lives in memory only and is used once. A second sign-in of
+    // the same connector waits for the first to end.
+    if (pending.has(item.id)) {
+      throw new McpError('A sign-in of this connector is already open.', { code: 'sign-in-running' });
+    }
+    // The generation the result may be stored at: anything that ends or
+    // replaces the sign-in meanwhile makes the result void.
+    const startGeneration = Number.isSafeInteger((await readAuthRecord(item.id))?.generation)
+      ? (await readAuthRecord(item.id)).generation : 0;
     pending.set(item.id, { state, verifier, redirectUri: target });
     try {
       const callback = await runFlow(url);
@@ -365,7 +387,7 @@ export function createAuthProvider({
       if (!attempt) {
         throw new McpError('The sign-in is not running any more, so it was cancelled.', { code: 'no-attempt' });
       }
-      const { code } = parseAuthorizationCallback(callback, { expectedState: attempt.state, redirectUri: attempt.redirectUri });
+      const { code } = parseAuthorizationCallback(callback, { expectedState: attempt.state, redirectUri: attempt.redirectUri, expectedIssuer: found.issuer });
       const tokens = await exchangeCode({
         tokenEndpoint: server.token_endpoint,
         code,
@@ -391,7 +413,7 @@ export function createAuthProvider({
         tokens,
         signedOut: false,
         version: CONNECTOR_AUTH_VERSION,
-      });
+      }, { expectedGeneration: startGeneration });
       return {
         signedIn: true,
         issuer: record.issuer,

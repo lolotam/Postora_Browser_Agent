@@ -45,6 +45,12 @@ export const CLIENT_NAME = 'Postora Browser Agent';
 /** The path of the address the authorization server sends the user back to. */
 export const REDIRECT_PATH = 'mcp/callback';
 
+/** The error codes of RFC 6749 the token endpoint may name. */
+const TOKEN_ERRORS = new Set([
+  'invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client',
+  'unsupported_grant_type', 'invalid_scope', 'access_denied', 'server_error', 'temporarily_unavailable',
+]);
+
 /** How many redirects of a discovery request are followed. */
 const MAX_REDIRECTS = 3;
 
@@ -76,7 +82,8 @@ export function canonicalUri(value) {
  * user guide says so.
  */
 export function privateAddressKind(hostname) {
-  const host = String(hostname ?? '').toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+  // A trailing dot names the same host: "localhost." is "localhost".
+  const host = String(hostname ?? '').toLowerCase().replace(/^\[/, '').replace(/\]$/, '').replace(/\.+$/, '');
   if (!host) return '';
   if (host === 'localhost' || host.endsWith('.localhost')) return 'loopback';
   if (host === '::1' || host === '::') return 'loopback';
@@ -86,6 +93,9 @@ export function privateAddressKind(hostname) {
   if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan') || host.endsWith('.home.arpa')) {
     return 'local-name';
   }
+  // An IPv6 literal that is not one of the private ranges above is a public
+  // address, not a name of one part.
+  if (host.includes(':')) return '';
   // A name of one part is a name of a network of the office, never of a
   // server of the internet.
   if (!host.includes('.')) return 'single-label';
@@ -161,7 +171,9 @@ export async function checkDiscoveredAddress(raw, { confirm = null, reason = '' 
     throw new McpError('This address must use https.', { code: 'invalid-url' });
   }
   const kind = privateAddressKind(url.hostname);
-  if (url.protocol === 'http:' && !kind) {
+  // Plain http is for the computer itself only: a private network approval
+  // is not an approval to send codes and tokens in the clear.
+  if (url.protocol === 'http:' && kind !== 'loopback') {
     throw new McpError('This address must use https.', { code: 'invalid-url' });
   }
   if (kind) {
@@ -249,8 +261,8 @@ async function request(url, { fetch: fetchImpl, method = 'GET', headers = {}, bo
       } catch {
         return { response, text: '' };
       }
-      if (target.origin !== current.origin) {
-        throw new McpError('This address asked for a redirect to another site, which is not followed.', { code: 'redirect' });
+      if (method !== 'GET' || target.origin !== current.origin) {
+        throw new McpError('This address asked for a redirect, which is only followed for a plain read of the same site.', { code: 'redirect' });
       }
       if (hop === MAX_REDIRECTS) {
         throw new McpError('This address asked for too many redirects.', { code: 'redirect' });
@@ -310,6 +322,8 @@ function asJson(text) {
  */
 export async function discoverProtectedResource({ resource, fetch: fetchImpl, confirm = null, signal = null }) {
   const wanted = [];
+  // The address of the server is checked before it is asked anything.
+  await checkDiscoveredAddress(resource, { confirm, reason: 'the server of the connector' });
   const challenged = await challengeResource({ resource, fetch: fetchImpl, signal });
   if (challenged.url) wanted.push(challenged.url);
   else wanted.push(...wellKnownResourceUrls(resource));
@@ -383,11 +397,10 @@ export async function discoverAuthorizationServer({ issuer, fetch: fetchImpl, co
   throw new McpError('This sign-in server did not say where it is.', { code: 'no-metadata' });
 }
 
-/** True when two issuers are the same, a trailing slash apart at most. */
+/** True when two issuers are the same string: RFC 8414 asks for an exact match. */
 export function sameIssuer(left, right) {
-  const one = String(left ?? '').replace(/\/+$/, '');
-  const two = String(right ?? '').replace(/\/+$/, '');
-  return Boolean(one) && one === two;
+  const one = String(left ?? '');
+  return Boolean(one) && one === String(right ?? '');
 }
 
 /**
@@ -444,7 +457,7 @@ export function buildAuthorizationUrl({ endpoint, clientId, redirectUri, codeCha
  * has to be the one of this attempt, and the answer has to come back to the
  * address that was given to the server.
  */
-export function parseAuthorizationCallback(raw, { expectedState = '', redirectUri = '' } = {}) {
+export function parseAuthorizationCallback(raw, { expectedState = '', redirectUri = '', expectedIssuer = '' } = {}) {
   let url;
   try {
     url = new URL(String(raw ?? ''));
@@ -461,6 +474,11 @@ export function parseAuthorizationCallback(raw, { expectedState = '', redirectUr
     if (expected && (url.origin !== expected.origin || url.pathname !== expected.pathname)) {
       throw new McpError('The sign-in came back to another address.', { code: 'bad-callback' });
     }
+  }
+  // A server that says who it is (RFC 9207) has to say the one we asked.
+  const named = url.searchParams.get('iss');
+  if (expectedIssuer && named !== null && named !== expectedIssuer) {
+    throw new McpError('The sign-in came back from another sign-in server, so it was refused.', { code: 'bad-callback' });
   }
   const error = url.searchParams.get('error');
   if (error) {
@@ -522,7 +540,9 @@ export async function refreshAccessToken({ tokenEndpoint, refreshToken, clientId
     client_id: String(clientId ?? ''),
     resource: String(resource ?? ''),
   });
-  return tokensFrom(await postForm(url, body, { fetch: fetchImpl }), { now });
+  // A server may answer a refresh without a new refresh token: the old one
+  // stays valid then.
+  return tokensFrom(await postForm(url, body, { fetch: fetchImpl }), { now, previous: { refresh: String(refreshToken ?? '') } });
 }
 
 /**
@@ -540,7 +560,10 @@ async function postForm(url, body, { fetch: fetchImpl }) {
   });
   const document = asJson(text);
   if (!response || response.status < 200 || response.status >= 300) {
-    const code = typeof document?.error === 'string' ? document.error : '';
+    // Only an error code the standard names is repeated: the text of the
+    // server is untrusted and may echo what was sent to it.
+    const named = typeof document?.error === 'string' ? document.error : '';
+    const code = TOKEN_ERRORS.has(named) ? named : '';
     throw new McpError(
       code ? `The sign-in server refused the request (${code}).` : 'The sign-in server refused the request.',
       { code: code || 'token-refused', status: response?.status ?? 0 },

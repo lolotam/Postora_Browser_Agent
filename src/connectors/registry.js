@@ -610,7 +610,10 @@ export class ConnectorRegistry {
     const secrets = await this.secretsFor(item);
     try {
       const result = await entry.client.callTool(toolName, args ?? {}, { signal });
-      return { result, secrets };
+      // The call may have refreshed the token: the secrets are read once more
+      // so the new token is taken out of the answer too.
+      const after = await this.secretsFor(item);
+      return { result, secrets: [...new Set([...secrets, ...after])] };
     } catch (error) {
       // The text of the error is scrubbed as well: a server may put the key of
       // the connector into the message it refuses a call with.

@@ -479,3 +479,32 @@ test('a private address written as a mapped IPv6 in hexadecimal is still private
   assert.notEqual(privateAddressKind(new URL('https://[::ffff:10.0.0.5]/').hostname), '');
   assert.equal(privateAddressKind('example.com'), '');
 });
+
+test('a trailing dot does not hide a private name, and a public IPv6 is public', async () => {
+  const { privateAddressKind, checkDiscoveredAddress } = await import('../src/connectors/oauth.js');
+  assert.notEqual(privateAddressKind('localhost.'), '');
+  assert.notEqual(privateAddressKind('printer.local.'), '');
+  assert.equal(privateAddressKind(new URL('https://[2606:4700:4700::1111]/').hostname), '');
+  // An approved private network is still not an approval for plain http.
+  await assert.rejects(checkDiscoveredAddress('http://192.168.1.5/token', { confirm: async () => true }), { code: 'invalid-url' });
+  await assert.doesNotReject(checkDiscoveredAddress('http://127.0.0.1/token', { confirm: async () => true }));
+});
+
+test('the callback of another issuer is refused', async () => {
+  const { parseAuthorizationCallback } = await import('../src/connectors/oauth.js');
+  const url = 'https://ext.example/mcp/callback?code=abc&state=s1&iss=https%3A%2F%2Fevil.example';
+  assert.throws(
+    () => parseAuthorizationCallback(url, { expectedState: 's1', redirectUri: 'https://ext.example/mcp/callback', expectedIssuer: 'https://good.example' }),
+    { code: 'bad-callback' },
+  );
+});
+
+test('an exchange or a refresh result older than the sign-in is dropped', async () => {
+  const { writeAuthRecord, deleteAuthRecord } = await import('../src/connectors/auth-store.js');
+  await writeAuthRecord('c_gen000000001', { connectorId: 'c_gen000000001' });
+  await deleteAuthRecord('c_gen000000001');
+  await assert.rejects(
+    writeAuthRecord('c_gen000000001', { connectorId: 'c_gen000000001' }, { expectedGeneration: 1 }),
+    { code: 'generation-changed' },
+  );
+});
