@@ -78,6 +78,7 @@ export const UPDATE_ERROR_CODES = Object.freeze({
   'target-checkout': 'The extension folder is a checkout of the sources.',
   'target-invalid': 'The extension folder is not usable.',
   'install-failed': 'The update failed.',
+  'rollback-failed': 'The update failed and the old files could not all be put back.',
 });
 
 /** The parts of a strict version, or null when the text is not one. */
@@ -364,14 +365,17 @@ function clearEntries(directory) {
  * moved are still in the target, and they are left alone: a rollback must not
  * delete a file it never took.
  */
-function restore(target, backup, moved) {
+function restore(target, backup, moved, move = moveEntry) {
+  const failed = [];
   for (const name of moved) {
     try {
-      moveEntry(path.join(backup, name), path.join(target, name));
+      move(path.join(backup, name), path.join(target, name));
     } catch {
       // The backup keeps what could not be put back.
+      failed.push(name);
     }
   }
+  return failed;
 }
 
 /**
@@ -397,7 +401,7 @@ export function swapExtension({ target, staging, backup, copy = copyTree, move =
       moved.push(name);
     }
   } catch (error) {
-    restore(target, backup, moved);
+    if (restore(target, backup, moved, move).length) throw fail('rollback-failed', 'The old files could not be put back.');
     throw fail('install-failed', 'The old files could not be moved aside.');
   }
   try {
@@ -406,7 +410,7 @@ export function swapExtension({ target, staging, backup, copy = copyTree, move =
     // The copy put some new files in the folder: they go, and the old ones
     // come back.
     clearEntries(target);
-    restore(target, backup, moved);
+    if (restore(target, backup, moved, move).length) throw fail('rollback-failed', 'The old files could not be put back.');
     throw fail('install-failed', 'The new files could not be put in place.');
   }
   return moved;
@@ -670,10 +674,15 @@ export async function installUpdate({
         // they were. The swap itself rolls back its own failures, so this is
         // only for a failure after it.
         clearEntries(target);
-        restore(target, backup, moved);
+        let rolledBack = restore(target, backup, moved).length === 0;
         // The host is put back only from a backup that is complete: before
         // that, nothing of the host was changed.
-        if (hostBacked) restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
+        if (hostBacked) {
+          const host = restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
+          if (host.failed.length) rolledBack = false;
+        }
+        // A rollback that did not work is not "the old version is still in place".
+        if (!rolledBack) throw fail('rollback-failed', 'The old files could not be put back.');
       }
       // The backups stay where they are: a rollback that did not work is
       // read by hand (see the recovery in the guide).

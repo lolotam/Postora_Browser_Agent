@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -645,7 +645,9 @@ test('a lock of a host that died is taken over by one host only', () => {
   const directory = temporary('postora-lock-');
   try {
     const lockPath = path.join(directory, 'update.lock');
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: 0, token: 'b'.repeat(12) }));
+    // A process that has ended: its id is not a running host.
+    const gone = spawnSync(process.execPath, ['-e', '']).pid;
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: gone, at: 0, token: 'b'.repeat(12) }));
     const old = Date.now() - 11 * 60 * 1000;
     fs.utimesSync(lockPath, new Date(old), new Date(old));
 
@@ -1003,4 +1005,28 @@ test('a file of the archive may not be the folder of another file, in any order'
     { name: 'a', data: 'y' },
   ]);
   assert.throws(() => readEntries(archive), (error) => error.code === 'zip-unsafe');
+});
+
+test('a rollback that could not put the old files back is not reported as a plain failure', () => {
+  const directory = temporary('postora-rollback-failed-');
+  try {
+    const target = path.join(directory, 'extension');
+    const staging = path.join(directory, 'staging');
+    const backup = path.join(directory, 'backup');
+    fs.mkdirSync(target, { recursive: true });
+    fs.mkdirSync(staging, { recursive: true });
+    fs.writeFileSync(path.join(target, 'manifest.json'), 'old');
+    fs.writeFileSync(path.join(staging, 'manifest.json'), 'new');
+    const copy = () => { throw new Error('the disk is full'); };
+    // Putting a file back fails too: the move that restores it throws.
+    let calls = 0;
+    const move = (from, to) => {
+      calls += 1;
+      if (calls > 1) throw new Error('locked');
+      fs.renameSync(from, to);
+    };
+    assert.throws(() => swapExtension({ target, staging, backup, copy, move }), (error) => error.code === 'rollback-failed');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

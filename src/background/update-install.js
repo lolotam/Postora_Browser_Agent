@@ -43,11 +43,17 @@ function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtim
     let installing = false;
     // A host that is connected and never answers must not hold the gate of the
     // tasks for ever: the request ends after a deadline.
-    const deadline = setTimeout(() => {
-      const failure = new Error('The native host did not answer in time.');
-      failure.code = 'install-failed';
-      finish(failure);
-    }, UPDATE_DEADLINE_MS);
+    let stage = '';
+    const arm = () => {
+      clearTimeout(deadline);
+      return setTimeout(() => {
+        const failure = new Error('The native host did not answer in time.');
+        failure.code = 'install-failed';
+        finish(failure);
+      }, UPDATE_DEADLINE_MS);
+    };
+    let deadline = null;
+    deadline = arm();
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
@@ -58,7 +64,12 @@ function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtim
     };
     port.onMessage.addListener((reply) => {
       if (reply?.type === 'progress') {
-        if (UPDATE_STAGES.includes(reply.stage)) onProgress?.(reply.stage);
+        if (UPDATE_STAGES.includes(reply.stage)) {
+          onProgress?.(reply.stage);
+          stage = reply.stage;
+          // Every stage of the host is a sign of life: the timer starts again.
+          if (!installing) deadline = arm();
+        }
         // From the moment the host puts the files in place the request is not
         // given up on a timer: ending it then would open the gate of the tasks
         // in the middle of the swap. The host ending the connection still ends it.
@@ -84,7 +95,10 @@ function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtim
       // A host that goes away while it installs is not a host that was never
       // there: the files may be half replaced, and the user is told to look.
       const failure = new Error('The native host closed the connection.');
-      failure.code = installing ? 'install-interrupted' : 'host-missing';
+      // Before any stage the host was never reached; after a stage but before
+      // the files move, nothing was changed; after that the files may be half
+      // replaced.
+      failure.code = installing ? 'install-interrupted' : (stage ? 'install-failed' : 'host-missing');
       finish(failure);
     });
     try {
