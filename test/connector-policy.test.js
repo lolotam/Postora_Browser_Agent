@@ -706,3 +706,30 @@ test('a connector_call card names the connector from its own arguments when none
   assert.equal(detail.connectorName, 'Acme');
   assert.equal(detail.tool, 'search');
 });
+
+test('Claude permission modes: needs-approval auto-runs in Full access while always-ask still asks', async () => {
+  let permission = 'needs-approval';
+  const lookup = () => ({ access: 'write', permission, pinned: true, userMarked: false, askEveryCall: false });
+  const { authority, asked } = authorityFor({ connectorLookup: lookup });
+  const op = { action: 'mcp__acme_1a2b__create', args: { name: 'doc' }, connector: CONNECTOR };
+
+  // In Ask first, needs-approval prompts the user.
+  const first = authority.authorize(op);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(asked.length, 1);
+  allow(asked[0], authority);
+  assert.ok((await first).permit);
+
+  // Switch to Full access: needs-approval runs without a card, while always-ask still prompts.
+  authority.setMode(FULL_ACCESS, { trusted: true, acknowledged: true, expectedRevision: authority.revision });
+  const auto = await authority.authorize(op);
+  assert.ok(auto.permit);
+  assert.equal(asked.length, 1, 'needs-approval does not prompt in Full access');
+
+  permission = 'always-ask';
+  const pinnedAsk = authority.authorize(op);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(asked.length, 2, 'always-ask still prompts in Full access');
+  authority.cancelPending('test');
+  assert.equal((await pinnedAsk).permit, null);
+});

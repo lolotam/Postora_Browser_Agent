@@ -451,7 +451,7 @@ export class SessionRunner {
   /** `early` holds what the panel sent before this session finished loading. */
   attach(port, early = []) {
     try {
-      port.postMessage({ type: 'replay', events: this.transcriptForReplay(), running: this.running, resumable: Boolean(this.continuation), question: this.pendingQuestion?.question ?? null, pending: this.inbox, access: this.access.state(), ...this.profileAccessField(), permissions: this.currentPermissions(), project: this.project });
+      port.postMessage({ type: 'replay', events: this.transcriptForReplay(), running: this.running, resumable: Boolean(this.continuation), question: this.pendingQuestion?.question ?? null, questionOptions: this.pendingQuestion?.options ?? [], pending: this.inbox, access: this.access.state(), ...this.profileAccessField(), permissions: this.currentPermissions(), project: this.project });
     } catch {
       // The panel closed or moved on while this session loaded. Keeping its closed
       // port would make every later emit throw before reaching the next panel.
@@ -1293,7 +1293,7 @@ export class SessionRunner {
       this.browser.overlay.begin({ enabled: settings.showCursor, uiLanguage: settings.uiLanguage });
       this.browser.tabId = null; // each task starts on the tab the user is looking at
       const tab = await this.browser.startOn(tabId);
-      const execute = createToolExecutor(this.browser, { askUser: (q) => this.askUser(q, abort.signal), signal: abort.signal, notebook: this.notebook, onNotebookChange: () => this.scheduleSave(), allowed: () => this.allowedToolNames(settings), access: this.access, getProject: () => this.project, connectors: this.connectors });
+      const execute = createToolExecutor(this.browser, { askUser: (q, opts) => this.askUser(q, abort.signal, opts), signal: abort.signal, notebook: this.notebook, onNotebookChange: () => this.scheduleSave(), allowed: () => this.allowedToolNames(settings), access: this.access, getProject: () => this.project, connectors: this.connectors });
       let untrustedContext = '';
       // @store-strip-start
       if (this.project) {
@@ -1505,7 +1505,10 @@ export class SessionRunner {
     for (const port of [...this.ports]) this.detachPort(port);
   }
 
-  askUser(question, signal) {
+  askUser(question, signal, options = []) {
+    const cleanOptions = Array.isArray(options)
+      ? options.map((one) => String(one ?? '').trim()).filter(Boolean).slice(0, 6)
+      : [];
     return new Promise((resolve, reject) => {
       let settled = false;
       const finish = (fn) => {
@@ -1536,8 +1539,8 @@ export class SessionRunner {
           reject(new Error('Timed out waiting for the user’s answer.'));
         });
       }, timeoutMs);
-      this.pendingQuestion = { question, resolve: onResolve };
-      this.emit({ type: 'ask', question });
+      this.pendingQuestion = { question, options: cleanOptions, resolve: onResolve };
+      this.emit({ type: 'ask', question, options: cleanOptions });
       signal?.addEventListener?.('abort', onAbort, { once: true });
     });
   }

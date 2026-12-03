@@ -771,26 +771,74 @@
     <div class="settings-page" id="page-connectors" hidden>
       <h2 tabindex="-1" data-i18n="head.connectors"></h2>
       <p class="section-desc muted" data-i18n="sec.connectorsDesc"></p>
+      <div class="connectors-bm-tabs" role="tablist">
+        <button type="button" role="tab" id="connectorsTabConnected" class="connectors-bm-tab green active" aria-selected="true">
+          <span class="bm-dot green" aria-hidden="true"></span>
+          <span data-i18n="connector.tabConnected"></span>
+          <span class="bm-count" id="connectorsConnectedCount">0</span>
+        </button>
+        <button type="button" role="tab" id="connectorsTabUnconnected" class="connectors-bm-tab red" aria-selected="false">
+          <span class="bm-dot red" aria-hidden="true"></span>
+          <span data-i18n="connector.tabUnconnected"></span>
+          <span class="bm-count" id="connectorsUnconnectedCount">0</span>
+        </button>
+      </div>
       <div class="row connectors-actions">
         <button type="button" class="primary" id="connectorsAdd" data-i18n="connector.add"></button>
         <button type="button" id="connectorsImport" data-i18n="connector.importAction"></button>
       </div>
-      <div id="connectorsList" class="connector-list"></div>
-      <p class="muted" id="connectorsEmpty" hidden data-i18n="connector.empty"></p>
+      <div id="connectorsConnectedPanel" role="tabpanel" aria-labelledby="connectorsTabConnected">
+        <div id="connectorsList" class="connector-list connector-grid-3"></div>
+        <p class="muted" id="connectorsEmpty" hidden data-i18n="connector.empty"></p>
+      </div>
+      <div id="connectorsUnconnectedPanel" role="tabpanel" aria-labelledby="connectorsTabUnconnected" hidden>
+        <div id="connectorsUnconnectedList" class="connector-list connector-grid-3"></div>
+      </div>
       <p class="error" id="connectorsError" role="status" hidden></p>
     </div>
 
-    <!-- The page of one connector: its name, its address, its sign-in, the
-         list of its tools and what the last test found. -->
+    <!-- The page of one connector: Claude-style Overview + Permissions tabs,
+         name/email editing, Disconnect, and the tool permissions list. -->
     <div class="settings-page" id="page-connector" hidden>
-      <h2 tabindex="-1" data-i18n="head.connector"></h2>
-      <div class="card">
-        <div class="row between">
-          <strong id="connectorName"></strong>
+      <h2 tabindex="-1" class="sr-only" data-i18n="head.connector"></h2>
+      <div class="connector-detail-header">
+        <div class="connector-detail-identity">
+          <div class="connector-detail-logo" id="connectorLogo" aria-hidden="true"></div>
+          <div class="connector-detail-titles">
+            <div class="connector-detail-name-row">
+              <strong id="connectorName"></strong>
+              <button type="button" class="ghost icon connector-inline-edit" id="connectorNameEditBtn" data-i18n-title="connector.renameAction">✎</button>
+            </div>
+            <small class="muted" id="connectorEmailSub" dir="ltr" hidden></small>
+          </div>
+        </div>
+        <div class="connector-detail-actions">
+          <span class="connector-added-pill" id="connectorConnectedBadge" data-i18n="connector.connectedBadge" hidden></span>
+          <button type="button" class="connector-disconnect-btn" id="connectorDisconnect" data-i18n="connector.disconnect" hidden></button>
           <label class="check switch"><input type="checkbox" id="connectorEnabled" role="switch" data-i18n-title="connector.active" /></label>
         </div>
-        <p class="muted" id="connectorAddress" dir="ltr" hidden></p>
-        <p class="muted" id="connectorSignIn"></p>
+      </div>
+      <div class="card connector-inline-editor" id="connectorInlineEditor" hidden>
+        <div class="fields">
+          <label class="field">
+            <span data-i18n="connector.name"></span>
+            <input id="connectorInlineNameInput" type="text" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span data-i18n="connector.accountEmail"></span>
+            <input id="connectorInlineEmailInput" type="text" dir="ltr" autocomplete="off" data-i18n-placeholder="connector.accountEmailHint" />
+          </label>
+          <div class="row end">
+            <button type="button" id="connectorInlineCancel" data-i18n="common.cancel"></button>
+            <button type="button" class="primary" id="connectorInlineSave" data-i18n="common.save"></button>
+          </div>
+        </div>
+      </div>
+      <div class="connector-u-tabs" role="tablist">
+        <button type="button" role="tab" class="connector-u-tab" id="connectorSubtabOverview" aria-selected="false" data-i18n="connector.subtabOverview"></button>
+        <button type="button" role="tab" class="connector-u-tab active" id="connectorSubtabPermissions" aria-selected="true" data-i18n="connector.subtabPermissions"></button>
+      </div>
+      <div class="card">
         <!-- The sign-in with the server: what it is now, the button that
              starts it, the client id the server may ask for, and the button
              that ends it. The button starts a sign-in only when the user
@@ -809,26 +857,81 @@
         </div>
         <p class="muted" id="connectorStatus"></p>
         <p class="error" id="connectorLastError" role="status" hidden></p>
-        <div class="row">
+        <div class="row connector-detail-toolbar">
           <button type="button" id="connectorTest" data-i18n="connector.test"></button>
           <button type="button" id="connectorEdit" data-i18n="connector.edit"></button>
           <button type="button" id="connectorRemove" data-i18n="connector.remove"></button>
         </div>
         <p class="error" id="connectorError" role="status" hidden></p>
       </div>
-      <div class="card">
-        <label class="switch-row">
-          <span class="grow"><strong data-i18n="connector.askEveryCall"></strong><small class="muted" data-i18n="connector.askEveryCallDesc"></small></span>
-          <input type="checkbox" id="connectorAskEveryCall" role="switch" />
-        </label>
-      </div>
-      <div class="card">
-        <div class="row between">
-          <strong data-i18n="connector.tools"></strong>
-          <button type="button" id="connectorReview" data-i18n="connector.review"></button>
+      <div id="connectorOverviewPanel" hidden>
+        <div class="card connector-overview-card">
+          <div class="connector-overview-row">
+            <span class="connector-overview-label" data-i18n="connector.overviewUrl"></span>
+            <div class="connector-overview-val row">
+              <span id="connectorAddress" dir="ltr" hidden></span>
+              <button type="button" class="ghost sm" id="connectorCopyUrl" data-i18n="connector.copyUrl" hidden></button>
+            </div>
+          </div>
+          <div class="connector-overview-row">
+            <span class="connector-overview-label" data-i18n="connector.accountEmail"></span>
+            <span class="connector-overview-val" id="connectorOverviewEmail" dir="ltr"></span>
+          </div>
+          <div class="connector-overview-row">
+            <span class="connector-overview-label" data-i18n="connector.overviewReadTools"></span>
+            <span class="connector-overview-val muted" id="connectorOverviewRead" dir="ltr"></span>
+          </div>
+          <div class="connector-overview-row">
+            <span class="connector-overview-label" data-i18n="connector.overviewWriteTools"></span>
+            <span class="connector-overview-val muted" id="connectorOverviewWrite" dir="ltr"></span>
+          </div>
+          <button type="button" class="ghost connector-show-all-btn" id="connectorShowAllToolsBtn" data-i18n="connector.overviewShowAll"></button>
         </div>
-        <div id="connectorTools" class="connector-tools"></div>
-        <p class="muted" id="connectorToolsNote"></p>
+        <div class="connector-overview-meta">
+          <div>
+            <span class="connector-overview-label" data-i18n="connector.overviewFrom"></span>
+            <span class="connector-meta-pill" id="connectorOverviewFrom"></span>
+          </div>
+          <div>
+            <span class="connector-overview-label" data-i18n="connector.overviewSafety"></span>
+            <span class="muted" id="connectorOverviewSafety"></span>
+          </div>
+          <div>
+            <span class="connector-overview-label" data-i18n="connector.overviewAuth"></span>
+            <span class="muted" id="connectorSignIn"></span>
+          </div>
+        </div>
+      </div>
+      <div id="connectorPermissionsPanel">
+        <p class="muted connector-perm-explain" data-i18n="connector.permExplain"></p>
+        <div class="card">
+          <label class="switch-row">
+            <span class="grow"><strong data-i18n="connector.askEveryCall"></strong><small class="muted" data-i18n="connector.askEveryCallDesc"></small></span>
+            <input type="checkbox" id="connectorAskEveryCall" role="switch" />
+          </label>
+        </div>
+        <div class="card">
+          <div class="row between connector-tools-head">
+            <strong data-i18n="connector.tools"></strong>
+            <button type="button" id="connectorReview" data-i18n="connector.review"></button>
+          </div>
+          <div class="connector-perm-groups" id="connectorPermGroups" hidden>
+            <div class="connector-group-bar" id="connectorReadGroupBar" hidden>
+              <button type="button" class="ghost connector-group-toggle" id="connectorReadGroupToggle" aria-expanded="true">
+                <span data-i18n="connector.groupReadOnly"></span> (<span id="connectorReadGroupCount">0</span>) ▾
+              </button>
+              <select class="connector-perm-select" id="connectorBulkRead" aria-label="Read-only tools permission"></select>
+            </div>
+            <div class="connector-group-bar" id="connectorWriteGroupBar" hidden>
+              <button type="button" class="ghost connector-group-toggle" id="connectorWriteGroupToggle" aria-expanded="true">
+                <span data-i18n="connector.groupWriteDelete"></span> (<span id="connectorWriteGroupCount">0</span>) ▾
+              </button>
+              <select class="connector-perm-select" id="connectorBulkWrite" aria-label="Write/delete tools permission"></select>
+            </div>
+          </div>
+          <div id="connectorTools" class="connector-tools"></div>
+          <p class="muted" id="connectorToolsNote"></p>
+        </div>
       </div>
       <!-- @store-strip-start -->
       <!-- A local connector: the program it runs, the button that starts it,
@@ -1016,6 +1119,10 @@
         <input id="connectorAddressInput" type="url" dir="ltr" autocomplete="off" />
       </label>
       <label class="field">
+        <span data-i18n="connector.accountEmail"></span>
+        <input id="connectorEmailInput" type="text" dir="ltr" autocomplete="off" data-i18n-placeholder="connector.accountEmailHint" />
+      </label>
+      <label class="field">
         <span data-i18n="connector.signIn"></span>
         <select id="connectorAuthType">
           <option value="none" data-i18n="connector.authNone"></option>
@@ -1024,10 +1131,13 @@
           <option value="oauth" data-i18n="connector.authOauth"></option>
         </select>
       </label>
-      <label class="field" id="connectorTokenField" hidden>
-        <span data-i18n="connector.token"></span>
+      <div class="field" id="connectorTokenField" hidden>
+        <div class="row between">
+          <span data-i18n="connector.token"></span>
+          <a id="connectorGetKeyLink" target="_blank" rel="noopener noreferrer" data-i18n="connector.getApiKey" hidden></a>
+        </div>
         <input id="connectorTokenInput" type="password" dir="ltr" autocomplete="off" />
-      </label>
+      </div>
       <div class="fields" id="connectorHeadersField" hidden>
         <p class="muted" data-i18n="connector.headersHint"></p>
         <label class="field">
@@ -1090,6 +1200,7 @@
     <p class="error" id="connectorDialogError" role="status" hidden></p>
     <div class="row end">
       <button type="button" id="connectorDialogCancel" data-i18n="common.cancel"></button>
+      <button type="button" class="primary" id="connectorDialogSignIn" data-i18n="connector.saveAndSignIn" hidden></button>
       <button type="button" class="primary" id="connectorDialogSave" data-i18n="common.save"></button>
     </div>
   </dialog>

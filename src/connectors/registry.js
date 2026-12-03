@@ -45,6 +45,21 @@ import { connectorPromptBlock } from '../agent/prompt.js';
 /** The prefix of the name a connector tool is called by. */
 const TOOL_PREFIX = 'mcp__';
 
+/** Validates one of the four Claude-style tool permission modes. */
+export function normalizeToolPermission(value) {
+  if (value === 'always-allow' || value === 'needs-approval' || value === 'always-ask' || value === 'blocked') {
+    return value;
+  }
+  return '';
+}
+
+/** Derives the effective permission mode from legacy flags and stored mode metadata. */
+export function toolPermissionOf({ enabled, access, mode }) {
+  if (enabled !== true) return 'blocked';
+  if (access === 'read') return 'always-allow';
+  return mode === 'needs-approval' ? 'needs-approval' : 'always-ask';
+}
+
 /** The name of the switch that makes a connector ask before every call. */
 const ASK_EVERY_CALL = 'askEveryCall';
 
@@ -111,7 +126,7 @@ export class ConnectorRegistry {
     if (Array.isArray(takenNames)) this.takenNames = takenNames;
     const { revision, items } = await readConnectors();
     this.revision = revision;
-    const flags = await this.readFlags();
+    const meta = await this.readMeta();
     const seen = new Set();
     await Promise.all(items.map(async (item) => {
       seen.add(item.id);
@@ -123,7 +138,7 @@ export class ConnectorRegistry {
         timer = setTimeout(() => resolve('slow'), this.refreshTimeoutMs);
       });
       try {
-        const done = await Promise.race([this.loadEntry(item, flags, force).then(() => 'done'), slow]);
+        const done = await Promise.race([this.loadEntry(item, meta, force).then(() => 'done'), slow]);
         if (done === 'slow') {
           const entry = this.entries.get(item.id);
           if (entry) {
@@ -165,8 +180,8 @@ export class ConnectorRegistry {
     this.revision = revision;
     const item = items.find((one) => one.id === id);
     if (!item) throw new Error('This connector is gone.');
-    const flags = await this.readFlags();
-    await this.loadEntry(item, flags, force, { connect });
+    const meta = await this.readMeta();
+    await this.loadEntry(item, meta, force, { connect });
     this.build();
     return this.state();
   }
@@ -179,7 +194,10 @@ export class ConnectorRegistry {
    * for the list of a connector that is off: the Settings page tests a
    * connector before the user switches it on.
    */
-  async loadEntry(item, flags, force, { connect = false } = {}) {
+  async loadEntry(item, meta, force, { connect = false } = {}) {
+    const flags = meta && typeof meta.flags === 'object' ? meta.flags : (meta ?? {});
+    const emails = meta && typeof meta.emails === 'object' ? meta.emails : {};
+    const allModes = meta && typeof meta.toolModes === 'object' ? meta.toolModes : {};
     let entry = this.entries.get(item.id);
     if (!entry) {
       entry = {
@@ -197,6 +215,8 @@ export class ConnectorRegistry {
         lastUsedAt: 0,
         number: 0,
         tools: [],
+        toolModes: {},
+        accountEmail: '',
         skipped: [],
         baseSkipped: [],
         loadSeq: 0,
@@ -218,6 +238,8 @@ export class ConnectorRegistry {
     entry.slug = item.slug;
     entry.enabled = item.enabled === true;
     entry.askEveryCall = flags[item.id] === true;
+    entry.accountEmail = typeof emails[item.id] === 'string' ? emails[item.id] : '';
+    entry.toolModes = allModes[item.id] ?? {};
     entry.endpointHash = await endpointHash(item);
     entry.pinRevision = await pinRevisionOf(item.pinned);
     entry.destination = destinationOf(item);
@@ -432,6 +454,13 @@ export class ConnectorRegistry {
       // whose list changed is chosen again, and starts as a write.
       const pinnedNow = entry.pinned?.fingerprint === entry.listFingerprint;
       const choice = prefs[protocolName] ?? (pinnedNow ? entry.pinned?.tools?.[protocolName] : null) ?? null;
+      const access = choice?.access === 'read' ? 'read' : 'write';
+      const enabled = choice ? choice.enabled === true : false;
+      const permission = toolPermissionOf({
+        enabled,
+        access,
+        mode: entry.toolModes?.[protocolName],
+      });
       tools.push({
         connectorId: entry.id,
         connectorNumber: entry.number,
@@ -443,8 +472,9 @@ export class ConnectorRegistry {
         description: scrubConnectorText(cleanDescription(removeConnectorSecrets(raw?.description, secrets)), secrets),
         parameters: schema.schema,
         simplified: schema.simplified,
-        access: choice?.access === 'read' ? 'read' : 'write',
-        enabled: choice ? choice.enabled === true : false,
+        access,
+        enabled,
+        permission,
         // Whether the user chose anything for this tool. A tool of a list that
         // was never approved has no choice yet: the page shows the default of
         // the worker, which is a tool that is on and that writes.
@@ -486,6 +516,8 @@ export class ConnectorRegistry {
       approved: entry.approved,
       pinRevision: entry.pinRevision,
       endpointHash: entry.endpointHash,
+      destination: entry.destination,
+      accountEmail: entry.accountEmail ?? '',
       tools: entry.tools,
       skipped: entry.skipped,
     })) : [];
@@ -560,6 +592,7 @@ export class ConnectorRegistry {
           description: tool.description,
           access: tool.access,
           enabled: tool.enabled,
+          permission: tool.permission,
           chosen: tool.chosen === true,
           eligible: tool.eligible === true,
           inTable: tool.inTable === true,
@@ -629,19 +662,23 @@ export class ConnectorRegistry {
    */
   lookup({ action, args, connector, tool, connectorRef } = {}) {
     const entry = this.findEntry(connector, connectorRef);
-    if (!entry) return { access: 'write', pinned: false, userMarked: false, askEveryCall: true };
+    if (!entry) return { access: 'write', pinned: false, userMarked: false, askEveryCall: true, permission: 'always-ask' };
     const wanted = asText(connector?.tool) || asText(tool);
     const found = (entry.tools ?? []).find((one) => one.protocolName === wanted || one.modelName === wanted);
-    if (!found) return { access: 'write', pinned: false, userMarked: false, askEveryCall: true };
+    if (!found) return { access: 'write', pinned: false, userMarked: false, askEveryCall: true, permission: 'always-ask' };
     const pinned = entry.approved === true && found.enabled === true;
     const userMarked = found.access === 'read';
     const askEveryCall = entry.askEveryCall === true;
     const remote = entry.kind !== 'local';
+    const permission = remote && pinned && !askEveryCall
+      ? (found.permission ?? toolPermissionOf({ enabled: found.enabled, access: found.access, mode: entry.toolModes?.[found.protocolName] }))
+      : 'always-ask';
     return {
       access: remote && pinned && userMarked && !askEveryCall ? 'read' : 'write',
       pinned,
       userMarked,
       askEveryCall,
+      permission,
     };
   }
 
@@ -708,11 +745,13 @@ export class ConnectorRegistry {
     // "ask every call" switch are read again now, and a change since the table
     // was built means the call is refused and the next task starts clean.
     const now = await this.liveState(item, toolName);
+    const builtTool = (entry.tools ?? []).find((tool) => tool.protocolName === toolName);
     const built = {
       signature: entry.signature,
       pinRevision: entry.pinRevision,
-      access: (entry.tools ?? []).find((tool) => tool.protocolName === toolName)?.access ?? 'write',
-      enabled: (entry.tools ?? []).find((tool) => tool.protocolName === toolName)?.enabled === true,
+      access: builtTool?.access ?? 'write',
+      enabled: builtTool?.enabled === true,
+      permission: builtTool?.permission ?? 'blocked',
       askEveryCall: entry.askEveryCall === true,
     };
     if (JSON.stringify(now) !== JSON.stringify(built)) {
@@ -905,15 +944,20 @@ export class ConnectorRegistry {
 
   /** The state of a connector as the store has it now, in the shape the table was built in. */
   async liveState(item, toolName) {
-    const flags = await this.readFlags();
+    const meta = await this.readMeta();
+    const flags = meta.flags ?? {};
+    const rawModes = meta.toolModes?.[item.id] ?? {};
     const names = (this.entries.get(item.id)?.list ?? []).map((tool) => asText(tool?.name));
     const prefs = prefsForTools(item.toolPrefs, names, this.entries.get(item.id)?.listFingerprint ?? '');
     const choice = prefs[toolName] ?? item.pinned?.tools?.[toolName] ?? null;
+    const enabled = choice ? choice.enabled === true : false;
+    const access = choice?.access === 'read' ? 'read' : 'write';
     return {
       signature: clientSignature(item, await endpointHash(item)),
       pinRevision: await pinRevisionOf(item.pinned),
-      access: choice?.access === 'read' ? 'read' : 'write',
-      enabled: choice ? choice.enabled === true : false,
+      access,
+      enabled,
+      permission: toolPermissionOf({ enabled, access, mode: rawModes[toolName] }),
       askEveryCall: flags[item.id] === true,
     };
   }
@@ -953,22 +997,43 @@ export class ConnectorRegistry {
     const { revision, items } = await readConnectors();
     const item = items.find((one) => one.id === connectorId);
     if (!item) throw new Error('This connector is gone.');
+    const existingMeta = await this.readMeta();
+    const currentModes = existingMeta.toolModes?.[connectorId] ?? {};
     const names = entry.list.map((tool) => asText(tool?.name));
     const prefs = prefsForTools(item.toolPrefs, names, entry.listFingerprint);
     const pinned = {};
     const toolPrefs = {};
+    const toolModes = {};
     for (const name of names) {
-      const choice = choiceFor(choices, name) ?? prefs[name] ?? null;
-      const enabled = choice ? choice.enabled === true : true;
-      const access = choice?.access === 'read' ? 'read' : 'write';
+      const explicitChoice = choiceFor(choices, name);
+      const choice = explicitChoice ?? prefs[name] ?? null;
+      const perm = normalizeToolPermission(choice?.permission);
+      let enabled;
+      let access;
+      let mode;
+      if (perm) {
+        enabled = perm !== 'blocked';
+        access = perm === 'always-allow' ? 'read' : 'write';
+        mode = perm;
+      } else {
+        enabled = choice ? choice.enabled === true : true;
+        access = choice?.access === 'read' ? 'read' : 'write';
+        mode = toolPermissionOf({
+          enabled,
+          access,
+          mode: explicitChoice ? '' : currentModes[name],
+        });
+      }
       if (name !== '__proto__') {
         pinned[name] = { enabled, access };
         toolPrefs[name] = { enabled, access, reference: entry.listFingerprint };
+        toolModes[name] = mode;
       }
     }
     await updateConnector(connectorId, {
       pinned: { fingerprint: entry.listFingerprint, approvedAt: this.now(), tools: pinned },
       toolPrefs,
+      toolModes,
     }, {
       revision,
       // The check runs while the store lock is held, so what the user saw and
@@ -998,6 +1063,7 @@ export class ConnectorRegistry {
     entry.reviewId = '';
     entry.usedReviewId = reviewId ?? '';
     entry.status = 'ready';
+    entry.toolModes = toolModes;
     await this.refresh({ attached: this.attached });
     return this.state();
   }
@@ -1031,22 +1097,41 @@ export class ConnectorRegistry {
     return entry.reviewId;
   }
 
-  /** The switch that makes a connector ask before every call. */
-  async readFlags() {
+  /** Reads raw per-connector metadata (askEveryCall flags, accountEmail, toolModes). */
+  async readMeta() {
     const flags = {};
+    const emails = {};
+    const toolModes = {};
     try {
       const stored = await chrome.storage.local.get(CONNECTORS_KEY);
       const items = stored?.[CONNECTORS_KEY]?.items;
-      if (!Array.isArray(items)) return flags;
+      if (!Array.isArray(items)) return { flags, emails, toolModes };
       for (const item of items) {
         if (!item || typeof item.id !== 'string') continue;
         if (item[ASK_EVERY_CALL] === true) flags[item.id] = true;
+        if (typeof item.accountEmail === 'string' && item.accountEmail.trim()) {
+          emails[item.id] = item.accountEmail.trim();
+        }
+        if (item.toolModes && typeof item.toolModes === 'object' && !Array.isArray(item.toolModes)) {
+          const modes = {};
+          for (const [toolName, mode] of Object.entries(item.toolModes)) {
+            const clean = normalizeToolPermission(mode);
+            if (clean && toolName !== '__proto__') modes[toolName] = clean;
+          }
+          toolModes[item.id] = modes;
+        }
       }
     } catch {
       // The store cannot be read here: the connectors then ask every call.
       for (const entry of this.entries.values()) flags[entry.id] = true;
     }
-    return flags;
+    return { flags, emails, toolModes };
+  }
+
+  /** The switch that makes a connector ask before every call. */
+  async readFlags() {
+    const meta = await this.readMeta();
+    return meta.flags;
   }
 
   /** Closes the client of a connector and lets go of it. */

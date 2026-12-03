@@ -39,9 +39,9 @@ export async function runConnectorsScenario(context, extensionId) {
     await panel.check('#connectorConfirm');
     await panel.click('#connectorDialogSave');
     await panel.waitForSelector('#connectorDialog', { state: 'hidden' });
-    await panel.waitForSelector('#connectorsList .connector-row');
-    assert.match(await panel.textContent('#connectorsList'), /Fake/);
-    assert.equal(await panel.isVisible('#connectorsEmpty'), false, 'the list is not empty any more');
+    // Newly added custom connectors start off in the red Unconnected tab while
+    // the green Connected tab stays empty until switched on.
+    assert.equal(await panel.isVisible('#connectorsEmpty'), true, 'the Connected list stays empty while connector is off');
 
     // The same name, with another case, is refused.
     await panel.click('#connectorsAdd');
@@ -55,18 +55,48 @@ export async function runConnectorsScenario(context, extensionId) {
     await panel.click('#connectorDialogCancel');
     await panel.waitForSelector('#connectorDialog', { state: 'hidden' });
 
-    // The switch of the connector is saved at once, and the worker connects
-    // and asks the server for its tools.
-    await panel.click('#connectorsList .connector-row input[role="switch"]');
-    await panel.waitForFunction(() => (document.querySelector('#connectorsList .connector-row small')?.textContent ?? '').includes('review'));
+    // Switch to Unconnected tab and verify 3-column grid fits cleanly at 320px & 360px.
+    await panel.click('#connectorsTabUnconnected');
+    await panel.waitForSelector('#connectorsUnconnectedList .connector-row[data-connector]');
+    assert.match(await panel.textContent('#connectorsUnconnectedList'), /Fake/);
+    for (const width of [320, 360]) {
+      await panel.setViewportSize({ width, height: 760 });
+      const layout = await panel.evaluate(() => {
+        const grid = document.getElementById('connectorsUnconnectedList');
+        const cols = getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length;
+        return { cols, sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth };
+      });
+      assert.equal(layout.cols, 3, `catalog uses 3 columns per row at ${width}px`);
+      assert.ok(layout.sw <= layout.cw + 1, `no horizontal overflow at ${width}px (${layout.sw} > ${layout.cw})`);
+    }
 
-    // The page of the connector shows the tools of the server.
+    // Switching the connector on transfers it to the green Connected tab.
+    await panel.click('#connectorsUnconnectedList .connector-row[data-connector] input[role="switch"]');
+    await panel.waitForSelector('#connectorsConnectedPanel:not([hidden]) #connectorsList .connector-row');
+    await panel.waitForFunction(() => (document.querySelector('#connectorsList .connector-row small')?.textContent ?? '').includes('review'));
+    assert.equal(await panel.isVisible('#connectorsEmpty'), false, 'Connected list is no longer empty');
+
+    // The page of the connector shows Overview & Permissions tabs and tools of the server.
     await panel.click('#connectorsList .connector-row-open');
     await panel.waitForSelector('#page-connector:not([hidden])');
     await panel.waitForSelector('#connectorTools .connector-tool');
     const tools = await panel.textContent('#connectorTools');
     assert.match(tools, /echo/);
     assert.match(tools, /Says back what it is given/);
+
+    // Check Overview sub-tab URL & Permissions sub-tab 4-mode select.
+    await panel.click('#connectorSubtabOverview');
+    await panel.waitForSelector('#connectorOverviewPanel:not([hidden])');
+    await panel.click('#connectorShowAllToolsBtn');
+    await panel.waitForSelector('#connectorPermissionsPanel:not([hidden])');
+    assert.equal(await panel.isVisible('#connectorTools select[data-field="permission"]'), true);
+
+    // Inline name & email editor updates the header and detail subtitle.
+    await panel.click('#connectorNameEditBtn');
+    await panel.waitForSelector('#connectorInlineEditor:not([hidden])');
+    await panel.fill('#connectorInlineEmailInput', 'fake@acme.test');
+    await panel.click('#connectorInlineSave');
+    await panel.waitForFunction(() => document.getElementById('connectorEmailSub')?.textContent === 'fake@acme.test');
 
     // The review says that the text of the tools is the text of the server.
     await panel.click('#connectorReview');
@@ -77,12 +107,21 @@ export async function runConnectorsScenario(context, extensionId) {
     await panel.click('#connectorReviewApprove');
     await panel.waitForSelector('#connectorReviewDialog', { state: 'hidden' });
 
+    // Disconnect returns to Unconnected tab, then re-enable so Arabic test sees Connected card.
+    await panel.click('#connectorDisconnect');
+    await panel.waitForSelector('#page-connectors:not([hidden])');
+    await panel.waitForSelector('#connectorsUnconnectedPanel:not([hidden])');
+    await panel.click('#connectorsUnconnectedList .connector-row[data-connector] input[role="switch"]');
+    await panel.waitForSelector('#connectorsConnectedPanel:not([hidden]) #connectorsList .connector-row');
+
     // The list is approved: the pin is in the store of the worker.
     const stored = await panel.evaluate(async () => (await chrome.storage.local.get('connectors')).connectors);
     assert.ok(stored.items[0].pinned.fingerprint, 'the list of the tools is pinned');
     assert.equal(stored.items[0].enabled, true, 'the connector is on');
 
     // The key of a connector is never in the page.
+    await panel.click('#connectorsList .connector-row-open');
+    await panel.waitForSelector('#page-connector:not([hidden])');
     const shown = await panel.evaluate(() => document.getElementById('page-connector').innerHTML);
     assert.equal(/secret|password|token/i.test(shown.replace(/sign-?in|token field/gi, '')), false, 'no key is in the page');
 

@@ -548,7 +548,7 @@ function onEvent(event) {
       }
       setRunning(event.running);
       $('resumeRow').hidden = event.running || !event.resumable;
-      if (event.question) setQuestion(event.question);
+      if (event.question) setQuestion(event.question, event.questionOptions);
       ui.pending = event.pending ?? [];
       renderPending();
       // The worker's own state, sent with the replay: the mode that is really
@@ -754,7 +754,7 @@ function onEvent(event) {
       const askVoiceEntry = voiceEntryFor(event);
       settleVoiceCommand();
       showChat();
-      setQuestion(event.question);
+      setQuestion(event.question, event.options);
       askVoiceEntry?.setStatus(t('status.waiting'), 'thinking');
       break;
     case 'final': {
@@ -1351,10 +1351,38 @@ function renderPending() {
   }));
 }
 
-function setQuestion(question) {
+function setQuestion(question, options = []) {
   ui.question = question;
   ui.questionId += 1;
-  add('msg ask', question);
+  const node = add('msg ask', question);
+  const list = Array.isArray(options)
+    ? options.map((one) => String(one ?? '').trim()).filter(Boolean)
+    : [];
+  if (list.length) {
+    const box = document.createElement('div');
+    box.className = 'ask-options';
+    for (const option of list) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ghost sm ask-option-btn';
+      btn.textContent = option;
+      btn.addEventListener('click', () => {
+        if (!ui.question) return;
+        for (const child of box.children) child.disabled = true;
+        void submitComposer(option).then((ok) => {
+          if (!ok && ui.question) {
+            for (const child of box.children) child.disabled = false;
+          }
+        }, () => {
+          if (ui.question) {
+            for (const child of box.children) child.disabled = false;
+          }
+        });
+      });
+      box.append(btn);
+    }
+    node.append(box);
+  }
   showPendingQuestion(question);
   $('hint').textContent = t('status.waiting');
   $('sendBtn').hidden = false;

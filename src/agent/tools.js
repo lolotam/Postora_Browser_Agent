@@ -64,7 +64,7 @@ const DEFINITIONS = [
   // @store-strip-end
   { name: 'note', description: `Save a finding to your notebook (up to 1500 characters): items, prices, names, links. Notes stay when older page states are trimmed, so save what you collect on each page before leaving it when a task spans several pages. The notebook holds ${NOTEBOOK_MAX_CHARS} characters in all; when it is full the oldest notes are dropped, so keep notes short and merge related findings.`, parameters: obj({ text: str('What you found, with enough detail to use in the final report') }, ['text']) },
   { name: 'read_notes', description: 'Read everything saved in your notebook for this session.', parameters: obj({}) },
-  { name: 'ask_user', description: 'Ask for missing information, genuine task ambiguity, or a login/CAPTCHA step only the user can complete. Browser tools enforce action permissions automatically; do not duplicate their authorization questions.', parameters: obj({ question: str('Question for the user') }, ['question']) },
+  { name: 'ask_user', description: 'Ask for missing information, genuine task ambiguity, or a login/CAPTCHA step only the user can complete. Browser tools enforce action permissions automatically; do not duplicate their authorization questions.', parameters: obj({ question: str('Question for the user'), options: { type: 'array', description: 'Optional short choices the user can click to answer', items: str('Option label') } }, ['question']) },
   { name: 'done', description: 'Finish the task and give the user the final report in Markdown, written in the reply language your instructions set.', parameters: obj({ report: str('Final report: what was done and every piece of information collected, with source links'), success: { type: 'boolean', description: 'Whether the task was fully completed' } }, ['report', 'success']) },
 ];
 
@@ -869,9 +869,12 @@ export function createToolExecutor(rawBrowser, {
       return json.length > 15000 ? `${json.slice(0, 15000)}… (truncated)` : json;
     },
     // @store-strip-end
-    ask_user: async ({ question }, ctx) => {
+    ask_user: async ({ question, options }, ctx) => {
       ctx.pauseTimer();
-      return `User answered: ${await askUser(question)}`;
+      const cleanOptions = Array.isArray(options)
+        ? options.map((one) => String(one ?? '').trim()).filter(Boolean).slice(0, 6)
+        : [];
+      return `User answered: ${await askUser(question, cleanOptions)}`;
     },
     note: async ({ text }, ctx) => {
       if (!notebook) throw new Error('No notebook in this session.');

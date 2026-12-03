@@ -81,11 +81,20 @@
 //   connector.import.*           the words of the problems of an import
 
 import { addressNeedsConfirmation } from '../connectors/http-transport.js';
+import { REMOTE_PRESETS, canonicalPresetUrl, findRemotePreset, findRemotePresetByUrl, freePresetName } from '../connectors/remote-presets.js';
 import { MAX_IMPORT_BYTES } from '../connectors/import.js';
 import { CONFIRM_ANSWER, CONFIRM_QUESTION, CONFIRM_READY } from '../background/connector-confirm.js';
 // @store-strip-start
 import { LOCAL_PRESETS, presetById, presetCommand } from '../connectors/presets.js';
 // @store-strip-end
+
+/** Permission modes matching the Claude connector permissions menu. */
+const PERMISSION_OPTIONS = Object.freeze([
+  { value: 'always-allow', key: 'connector.permAlwaysAllow' },
+  { value: 'needs-approval', key: 'connector.permNeedsApproval' },
+  { value: 'always-ask', key: 'connector.permAlwaysAsk' },
+  { value: 'blocked', key: 'connector.permBlocked' },
+]);
 
 /** The failures of the worker, and the words the page says for them. */
 const ERROR_WORDS = {
@@ -130,13 +139,41 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   const el = {
     list: $('connectorsList'),
+    unconnectedList: $('connectorsUnconnectedList'),
+    tabConnected: $('connectorsTabConnected'),
+    tabUnconnected: $('connectorsTabUnconnected'),
+    connectedCount: $('connectorsConnectedCount'),
+    unconnectedCount: $('connectorsUnconnectedCount'),
+    connectedPanel: $('connectorsConnectedPanel'),
+    unconnectedPanel: $('connectorsUnconnectedPanel'),
     empty: $('connectorsEmpty'),
     error: $('connectorsError'),
     add: $('connectorsAdd'),
     sum: $('sumConnectors'),
     // The page of one connector.
+    logo: $('connectorLogo'),
     name: $('connectorName'),
+    nameEditBtn: $('connectorNameEditBtn'),
+    emailSub: $('connectorEmailSub'),
+    connectedBadge: $('connectorConnectedBadge'),
+    disconnect: $('connectorDisconnect'),
+    inlineEditor: $('connectorInlineEditor'),
+    inlineNameInput: $('connectorInlineNameInput'),
+    inlineEmailInput: $('connectorInlineEmailInput'),
+    inlineCancel: $('connectorInlineCancel'),
+    inlineSave: $('connectorInlineSave'),
+    subtabOverview: $('connectorSubtabOverview'),
+    subtabPermissions: $('connectorSubtabPermissions'),
+    overviewPanel: $('connectorOverviewPanel'),
+    permissionsPanel: $('connectorPermissionsPanel'),
     address: $('connectorAddress'),
+    copyUrl: $('connectorCopyUrl'),
+    overviewEmail: $('connectorOverviewEmail'),
+    overviewRead: $('connectorOverviewRead'),
+    overviewWrite: $('connectorOverviewWrite'),
+    showAllToolsBtn: $('connectorShowAllToolsBtn'),
+    overviewFrom: $('connectorOverviewFrom'),
+    overviewSafety: $('connectorOverviewSafety'),
     signIn: $('connectorSignIn'),
     signInRow: $('connectorSignInRow'),
     signInState: $('connectorSignInState'),
@@ -152,6 +189,15 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     status: $('connectorStatus'),
     lastError: $('connectorLastError'),
     detailError: $('connectorError'),
+    permGroups: $('connectorPermGroups'),
+    readGroupBar: $('connectorReadGroupBar'),
+    readGroupToggle: $('connectorReadGroupToggle'),
+    readGroupCount: $('connectorReadGroupCount'),
+    bulkRead: $('connectorBulkRead'),
+    writeGroupBar: $('connectorWriteGroupBar'),
+    writeGroupToggle: $('connectorWriteGroupToggle'),
+    writeGroupCount: $('connectorWriteGroupCount'),
+    bulkWrite: $('connectorBulkWrite'),
     tools: $('connectorTools'),
     toolsNote: $('connectorToolsNote'),
     review: $('connectorReview'),
@@ -160,12 +206,15 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     dialogTitle: $('connectorDialogTitle'),
     dialogError: $('connectorDialogError'),
     dialogCancel: $('connectorDialogCancel'),
+    dialogSignIn: $('connectorDialogSignIn'),
     dialogSave: $('connectorDialogSave'),
     nameInput: $('connectorNameInput'),
     addressInput: $('connectorAddressInput'),
+    emailInput: $('connectorEmailInput'),
     authType: $('connectorAuthType'),
     tokenField: $('connectorTokenField'),
     tokenInput: $('connectorTokenInput'),
+    getKeyLink: $('connectorGetKeyLink'),
     headersField: $('connectorHeadersField'),
     headerName: $('connectorHeaderName'),
     headerValue: $('connectorHeaderValue'),
@@ -208,6 +257,19 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   // The connector a sign-in is running for. A sign-in is started by the user
   // and runs until the worker answers.
   let signing = '';
+  // The active Business Manager catalog tab ('connected' or 'unconnected').
+  let catalogTab = 'connected';
+  // Preset currently mid one-click connect, preventing duplicate clicks.
+  let connectingPreset = '';
+  // Connector card id whose inline name/email editor is open inside Connected.
+  let editingCardId = '';
+  // Active detail screen sub-tab ('overview' or 'permissions').
+  let detailSubtab = 'permissions';
+  // Collapse state of tool permission groups in #page-connector.
+  let readGroupCollapsed = false;
+  let writeGroupCollapsed = false;
+  // Active preset when adding via Bearer setup card.
+  let activePreset = null;
   // The port the worker asks its questions on. It is opened for a sign-in and
   // closed when the sign-in is over.
   let confirmPort = null;
@@ -325,53 +387,359 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
   }
 
-  /** Draws the rows of the connectors. */
-  function renderList() {
-    if (!el.list) return;
-    const rows = state.connectors.map((connector) => connectorRow(connector));
-    el.list.replaceChildren(...rows);
-    if (el.empty) el.empty.hidden = state.connectors.length > 0;
-    if (el.sum) el.sum.textContent = t('sum.connectors', { n: state.connectors.length });
+  /** Switches the active Business Manager tab between Connected and Unconnected. */
+  function showCatalogTab(tab) {
+    catalogTab = tab === 'unconnected' ? 'unconnected' : 'connected';
+    const isConnected = catalogTab === 'connected';
+    if (el.tabConnected) {
+      el.tabConnected.className = `connectors-bm-tab green${isConnected ? ' active' : ''}`;
+      el.tabConnected.setAttribute('aria-selected', String(isConnected));
+    }
+    if (el.tabUnconnected) {
+      el.tabUnconnected.className = `connectors-bm-tab red${!isConnected ? ' active' : ''}`;
+      el.tabUnconnected.setAttribute('aria-selected', String(!isConnected));
+    }
+    if (el.connectedPanel) el.connectedPanel.hidden = !isConnected;
+    if (el.unconnectedPanel) el.unconnectedPanel.hidden = isConnected;
   }
 
-  /** One row of the list: the name, the state and the switch. */
+  /** Builds an official brand vector image element when a preset defines logoUrl. */
+  function brandImgNode(preset) {
+    if (!preset?.logoUrl) return null;
+    const img = doc.createElement('img');
+    img.className = 'connector-brand-img';
+    img.alt = '';
+    img.setAttribute('src', preset.logoUrl);
+    return img;
+  }
+
+  /** Creates a compact official brand logo badge for a connector or preset. */
+  function logoNode(preset, large = false) {
+    const node = doc.createElement('span');
+    node.className = large ? 'connector-detail-logo' : 'connector-card-logo';
+    node.dataset.brand = preset ? preset.color : 'custom';
+    node.setAttribute('aria-hidden', 'true');
+    const img = brandImgNode(preset);
+    if (img) node.append(img);
+    else node.textContent = preset ? preset.badge : '🔌';
+    return node;
+  }
+
+  /** True when a connector is active and belongs in the green Connected tab. */
+  function isConnectedConnector(connector) {
+    return connector?.enabled === true;
+  }
+
+  /** Draws the Business Manager Connected and Unconnected 3-column grids. */
+  function renderList() {
+    const connected = state.connectors.filter(isConnectedConnector);
+    const unconnected = state.connectors.filter((one) => !isConnectedConnector(one));
+    if (el.connectedCount) el.connectedCount.textContent = String(connected.length);
+    if (el.unconnectedCount) el.unconnectedCount.textContent = String(REMOTE_PRESETS.length + unconnected.length);
+    if (el.list) {
+      el.list.replaceChildren(...connected.map((connector) => connectorRow(connector)));
+    }
+    if (el.unconnectedList) {
+      const nodes = [
+        ...REMOTE_PRESETS.map((preset) => remotePresetCard(preset, connected, unconnected)),
+        ...unconnected.map((connector) => connectorRow(connector)),
+        customCatalogTile(),
+      ];
+      el.unconnectedList.replaceChildren(...nodes);
+    }
+    if (el.empty) el.empty.hidden = connected.length > 0;
+    if (el.sum) el.sum.textContent = t('sum.connectors', { n: state.connectors.length });
+    showCatalogTab(catalogTab);
+  }
+
+  /** Inline name and account email editor inside a Connected catalog card. */
+  function cardInlineEditor(connector) {
+    const box = doc.createElement('div');
+    box.className = 'connector-card-inline-edit';
+    const nameField = doc.createElement('input');
+    nameField.type = 'text';
+    nameField.autocomplete = 'off';
+    nameField.dataset.cardEdit = 'name';
+    nameField.value = connector.name ?? '';
+    nameField.setAttribute('aria-label', t('connector.name'));
+    const emailField = doc.createElement('input');
+    emailField.type = 'text';
+    emailField.dir = 'ltr';
+    emailField.autocomplete = 'off';
+    emailField.dataset.cardEdit = 'email';
+    emailField.placeholder = t('connector.accountEmailHint');
+    emailField.value = connector.accountEmail || connector.auth?.email || '';
+    emailField.setAttribute('aria-label', t('connector.accountEmail'));
+    const actions = doc.createElement('div');
+    actions.className = 'connector-card-inline-actions';
+    const save = doc.createElement('button');
+    save.type = 'button';
+    save.className = 'primary';
+    save.dataset.cardAction = 'save';
+    save.textContent = t('common.save');
+    save.addEventListener('click', () => {
+      void saveInlineRename(connector.id, nameField.value, emailField.value);
+    });
+    const cancel = doc.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'ghost';
+    cancel.dataset.cardAction = 'cancel';
+    cancel.textContent = t('common.cancel');
+    cancel.addEventListener('click', () => {
+      editingCardId = '';
+      renderList();
+    });
+    actions.append(save, cancel);
+    box.append(nameField, emailField, actions);
+    return box;
+  }
+
+  /** Saves an updated connector display name and/or account email. */
+  async function saveInlineRename(id, rawName, rawEmail) {
+    hide(el.error);
+    hide(el.detailError);
+    const patch = { accountEmail: String(rawEmail ?? '').trim() };
+    const clean = String(rawName ?? '').trim();
+    if (clean) patch.name = clean;
+    try {
+      const answer = await ask('connectors-update', { id, revision: state.revision, patch });
+      take(answer);
+      editingCardId = '';
+      if (el.inlineEditor) el.inlineEditor.hidden = true;
+      renderList();
+      renderDetail();
+    } catch (error) {
+      show(el.error, messageOf(error));
+      if (state.current === id) show(el.detailError, messageOf(error));
+    }
+  }
+
+  /** One compact catalog card for a configured connector (3 per row, no URL path). */
   function connectorRow(connector) {
     const row = doc.createElement('div');
-    row.className = 'connector-row';
+    row.className = `connector-row ${connector.enabled ? 'connected' : 'unconnected'}`;
     row.dataset.connector = connector.id;
 
-    const open = doc.createElement('button');
-    open.type = 'button';
-    open.className = 'connector-row-open grow';
-    open.dataset.connector = connector.id;
-    open.addEventListener('click', () => { openConnector(connector.id, open); });
-
+    const top = doc.createElement('div');
+    top.className = 'connector-card-top';
     const dot = doc.createElement('span');
     dot.className = `connector-dot ${connector.enabled ? 'on' : 'off'}`;
     dot.setAttribute('aria-hidden', 'true');
+    const editBtn = doc.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'ghost icon connector-card-edit';
+    editBtn.textContent = '✎';
+    editBtn.dataset.connector = connector.id;
+    editBtn.dataset.action = 'rename';
+    editBtn.setAttribute('aria-label', t('connector.renameAction'));
+    editBtn.setAttribute('title', t('connector.renameAction'));
+    editBtn.addEventListener('click', (event) => {
+      event?.stopPropagation?.();
+      editingCardId = editingCardId === connector.id ? '' : connector.id;
+      renderList();
+    });
+    top.append(dot, editBtn);
 
-    const text = doc.createElement('span');
-    text.className = 'grow';
+    const open = doc.createElement('button');
+    open.type = 'button';
+    open.className = 'connector-row-open';
+    open.dataset.connector = connector.id;
+    open.addEventListener('click', () => { void openConnector(connector.id, open); });
+
+    const preset = findRemotePresetByUrl(connector.address);
+    const logo = logoNode(preset);
     const name = doc.createElement('strong');
     name.textContent = connector.name;
+    const emailText = connector.accountEmail || connector.auth?.email || '';
+    const email = doc.createElement('span');
+    email.className = 'connector-card-email';
+    email.dir = 'ltr';
+    email.textContent = emailText;
+    email.hidden = !emailText;
     const status = doc.createElement('small');
     status.textContent = statusOf(connector);
-    text.append(name, status);
-
-    open.append(dot, text);
+    open.append(logo, name, email, status);
 
     const toggle = doc.createElement('label');
-    toggle.className = 'check switch';
+    toggle.className = 'check switch connector-card-switch';
     const box = doc.createElement('input');
     box.type = 'checkbox';
     box.setAttribute('role', 'switch');
     box.checked = connector.enabled === true;
     box.dataset.connector = connector.id;
-    box.addEventListener('change', () => { switchConnector(connector.id, box.checked); });
+    box.addEventListener('change', () => { void switchConnector(connector.id, box.checked); });
     toggle.append(box);
 
-    row.append(open, toggle);
+    row.append(top, open, toggle);
+    if (editingCardId === connector.id) row.append(cardInlineEditor(connector));
     return row;
+  }
+
+  /** One cloud service card in the Unconnected tab; shows ✓ N badge when accounts are connected. */
+  function remotePresetCard(preset, connected, unconnected) {
+    const target = canonicalPresetUrl(preset.url);
+    const activeCount = connected.filter((one) => one.kind !== 'local' && canonicalPresetUrl(one.address) === target).length;
+    const offExisting = unconnected.find((one) => one.kind !== 'local' && canonicalPresetUrl(one.address) === target) ?? null;
+
+    const card = doc.createElement('div');
+    card.className = `connector-row ${activeCount > 0 ? 'connected' : 'unconnected'}`;
+    card.dataset.preset = preset.id;
+
+    const top = doc.createElement('div');
+    top.className = 'connector-card-top';
+    if (activeCount > 0) {
+      const badge = doc.createElement('span');
+      badge.className = 'connector-card-count connected';
+      badge.textContent = t('connector.connectedCountBadge', { n: activeCount });
+      top.append(badge);
+    } else {
+      const dot = doc.createElement('span');
+      dot.className = 'connector-dot off';
+      dot.setAttribute('aria-hidden', 'true');
+      top.append(dot);
+    }
+
+    const trigger = doc.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'connector-preset-open';
+    trigger.dataset.preset = preset.id;
+    trigger.disabled = Boolean(connectingPreset);
+    trigger.addEventListener('click', () => {
+      void connectPresetCard(preset, activeCount > 0 ? null : offExisting);
+    });
+
+    const name = doc.createElement('strong');
+    name.textContent = t(preset.labelKey);
+    const hint = doc.createElement('small');
+    if (connectingPreset === preset.id) {
+      hint.textContent = t('connector.connecting');
+    } else if (activeCount > 0) {
+      hint.textContent = t('connector.addAccount');
+    } else {
+      hint.textContent = preset.authType === 'oauth' ? t('connector.tapLogin') : t('connector.tapSetup');
+    }
+    trigger.append(logoNode(preset), name, hint);
+    card.append(top, trigger);
+    return card;
+  }
+
+  /** Custom MCP card at the end of the Unconnected 3-column grid. */
+  function customCatalogTile() {
+    const card = doc.createElement('div');
+    card.className = 'connector-row unconnected';
+    card.dataset.preset = 'custom';
+    const top = doc.createElement('div');
+    top.className = 'connector-card-top';
+    const trigger = doc.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'connector-preset-open';
+    trigger.id = 'connectorsCustomCard';
+    trigger.addEventListener('click', () => { openAdd(trigger); });
+    const badge = doc.createElement('span');
+    badge.className = 'connector-card-logo';
+    badge.dataset.brand = 'custom';
+    badge.setAttribute('aria-hidden', 'true');
+    badge.textContent = '+';
+    const name = doc.createElement('strong');
+    name.textContent = t('connector.customTileTitle');
+    const hint = doc.createElement('small');
+    hint.textContent = t('connector.customTileHint');
+    trigger.append(badge, name, hint);
+    card.append(top, trigger);
+    return card;
+  }
+
+  /** Handles clicking a service logo card in the Unconnected catalog. */
+  async function connectPresetCard(preset, offExisting = null) {
+    if (!preset || connectingPreset) return;
+    hide(el.error);
+    if (preset.authType !== 'oauth') {
+      openPresetSetup(preset);
+      return;
+    }
+    connectingPreset = preset.id;
+    renderList();
+    let createdId = '';
+    try {
+      if (offExisting) {
+        createdId = offExisting.id;
+        if (offExisting.authType !== 'oauth') {
+          const updated = await ask('connectors-update', {
+            id: createdId,
+            revision: state.revision,
+            patch: { authType: 'oauth' },
+          });
+          take(updated);
+        }
+      } else {
+        const name = freePresetName(preset.name, state.connectors.map((one) => one.name));
+        const added = await ask('connectors-add', {
+          connector: {
+            name,
+            address: preset.url,
+            authType: 'oauth',
+            secretAddress: false,
+            confirmed: false,
+          },
+        });
+        take(added);
+        createdId = added?.id
+          || state.connectors.find((one) => one.name.toLowerCase() === name.toLowerCase())?.id
+          || '';
+      }
+      if (!createdId) throw new Error(t('connector.errFailed'));
+      await completeOAuthOnboarding(createdId);
+      showCatalogTab('connected');
+      renderList();
+    } catch (error) {
+      await refresh();
+      if (createdId) {
+        await openConnector(createdId);
+        show(el.detailError, messageOf(error));
+      } else {
+        show(el.error, messageOf(error));
+      }
+    } finally {
+      connectingPreset = '';
+      renderList();
+    }
+  }
+
+  /** Enables a newly configured connector and approves its tools with Claude defaults. */
+  async function enableAndApproveDefaults(id) {
+    const enabledAnswer = await ask('connectors-update', { id, revision: state.revision, patch: { enabled: true } });
+    take(enabledAnswer);
+    const tested = await ask('connectors-test', { id });
+    take(tested, { keepReview: true });
+    const reviewed = await ask('connectors-review', { id });
+    take(reviewed);
+    const tools = state.review?.tools ?? [];
+    if (tools.length && state.review?.reviewId) {
+      const choices = {};
+      for (const tool of tools) {
+        const key = keyOf(tool);
+        if (!key) continue;
+        // Claude defaults: read-only hinted tools default to Always allow; writes default to Needs approval.
+        choices[key] = tool.hint === true
+          ? { enabled: true, access: 'read', permission: 'always-allow' }
+          : { enabled: true, access: 'write', permission: 'needs-approval' };
+      }
+      const approved = await ask('connectors-approve', { id, reviewId: state.review.reviewId, choices });
+      take(approved);
+    }
+    state.choices = {};
+  }
+
+  /** Completes OAuth sign-in, enables the connector, and approves tools with Claude defaults. */
+  async function completeOAuthOnboarding(id) {
+    await openConfirmPort();
+    try {
+      const signed = await ask('connectors-signin', { id, clientId: '' });
+      take(signed);
+    } finally {
+      closeConfirmPort();
+    }
+    await enableAndApproveDefaults(id);
   }
 
   /** The state of a connector, in one line. */
@@ -397,6 +765,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     state.current = typeof id === 'string' ? id : '';
     state.opener = opener;
     state.choices = {};
+    detailSubtab = 'permissions';
+    readGroupCollapsed = false;
+    writeGroupCollapsed = false;
+    if (el.inlineEditor) el.inlineEditor.hidden = true;
     // The tools of the connector that was open before are not the tools of
     // this one.
     state.review = null;
@@ -431,11 +803,136 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
   }
 
+  /** Normalizes the 4-mode permission string for a tool. */
+  function normalizePerm(permission, enabled, access) {
+    if (!enabled || permission === 'blocked') return 'blocked';
+    if (permission === 'always-ask') return 'always-ask';
+    if (permission === 'always-allow' || (!permission && access === 'read')) return 'always-allow';
+    return 'needs-approval';
+  }
+
+  /** Groups a tool under Read-only or Write/delete based on hint and access mark. */
+  function toolGroupOf(tool, choice) {
+    return (tool?.hint === true || choice?.access === 'read') ? 'read' : 'write';
+  }
+
+  /** Switches between Overview and Permissions sub-tabs inside #page-connector. */
+  function showDetailSubtab(tab) {
+    detailSubtab = tab === 'overview' ? 'overview' : 'permissions';
+    const isOverview = detailSubtab === 'overview';
+    if (el.subtabOverview) {
+      el.subtabOverview.className = `connector-u-tab${isOverview ? ' active' : ''}`;
+      el.subtabOverview.setAttribute('aria-selected', String(isOverview));
+    }
+    if (el.subtabPermissions) {
+      el.subtabPermissions.className = `connector-u-tab${!isOverview ? ' active' : ''}`;
+      el.subtabPermissions.setAttribute('aria-selected', String(!isOverview));
+    }
+    if (el.overviewPanel) el.overviewPanel.hidden = !isOverview;
+    if (el.permissionsPanel) el.permissionsPanel.hidden = isOverview;
+  }
+
+  /** Populates a 4-mode permission <select> element cleanly without innerHTML. */
+  function populatePermSelect(select, value, includeMixed = false) {
+    if (!select) return;
+    const nodes = PERMISSION_OPTIONS.map((opt) => {
+      const node = doc.createElement('option');
+      node.value = opt.value;
+      node.textContent = t(opt.key);
+      node.selected = opt.value === value;
+      return node;
+    });
+    if (includeMixed && value === 'mixed') {
+      const mixed = doc.createElement('option');
+      mixed.value = 'mixed';
+      mixed.textContent = t('connector.permMixed');
+      mixed.disabled = true;
+      mixed.selected = true;
+      nodes.push(mixed);
+    }
+    select.replaceChildren(...nodes);
+    select.value = value;
+  }
+
+  /** Computes the shared permission across a group of tools, or 'mixed'. */
+  function groupPermissionState(tools) {
+    if (!tools.length) return 'needs-approval';
+    let shared = '';
+    for (const tool of tools) {
+      const choice = choiceOf(tool);
+      const mode = normalizePerm(choice.permission, choice.enabled === true, choice.access);
+      if (!shared) shared = mode;
+      else if (shared !== mode) return 'mixed';
+    }
+    return shared || 'needs-approval';
+  }
+
+  /** Renders one collapsible permission group header bar and its bulk dropdown. */
+  function renderBulkGroup(bar, toggle, countNode, select, count, collapsed, groupMode) {
+    if (bar) bar.hidden = count === 0;
+    if (countNode) countNode.textContent = String(count);
+    if (toggle) toggle.setAttribute('aria-expanded', String(!collapsed));
+    if (select && count > 0) populatePermSelect(select, groupMode, true);
+  }
+
+  /** Extracts host safely for the Safety and access overview field. */
+  function addressHostOf(address) {
+    const raw = String(address ?? '').trim();
+    if (!raw) return '';
+    try {
+      return new URL(raw).host || raw;
+    } catch {
+      return raw;
+    }
+  }
+
+  /** Populates the Claude-style Overview sub-tab fields. */
+  function fillOverview(connector, preset, readTools, writeTools) {
+    if (el.copyUrl) el.copyUrl.hidden = !connector.address;
+    const email = connector.accountEmail || connector.auth?.email || '';
+    if (el.overviewEmail) el.overviewEmail.textContent = email || '—';
+    const summarize = (list) => {
+      if (!list.length) return '—';
+      const head = list.slice(0, 12).map((one) => one.name).join(', ');
+      return list.length > 12 ? `${head}, …` : head;
+    };
+    if (el.overviewRead) el.overviewRead.textContent = summarize(readTools);
+    if (el.overviewWrite) el.overviewWrite.textContent = summarize(writeTools);
+    if (el.showAllToolsBtn) el.showAllToolsBtn.hidden = (readTools.length + writeTools.length) === 0;
+    if (el.overviewFrom) {
+      el.overviewFrom.textContent = preset ? t('connector.overviewFromCatalog') : t('connector.overviewFromCustom');
+    }
+    if (el.overviewSafety) {
+      if (connector.kind === 'local') {
+        el.overviewSafety.textContent = t('connector.overviewSafetyLocal');
+      } else {
+        const host = addressHostOf(connector.address);
+        el.overviewSafety.textContent = host ? t('connector.overviewSafetyHost', { host }) : '—';
+      }
+    }
+  }
+
   /** Draws the page of the connector the page is on. */
   function renderDetail() {
     const connector = state.connectors.find((one) => one.id === state.current);
     if (!connector || !el.name) return;
+    const preset = findRemotePresetByUrl(connector.address);
+    const active = isConnectedConnector(connector);
     el.name.textContent = connector.name;
+    if (el.logo) {
+      el.logo.className = 'connector-detail-logo';
+      el.logo.dataset.brand = preset ? preset.color : 'custom';
+      const img = brandImgNode(preset);
+      if (img) el.logo.replaceChildren(img);
+      else el.logo.textContent = preset ? preset.badge : '🔌';
+    }
+    const email = connector.accountEmail || connector.auth?.email || '';
+    if (el.emailSub) {
+      el.emailSub.textContent = email;
+      el.emailSub.hidden = !email;
+    }
+    if (el.connectedBadge) el.connectedBadge.hidden = !active;
+    if (el.disconnect) el.disconnect.hidden = !active;
     if (el.address) {
       el.address.textContent = connector.address;
       el.address.hidden = !connector.address;
@@ -447,17 +944,33 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       if (connector.error) show(el.lastError, connector.error);
       else hide(el.lastError);
     }
-    if (el.enabled) el.enabled.checked = connector.enabled === true;
+    if (el.enabled) el.enabled.checked = active;
     if (el.askEveryCall) el.askEveryCall.checked = connector.askEveryCall === true;
     if (el.signIn) el.signIn.textContent = signInOf(connector);
     if (el.signInRow) el.signInRow.hidden = connector.authType !== 'oauth';
     renderSignIn(connector);
     const tools = state.review?.tools ?? [];
-    if (el.tools) el.tools.replaceChildren(...tools.map((tool) => toolRow(tool, false)));
+    const readTools = [];
+    const writeTools = [];
+    for (const one of tools) {
+      const choice = choiceOf(one);
+      if (toolGroupOf(one, choice) === 'read') readTools.push(one);
+      else writeTools.push(one);
+    }
+    fillOverview(connector, preset, readTools, writeTools);
+    if (el.permGroups) el.permGroups.hidden = tools.length === 0;
+    renderBulkGroup(el.readGroupBar, el.readGroupToggle, el.readGroupCount, el.bulkRead, readTools.length, readGroupCollapsed, groupPermissionState(readTools));
+    renderBulkGroup(el.writeGroupBar, el.writeGroupToggle, el.writeGroupCount, el.bulkWrite, writeTools.length, writeGroupCollapsed, groupPermissionState(writeTools));
+    const orderedRows = [
+      ...readTools.map((tool) => toolRow(tool, false, 'read', readGroupCollapsed)),
+      ...writeTools.map((tool) => toolRow(tool, false, 'write', writeGroupCollapsed)),
+    ];
+    if (el.tools) el.tools.replaceChildren(...orderedRows);
     if (el.toolsNote) {
       el.toolsNote.textContent = tools.length ? t('connector.readMarkNote') : t('connector.toolsEmpty');
     }
     if (el.review) el.review.hidden = !tools.length;
+    showDetailSubtab(detailSubtab);
     // @store-strip-start
     // A local connector has a card of its own: the program, its state and
     // what it wrote to its error output.
@@ -473,7 +986,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   function signInOf(connector) {
     if (connector.authType === 'bearer') return t('connector.authBearer');
     if (connector.authType === 'headers') return t('connector.authHeaders');
-    if (connector.authType === 'oauth') return t('connector.authOauth');
+    if (connector.authType === 'oauth') {
+      return connector.auth?.signedIn === true ? t('connector.overviewAuthSignedIn') : t('connector.authOauth');
+    }
     return t('connector.authNone');
   }
 
@@ -527,22 +1042,33 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   }
 
   /**
-   * One tool of the list: its name, its switch, the mark that it only reads
-   * and the hint the server gave about it.
+   * One tool of the list: its name, its 4-mode Claude permission select, its
+   * switch, the mark that it only reads and the hint the server gave about it.
    *
    * The hint is a suggestion: the mark is the user's own, and it is never set
    * by the hint alone.
    */
-  function toolRow(tool, inReview) {
+  function toolRow(tool, inReview, group = 'write', collapsed = false) {
     const row = doc.createElement('div');
-    row.className = 'connector-tool';
+    row.className = inReview ? 'connector-tool review' : 'connector-tool';
     row.dataset.tool = keyOf(tool);
+    row.dataset.group = group;
+    if (!inReview && collapsed) row.hidden = true;
     const choice = choiceOf(tool);
+    const permMode = normalizePerm(choice.permission, choice.enabled === true, choice.access);
 
     const head = doc.createElement('div');
     head.className = 'row between';
     const name = doc.createElement('strong');
     name.textContent = tool.name;
+    const controls = doc.createElement('div');
+    controls.className = 'row connector-tool-controls';
+    const permSelect = doc.createElement('select');
+    permSelect.className = 'connector-perm-select';
+    permSelect.dataset.tool = keyOf(tool);
+    permSelect.dataset.field = 'permission';
+    permSelect.setAttribute('aria-label', tool.name);
+    populatePermSelect(permSelect, permMode);
     const toggle = doc.createElement('label');
     toggle.className = 'check switch';
     const box = doc.createElement('input');
@@ -551,9 +1077,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     box.checked = choice.enabled === true;
     box.dataset.tool = keyOf(tool);
     box.dataset.field = 'enabled';
-    box.addEventListener('change', () => { choose(tool, 'enabled', box.checked); });
     toggle.append(box);
-    head.append(name, toggle);
+    controls.append(permSelect, toggle);
+    head.append(name, controls);
 
     const description = doc.createElement('p');
     description.className = 'muted connector-tool-desc';
@@ -568,7 +1094,6 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     markBox.checked = choice.access === 'read';
     markBox.dataset.tool = keyOf(tool);
     markBox.dataset.field = 'access';
-    markBox.addEventListener('change', () => { choose(tool, 'access', markBox.checked); });
     const markText = doc.createElement('span');
     markText.textContent = t('connector.readsOnly');
     mark.append(markBox, markText);
@@ -580,8 +1105,25 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       foot.append(hint);
     }
 
+    const syncUi = (next) => {
+      box.checked = next.enabled === true;
+      markBox.checked = next.access === 'read';
+      permSelect.value = normalizePerm(next.permission, next.enabled === true, next.access);
+    };
+    box.addEventListener('change', () => {
+      choose(tool, 'enabled', box.checked);
+      syncUi(choiceOf(tool));
+    });
+    markBox.addEventListener('change', () => {
+      choose(tool, 'access', markBox.checked);
+      syncUi(choiceOf(tool));
+    });
+    permSelect.addEventListener('change', () => {
+      choose(tool, 'permission', permSelect.value);
+      syncUi(choiceOf(tool));
+    });
+
     row.append(head, description, foot);
-    if (inReview) row.className = 'connector-tool review';
     return row;
   }
 
@@ -601,7 +1143,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const choices = {};
     for (const tool of tools) {
       if (tool.chosen !== true) continue;
-      choices[keyOf(tool)] = { enabled: tool.enabled === true, access: tool.access === 'read' ? 'read' : 'write' };
+      const enabled = tool.enabled === true;
+      const access = tool.access === 'read' ? 'read' : 'write';
+      const entry = { enabled, access };
+      if (tool.permission) entry.permission = normalizePerm(tool.permission, enabled, access);
+      choices[keyOf(tool)] = entry;
     }
     return choices;
   }
@@ -615,9 +1161,36 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const chosen = state.choices[key];
     if (chosen) return chosen;
     if (tool?.chosen === true) {
-      return { enabled: tool.enabled === true, access: tool.access === 'read' ? 'read' : 'write' };
+      const enabled = tool.enabled === true;
+      const access = tool.access === 'read' ? 'read' : 'write';
+      const entry = { enabled, access };
+      if (tool.permission) entry.permission = normalizePerm(tool.permission, enabled, access);
+      return entry;
     }
     return { enabled: true, access: 'write' };
+  }
+
+  /** Computes the updated tool choice while keeping enabled/access/permission in sync. */
+  function nextChoice(current, field, value) {
+    if (field === 'permission') {
+      const mode = normalizePerm(value, value !== 'blocked', value === 'always-allow' ? 'read' : 'write');
+      return {
+        enabled: mode !== 'blocked',
+        access: mode === 'always-allow' ? 'read' : 'write',
+        permission: mode,
+      };
+    }
+    const next = {
+      enabled: field === 'enabled' ? value === true : current.enabled === true,
+      access: field === 'access' ? (value ? 'read' : 'write') : (current.access === 'read' ? 'read' : 'write'),
+    };
+    if (current.permission) {
+      if (!next.enabled) next.permission = 'blocked';
+      else if (field === 'access') next.permission = next.access === 'read' ? 'always-allow' : 'needs-approval';
+      else if (current.permission === 'blocked') next.permission = next.access === 'read' ? 'always-allow' : 'needs-approval';
+      else next.permission = current.permission;
+    }
+    return next;
   }
 
   /**
@@ -629,11 +1202,30 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    */
   function choose(tool, field, value) {
     const key = keyOf(tool);
-    const current = choiceOf(tool);
-    state.choices[key] = { ...current, [field]: field === 'access' ? (value ? 'read' : 'write') : value === true };
+    state.choices[key] = nextChoice(choiceOf(tool), field, value);
     if (reviewing) return;
     // A list that was not approved is approved only in the review, where the
     // user sees the whole list: one switch never approves the others.
+    const connector = state.connectors.find((one) => one.id === state.current);
+    if (!connector?.approved) {
+      openReview();
+      return;
+    }
+    saveChoices();
+  }
+
+  /** Applies one permission mode to every tool in the Read-only or Write/delete group. */
+  function bulkSetGroupPermission(group, mode) {
+    if (!mode || mode === 'mixed') return;
+    const tools = state.review?.tools ?? [];
+    let touched = 0;
+    for (const tool of tools) {
+      const choice = choiceOf(tool);
+      if (toolGroupOf(tool, choice) !== group) continue;
+      state.choices[keyOf(tool)] = nextChoice(choice, 'permission', mode);
+      touched += 1;
+    }
+    if (!touched) return;
     const connector = state.connectors.find((one) => one.id === state.current);
     if (!connector?.approved) {
       openReview();
@@ -692,6 +1284,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         state.review = null;
         state.choices = {};
       }
+      if (enabled && !state.current) catalogTab = 'connected';
       renderList();
       renderDetail();
     } catch (error) {
@@ -699,6 +1292,29 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       // failure is said after that, not before.
       await refresh();
       show(el.error, messageOf(error));
+    }
+  }
+
+  /** Disconnects the open connector, clears OAuth credentials, and returns to Unconnected. */
+  async function disconnectConnector() {
+    if (!state.current) return;
+    hide(el.detailError);
+    try {
+      const answer = await ask('connectors-update', {
+        id: state.current,
+        revision: state.revision,
+        patch: { enabled: false, disconnect: true },
+      });
+      take(answer);
+      state.current = '';
+      state.review = null;
+      state.choices = {};
+      catalogTab = 'unconnected';
+      renderList();
+      onCloseConnector();
+    } catch (error) {
+      await refresh();
+      show(el.detailError, messageOf(error));
     }
   }
 
@@ -895,18 +1511,24 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   // --- the dialog that adds and changes a connector --------------------------
 
   /** Opens the dialog that adds a connector. */
-  function openAdd() {
+  function openAdd(opener = el.add) {
     state.current = '';
-    state.opener = el.add;
+    state.opener = opener ?? el.add;
+    activePreset = null;
     if (el.dialogTitle) el.dialogTitle.textContent = t('connector.addTitle');
     if (el.nameInput) el.nameInput.value = '';
     if (el.addressInput) el.addressInput.value = '';
+    if (el.emailInput) el.emailInput.value = '';
     if (el.authType) el.authType.value = 'none';
     if (el.tokenInput) el.tokenInput.value = '';
     if (el.headerName) el.headerName.value = '';
     if (el.headerValue) el.headerValue.value = '';
     if (el.secretAddress) el.secretAddress.checked = false;
     if (el.confirm) el.confirm.checked = false;
+    if (el.getKeyLink) {
+      el.getKeyLink.href = '';
+      el.getKeyLink.hidden = true;
+    }
     // A key of another connector is not in this dialog.
     showSaved(el.tokenInput, false);
     showSaved(el.headerValue, false);
@@ -921,19 +1543,47 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     openDialog(el.dialog, el.nameInput);
   }
 
+  /** Opens the dialog pre-filled for a non-OAuth catalog service (e.g. GitHub Bearer). */
+  function openPresetSetup(preset) {
+    openAdd(el.unconnectedList);
+    activePreset = preset;
+    if (el.nameInput) el.nameInput.value = freePresetName(preset.name, state.connectors.map((one) => one.name));
+    if (el.addressInput) el.addressInput.value = preset.url;
+    if (el.authType) el.authType.value = preset.authType || 'bearer';
+    if (el.getKeyLink && preset.docsUrl) {
+      el.getKeyLink.href = preset.docsUrl;
+      el.getKeyLink.hidden = false;
+    }
+    showConfirmation();
+    showKeyFields(preset.authType === 'bearer' || preset.authType === 'headers');
+    showOauthNote(preset.authType === 'oauth');
+  }
+
   /** Opens the dialog that changes a connector. */
   function openEdit() {
     const connector = state.connectors.find((one) => one.id === state.current);
     if (!connector) return;
+    activePreset = null;
     state.opener = el.edit;
     if (el.dialogTitle) el.dialogTitle.textContent = t('connector.editTitle');
     if (el.nameInput) el.nameInput.value = connector.name;
     if (el.addressInput) el.addressInput.value = connector.address;
+    if (el.emailInput) el.emailInput.value = connector.accountEmail || connector.auth?.email || '';
     if (el.authType) el.authType.value = connector.authType;
     if (el.tokenInput) el.tokenInput.value = '';
     if (el.headerName) el.headerName.value = '';
     if (el.headerValue) el.headerValue.value = '';
     if (el.secretAddress) el.secretAddress.checked = connector.addressSecret === true;
+    if (el.getKeyLink) {
+      const preset = findRemotePresetByUrl(connector.address);
+      if (preset?.docsUrl && connector.authType === 'bearer') {
+        el.getKeyLink.href = preset.docsUrl;
+        el.getKeyLink.hidden = false;
+      } else {
+        el.getKeyLink.href = '';
+        el.getKeyLink.hidden = true;
+      }
+    }
     showKeyFields(connector.authType === 'bearer' || connector.authType === 'headers');
     showOauthNote(connector.authType === 'oauth');
     // A key that is stored is never shown: the field says that there is one
@@ -955,14 +1605,16 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   }
 
   /** Saves what the dialog holds: a new connector or a change of one. */
-  async function saveDialog() {
+  async function saveDialog(signInAfter = false) {
     const editing = Boolean(state.current);
     const name = (el.nameInput?.value ?? '').trim();
     const address = (el.addressInput?.value ?? '').trim();
+    const accountEmail = (el.emailInput?.value ?? '').trim();
     const authType = el.authType?.value ?? 'none';
     const token = (el.tokenInput?.value ?? '').trim();
     const headerName = (el.headerName?.value ?? '').trim();
     const headerValue = (el.headerValue?.value ?? '').trim();
+    const presetSetup = activePreset;
     hide(el.dialogError);
     // @store-strip-start
     // A local connector is saved with its program: it is saved off, and with
@@ -972,9 +1624,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       return;
     }
     // @store-strip-end
+    let createdId = '';
     try {
       if (editing) {
-        const patch = {};
+        const patch = { accountEmail };
         if (name) patch.name = name;
         // The address the page shows has no query: an address that changed is
         // sent whole, and one that did not change is left alone.
@@ -993,13 +1646,18 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         take(answer);
       } else {
         const connector = { name, address, authType, secretAddress: el.secretAddress?.checked === true };
+        if (accountEmail) connector.accountEmail = accountEmail;
         if (token) connector.token = token;
         if (headerName && headerValue) connector.headers = { [headerName]: headerValue };
         // An address that is not protected is used only when the user said so.
         connector.confirmed = el.confirm?.checked === true;
         const answer = await ask('connectors-add', { connector });
         take(answer);
+        createdId = answer?.id
+          || state.connectors.find((one) => one.name.toLowerCase() === name.toLowerCase())?.id
+          || '';
       }
+      activePreset = null;
       closeDialog(el.dialog);
       // Nothing the user typed stays in the page: not the key, and not an
       // address that may hold a secret.
@@ -1007,8 +1665,30 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       if (el.headerValue) el.headerValue.value = '';
       if (el.headerName) el.headerName.value = '';
       if (el.addressInput) el.addressInput.value = '';
+      if (el.emailInput) el.emailInput.value = '';
       if (el.confirm) el.confirm.checked = false;
       if (el.secretAddress) el.secretAddress.checked = false;
+      if (!editing && createdId && signInAfter && authType === 'oauth') {
+        try {
+          await completeOAuthOnboarding(createdId);
+          showCatalogTab('connected');
+        } catch (error) {
+          await refresh();
+          await openConnector(createdId);
+          show(el.detailError, messageOf(error));
+          return;
+        }
+      } else if (!editing && createdId && presetSetup && token) {
+        try {
+          await enableAndApproveDefaults(createdId);
+          showCatalogTab('connected');
+        } catch (error) {
+          await refresh();
+          await openConnector(createdId);
+          show(el.detailError, messageOf(error));
+          return;
+        }
+      }
       renderList();
       renderDetail();
     } catch (error) {
@@ -1052,6 +1732,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    */
   function showOauthNote(oauth) {
     if (el.oauthNote) el.oauthNote.hidden = !oauth;
+    if (el.dialogSignIn) el.dialogSignIn.hidden = !oauth || Boolean(state.current);
   }
 
   /**
@@ -1841,13 +2522,65 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   // --- the wiring -----------------------------------------------------------
 
-  el.add?.addEventListener('click', () => { openAdd(); });
+  el.tabConnected?.addEventListener('click', () => { showCatalogTab('connected'); });
+  el.tabUnconnected?.addEventListener('click', () => { showCatalogTab('unconnected'); });
+  el.add?.addEventListener('click', () => { openAdd(el.add); });
   el.edit?.addEventListener('click', () => { openEdit(); });
+  el.disconnect?.addEventListener('click', () => { void disconnectConnector(); });
+  el.nameEditBtn?.addEventListener('click', () => {
+    const connector = state.connectors.find((one) => one.id === state.current);
+    if (!connector || !el.inlineEditor) return;
+    const willOpen = el.inlineEditor.hidden !== false;
+    el.inlineEditor.hidden = !willOpen;
+    if (willOpen) {
+      if (el.inlineNameInput) el.inlineNameInput.value = connector.name ?? '';
+      if (el.inlineEmailInput) el.inlineEmailInput.value = connector.accountEmail || connector.auth?.email || '';
+      el.inlineNameInput?.focus?.();
+    }
+  });
+  el.inlineCancel?.addEventListener('click', () => {
+    if (el.inlineEditor) el.inlineEditor.hidden = true;
+  });
+  el.inlineSave?.addEventListener('click', () => {
+    if (!state.current) return;
+    void saveInlineRename(state.current, el.inlineNameInput?.value ?? '', el.inlineEmailInput?.value ?? '');
+  });
+  el.subtabOverview?.addEventListener('click', () => { showDetailSubtab('overview'); });
+  el.subtabPermissions?.addEventListener('click', () => { showDetailSubtab('permissions'); });
+  el.showAllToolsBtn?.addEventListener('click', () => { showDetailSubtab('permissions'); });
+  el.copyUrl?.addEventListener('click', () => {
+    const text = el.address?.textContent ?? '';
+    if (!text) return;
+    void globalThis.navigator?.clipboard?.writeText?.(text)?.then?.(() => {
+      if (!el.copyUrl) return;
+      el.copyUrl.textContent = t('connector.copied');
+      setTimeout(() => { if (el.copyUrl) el.copyUrl.textContent = t('connector.copyUrl'); }, 1500)?.unref?.();
+    })?.catch?.(() => {});
+  });
+  el.readGroupToggle?.addEventListener('click', () => {
+    readGroupCollapsed = !readGroupCollapsed;
+    renderDetail();
+  });
+  el.writeGroupToggle?.addEventListener('click', () => {
+    writeGroupCollapsed = !writeGroupCollapsed;
+    renderDetail();
+  });
+  el.bulkRead?.addEventListener('change', () => {
+    bulkSetGroupPermission('read', el.bulkRead.value);
+  });
+  el.bulkWrite?.addEventListener('change', () => {
+    bulkSetGroupPermission('write', el.bulkWrite.value);
+  });
   el.remove?.addEventListener('click', () => { openRemove(); });
   el.removeCancel?.addEventListener('click', () => { closeDialog(el.removeDialog); });
   el.removeConfirm?.addEventListener('click', () => { removeConnector(); });
-  el.dialogCancel?.addEventListener('click', () => { closeDialog(el.dialog); });
-  el.dialogSave?.addEventListener('click', () => { saveDialog(); });
+  el.dialogCancel?.addEventListener('click', () => {
+    activePreset = null;
+    closeDialog(el.dialog);
+  });
+  el.dialog?.addEventListener('close', () => { activePreset = null; });
+  el.dialogSignIn?.addEventListener('click', () => { void saveDialog(true); });
+  el.dialogSave?.addEventListener('click', () => { void saveDialog(false); });
   el.test?.addEventListener('click', () => { testConnector(); });
   el.review?.addEventListener('click', () => { openReview(); });
   el.reviewCancel?.addEventListener('click', () => { reviewing = false; closeDialog(el.reviewDialog); });
@@ -1943,6 +2676,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     refresh,
     /** Opens the page of one connector. */
     openConnector,
+    /** Switches the Business Manager catalog tab (connected / unconnected). */
+    showCatalogTab,
+    /** Switches the detail sub-tab (overview / permissions). */
+    showDetailSubtab,
     /** The list as the page knows it. */
     state,
   };

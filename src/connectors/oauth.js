@@ -495,6 +495,26 @@ export function parseAuthorizationCallback(raw, { expectedState = '', redirectUr
   return { code };
 }
 
+/** Extracts an email or username claim from an OAuth JWT payload when present. */
+function extractJwtEmail(token) {
+  if (typeof token !== 'string') return '';
+  const parts = token.split('.');
+  if (parts.length < 2) return '';
+  try {
+    const base64 = parts[1].replaceAll('-', '+').replaceAll('_', '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const bytes = Uint8Array.from(atob(padded), (ch) => ch.charCodeAt(0));
+    const claims = JSON.parse(new TextDecoder().decode(bytes));
+    for (const key of ['email', 'preferred_username', 'upn']) {
+      const value = typeof claims?.[key] === 'string' ? claims[key].trim() : '';
+      if (value && value.length <= 160) return value;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 /** The tokens of an answer of the token endpoint. */
 function tokensFrom(document, { previous = null, now = () => Date.now() } = {}) {
   const access = typeof document?.access_token === 'string' ? document.access_token : '';
@@ -505,6 +525,12 @@ function tokensFrom(document, { previous = null, now = () => Date.now() } = {}) 
   const refresh = typeof document?.refresh_token === 'string' && document.refresh_token
     ? document.refresh_token
     : (previous?.refresh ?? '');
+  const docEmail = typeof document?.email === 'string' ? document.email.trim()
+    : (typeof document?.user?.email === 'string' ? document.user.email.trim() : '');
+  const email = extractJwtEmail(document?.id_token)
+    || extractJwtEmail(access)
+    || (docEmail.length <= 160 ? docEmail : '')
+    || (typeof previous?.email === 'string' ? previous.email : '');
   return {
     access,
     refresh,
@@ -514,6 +540,7 @@ function tokensFrom(document, { previous = null, now = () => Date.now() } = {}) 
     // refuses it.
     expiresAt: hasExpiry ? now() + document.expires_in * 1000 : 0,
     scope: typeof document?.scope === 'string' ? document.scope : (previous?.scope ?? ''),
+    ...(email ? { email } : {}),
   };
 }
 

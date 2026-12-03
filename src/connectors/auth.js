@@ -351,10 +351,10 @@ export function createAuthProvider({
     const type = item?.auth?.type ?? 'none';
     if (type !== 'oauth') {
       const built = buildAuth(item?.auth ?? {});
-      return { method: type, signedIn: type === 'none' || built.headers.length > 0, needsSignIn: false, issuer: '', clientId: '', expiresAt: 0, signedOut: false };
+      return { method: type, signedIn: type === 'none' || built.headers.length > 0, needsSignIn: false, issuer: '', clientId: '', expiresAt: 0, signedOut: false, email: '' };
     }
     const record = await readAuthRecord(item.id);
-    if (!record) return { method: 'oauth', signedIn: false, needsSignIn: true, issuer: '', clientId: '', expiresAt: 0, signedOut: false };
+    if (!record) return { method: 'oauth', signedIn: false, needsSignIn: true, issuer: '', clientId: '', expiresAt: 0, signedOut: false, email: '' };
     // A record that was signed out, or whose token is gone, asks to sign in
     // again: the page says so, and the button says so too.
     const signedOut = record.signedOut === true || Number.isFinite(record.signedOutAt);
@@ -366,6 +366,7 @@ export function createAuthProvider({
       clientId: record.clientId ?? '',
       expiresAt: record.tokens?.expiresAt ?? 0,
       signedOut,
+      email: typeof record.tokens?.email === 'string' ? record.tokens.email : '',
       error: signedOut ? 'This connector has to be signed in again.' : '',
     };
   }
@@ -480,6 +481,7 @@ export function createAuthProvider({
         issuer: record.issuer,
         clientId: record.clientId,
         expiresAt: record.tokens?.expiresAt ?? 0,
+        email: typeof record.tokens?.email === 'string' ? record.tokens.email : '',
       };
     } catch (error) {
       pending.delete(item.id);

@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { createConnectorsUi } from '../src/sidepanel/connectors.js';
+import { REMOTE_PRESETS } from '../src/connectors/remote-presets.js';
 import { setLanguage, t } from '../src/sidepanel/i18n.js';
 
 // A DOM with just enough of itself to draw in. It is deliberately plainer
@@ -158,15 +159,24 @@ class FakeDocument {
 
 /** Every id the page looks for. */
 const IDS = [
-  'connectorsList', 'connectorsEmpty', 'connectorsError', 'connectorsAdd', 'sumConnectors',
-  'connectorName', 'connectorAddress', 'connectorSignIn', 'connectorSignInRow', 'connectorSignIn',
-  'connectorSignInState', 'connectorSignInBtn', 'connectorSignOutBtn', 'connectorClientIdField',
-  'connectorClientIdInput', 'connectorOauthNote',
+  'connectorsList', 'connectorsUnconnectedList', 'connectorsTabConnected', 'connectorsTabUnconnected',
+  'connectorsConnectedCount', 'connectorsUnconnectedCount', 'connectorsConnectedPanel', 'connectorsUnconnectedPanel',
+  'connectorsEmpty', 'connectorsError', 'connectorsAdd', 'sumConnectors',
+  'connectorLogo', 'connectorName', 'connectorNameEditBtn', 'connectorEmailSub', 'connectorConnectedBadge', 'connectorDisconnect',
+  'connectorInlineEditor', 'connectorInlineNameInput', 'connectorInlineEmailInput', 'connectorInlineCancel', 'connectorInlineSave',
+  'connectorSubtabOverview', 'connectorSubtabPermissions', 'connectorOverviewPanel', 'connectorPermissionsPanel',
+  'connectorAddress', 'connectorCopyUrl', 'connectorOverviewEmail', 'connectorOverviewRead', 'connectorOverviewWrite',
+  'connectorShowAllToolsBtn', 'connectorOverviewFrom', 'connectorOverviewSafety',
+  'connectorSignIn', 'connectorSignInRow', 'connectorSignInState', 'connectorSignInBtn', 'connectorSignOutBtn',
+  'connectorClientIdField', 'connectorClientIdInput', 'connectorOauthNote',
   'connectorEnabled', 'connectorAskEveryCall', 'connectorTest', 'connectorEdit', 'connectorRemove',
-  'connectorStatus', 'connectorError', 'connectorLastError', 'connectorTools', 'connectorToolsNote', 'connectorReview',
-  'connectorDialog', 'connectorDialogTitle', 'connectorDialogError', 'connectorDialogCancel',
-  'connectorDialogSave', 'connectorNameInput', 'connectorAddressInput', 'connectorAuthType',
-  'connectorTokenField', 'connectorTokenInput', 'connectorHeadersField', 'connectorHeaderName',
+  'connectorStatus', 'connectorError', 'connectorLastError',
+  'connectorPermGroups', 'connectorReadGroupBar', 'connectorReadGroupToggle', 'connectorReadGroupCount', 'connectorBulkRead',
+  'connectorWriteGroupBar', 'connectorWriteGroupToggle', 'connectorWriteGroupCount', 'connectorBulkWrite',
+  'connectorTools', 'connectorToolsNote', 'connectorReview',
+  'connectorDialog', 'connectorDialogTitle', 'connectorDialogError', 'connectorDialogCancel', 'connectorDialogSignIn',
+  'connectorDialogSave', 'connectorNameInput', 'connectorAddressInput', 'connectorEmailInput', 'connectorAuthType',
+  'connectorTokenField', 'connectorTokenInput', 'connectorGetKeyLink', 'connectorHeadersField', 'connectorHeaderName',
   'connectorHeaderValue', 'connectorSecretAddress', 'connectorTabWebsite', 'connectorTabLocal',
   'connectorTabImport', 'connectorPanelWebsite', 'connectorPanelLocal',
   'connectorLocalPresets', 'connectorLocalFields', 'connectorLocalCustomBtn', 'connectorLocalCustom',
@@ -291,6 +301,8 @@ function fakeWorker() {
         name: payload.connector?.name,
         kind: isLocal ? 'local' : 'remote',
         address: isLocal ? '' : payload.connector?.address,
+        accountEmail: payload.connector?.accountEmail ?? '',
+        authType: payload.connector?.authType ?? 'none',
         hasKey: Boolean(payload.connector?.token),
         local: isLocal ? { ...payload.connector.local, hasEnv: Object.keys(payload.connector.local?.env ?? {}).length > 0 } : null,
       });
@@ -303,8 +315,11 @@ function fakeWorker() {
         ? {
           ...one,
           ...(payload.patch?.enabled !== undefined ? { enabled: payload.patch.enabled } : {}),
+          ...(payload.patch?.disconnect ? { enabled: false } : {}),
           ...(payload.patch?.askEveryCall !== undefined ? { askEveryCall: payload.patch.askEveryCall } : {}),
           ...(payload.patch?.name ? { name: payload.patch.name } : {}),
+          ...(payload.patch?.accountEmail !== undefined ? { accountEmail: payload.patch.accountEmail } : {}),
+          ...(payload.patch?.authType ? { authType: payload.patch.authType } : {}),
           ...(payload.patch?.local ? { local: { ...payload.patch.local, hasEnv: Object.keys(payload.patch.local.env ?? {}).length > 0 } } : {}),
         }
         : one));
@@ -426,12 +441,14 @@ test('the list of the connectors is drawn with the state of every one of them', 
 
   await ui.refresh();
 
-  const rows = document.getElementById('connectorsList').children;
-  assert.equal(rows.length, 2);
-  assert.match(rows[0].textContent, /Acme/);
-  assert.match(rows[0].textContent, /Connected/);
-  assert.match(rows[1].textContent, /Notion/);
-  assert.match(rows[1].textContent, /Off/);
+  const connectedRows = document.getElementById('connectorsList').children;
+  assert.equal(connectedRows.length, 1);
+  assert.match(connectedRows[0].textContent, /Acme/);
+  assert.match(connectedRows[0].textContent, /Connected/);
+  const offRow = document.getElementById('connectorsUnconnectedList').children.find((node) => node.dataset.connector === 'c_2');
+  assert.ok(offRow, 'the off connector is in the Unconnected tab');
+  assert.match(offRow.textContent, /Notion/);
+  assert.match(offRow.textContent, /Off/);
   assert.equal(document.getElementById('connectorsEmpty').hidden, true);
   assert.match(document.getElementById('sumConnectors').textContent, /2/);
   assert.deepEqual(document.violations, []);
@@ -522,7 +539,7 @@ test('the switch of a connector is saved at once, with the revision the page rea
   const { document, ui } = makePage(worker);
   await ui.refresh();
 
-  const row = document.getElementById('connectorsList').children[0];
+  const row = document.getElementById('connectorsUnconnectedList').children.find((node) => node.dataset.connector === 'c_1');
   const box = row.inputs()[0];
   box.checked = true;
   box.dispatch('change');
@@ -542,7 +559,8 @@ test('a stale revision is refused and the page reads the list again', async () =
   await ui.refresh();
 
   worker.state.failure = Object.assign(new Error('The connector list changed; read it again.'), { code: 'conflict' });
-  const box = document.getElementById('connectorsList').children[0].inputs()[0];
+  const row = document.getElementById('connectorsUnconnectedList').children.find((node) => node.dataset.connector === 'c_1');
+  const box = row.inputs()[0];
   box.checked = true;
   box.dispatch('change');
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1038,4 +1056,159 @@ test('the page of the sign-in is in Arabic too', async () => {
   await tick();
   assert.match(document.getElementById('connectorConfirmText').textContent, /شبكة خاصة/);
   assert.match(document.getElementById('connectorConfirmReason').textContent, /نقطة تسليم التوكن/);
+});
+
+test('Business Manager catalog shows preset account count badge and switches tabs', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_p1',
+      name: 'Postora Work',
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      accountEmail: 'work@postora.cloud',
+      enabled: true,
+      approved: true,
+      status: 'ready',
+      toolCount: 3,
+    }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  assert.equal(document.getElementById('connectorsConnectedCount').textContent, '1');
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  assert.ok(postoraCard, 'Postora stays in catalog to add more accounts');
+  assert.match(postoraCard.textContent, /✓ 1/);
+  assert.match(postoraCard.textContent, /Add account/);
+
+  document.getElementById('connectorsTabUnconnected').dispatch('click');
+  assert.equal(document.getElementById('connectorsUnconnectedPanel').hidden, false);
+  assert.equal(document.getElementById('connectorsConnectedPanel').hidden, true);
+});
+
+test('clicking an OAuth catalog preset runs One-Click OAuth and approves Claude defaults', async () => {
+  const worker = fakeWorker();
+  worker.state.tools = [
+    tool({ name: 'list_posts', protocolName: 'list_posts', hint: true }),
+    tool({ name: 'publish_post', protocolName: 'publish_post', hint: false }),
+  ];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  const trigger = postoraCard.all().find((node) => node.tagName === 'BUTTON');
+  trigger.dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+  await tick();
+
+  const addCall = worker.calls.find((one) => one.type === 'connectors-add');
+  assert.ok(addCall);
+  assert.equal(addCall.payload.connector.address, 'https://api.postora.cloud/functions/v1/mcp');
+  assert.equal(addCall.payload.connector.authType, 'oauth');
+  const approveCall = worker.calls.find((one) => one.type === 'connectors-approve');
+  assert.ok(approveCall);
+  assert.deepEqual(approveCall.payload.choices, {
+    list_posts: { enabled: true, access: 'read', permission: 'always-allow' },
+    publish_post: { enabled: true, access: 'write', permission: 'needs-approval' },
+  });
+  assert.equal(document.getElementById('connectorsConnectedPanel').hidden, false, 'switches to green Connected tab');
+});
+
+test('inline card rename saves updated name and accountEmail', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_1', name: 'Notion', accountEmail: 'old@acme.com', enabled: true, approved: true }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  const row = document.getElementById('connectorsList').children[0];
+  const editBtn = row.all().find((node) => node.dataset.action === 'rename');
+  editBtn.dispatch('click');
+
+  const updatedRow = document.getElementById('connectorsList').children[0];
+  const nameInput = updatedRow.inputs().find((node) => node.dataset.cardEdit === 'name');
+  const emailInput = updatedRow.inputs().find((node) => node.dataset.cardEdit === 'email');
+  const saveBtn = updatedRow.all().find((node) => node.dataset.cardAction === 'save');
+  nameInput.value = 'Notion Ops';
+  emailInput.value = 'ops@acme.com';
+  saveBtn.dispatch('click');
+  await tick();
+
+  const call = worker.calls.find((one) => one.type === 'connectors-update');
+  assert.ok(call);
+  assert.deepEqual(call.payload.patch, { name: 'Notion Ops', accountEmail: 'ops@acme.com' });
+  assert.match(document.getElementById('connectorsList').children[0].textContent, /ops@acme\.com/);
+});
+
+test('detail Overview, 4-mode Permissions select, bulk select, and Disconnect work cleanly', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_1', name: 'Postora', address: 'https://api.postora.cloud/functions/v1/mcp', accountEmail: 'me@postora.cloud', enabled: true, approved: true }),
+  ];
+  worker.state.tools = [
+    tool({ name: 'get_feed', protocolName: 'get_feed', hint: true, chosen: true, enabled: true, access: 'read', permission: 'always-allow' }),
+    tool({ name: 'create_post', protocolName: 'create_post', hint: false, chosen: true, enabled: true, access: 'write', permission: 'needs-approval' }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  assert.equal(document.getElementById('connectorOverviewEmail').textContent, 'me@postora.cloud');
+  assert.match(document.getElementById('connectorOverviewRead').textContent, /get_feed/);
+  assert.match(document.getElementById('connectorOverviewWrite').textContent, /create_post/);
+
+  document.getElementById('connectorSubtabOverview').dispatch('click');
+  assert.equal(document.getElementById('connectorOverviewPanel').hidden, false);
+  assert.equal(document.getElementById('connectorPermissionsPanel').hidden, true);
+  document.getElementById('connectorShowAllToolsBtn').dispatch('click');
+  assert.equal(document.getElementById('connectorPermissionsPanel').hidden, false);
+
+  const writeRow = document.getElementById('connectorTools').children.find((node) => node.dataset.tool === 'create_post');
+  const select = writeRow.all().find((node) => node.tagName === 'SELECT');
+  select.value = 'always-ask';
+  select.dispatch('change');
+  await tick();
+
+  const permCall = worker.calls.find((one) => one.type === 'connectors-approve');
+  assert.equal(permCall.payload.choices.create_post.permission, 'always-ask');
+
+  const bulkRead = document.getElementById('connectorBulkRead');
+  bulkRead.value = 'blocked';
+  bulkRead.dispatch('change');
+  await tick();
+  const bulkCalls = worker.calls.filter((one) => one.type === 'connectors-approve');
+  assert.equal(bulkCalls[bulkCalls.length - 1].payload.choices.get_feed.permission, 'blocked');
+
+  document.getElementById('connectorDisconnect').dispatch('click');
+  await tick();
+  const disconnectCall = worker.calls.find((one) => one.type === 'connectors-update' && one.payload.patch.disconnect === true);
+  assert.ok(disconnectCall);
+  assert.equal(disconnectCall.payload.patch.enabled, false);
+  assert.equal(document.getElementById('connectorsUnconnectedPanel').hidden, false);
+});
+
+test('catalog includes all 24 official remote presets with high-res SVG logos', async () => {
+  assert.equal(REMOTE_PRESETS.length, 24);
+  for (const id of ['postora', 'meta', 'meta_developer', 'composio', 'n8n']) {
+    const entry = REMOTE_PRESETS.find((one) => one.id === id);
+    assert.ok(entry, `${id} preset exists`);
+    assert.ok(entry.logoUrl, `${id} preset has logoUrl`);
+  }
+  const worker = fakeWorker();
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  const metaCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'meta');
+  assert.ok(metaCard, 'Meta card rendered in catalog');
+  const metaImg = metaCard.all().find((node) => node.tagName === 'IMG');
+  assert.ok(metaImg, 'Meta card renders crisp vector IMG');
+  assert.match(metaImg.getAttribute('src') ?? '', /^data:image\/svg\+xml;utf8,/);
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  const postoraImg = postoraCard.all().find((node) => node.tagName === 'IMG');
+  assert.match(postoraImg?.getAttribute('src') ?? '', /logo\.png$/);
 });

@@ -290,3 +290,47 @@ test('a list that changed since the approval is named as such', async () => {
     await server.close();
   }
 });
+
+test('accountEmail persists across add/update and disconnect disables and signs out', async () => {
+  const service = newService();
+  const { connectors, revision } = await service.add({
+    name: 'Postora 1',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    accountEmail: 'ops@postora.cloud',
+  });
+  const id = connectors[0].id;
+  assert.equal(connectors[0].accountEmail, 'ops@postora.cloud');
+  await chrome.storage.local.set({
+    [`connectorAuth.${id}`]: {
+      version: 1,
+      connectorId: id,
+      issuer: 'https://auth.postora.cloud',
+      tokens: { accessToken: 'tok-123', email: 'ops@postora.cloud' },
+    },
+  });
+
+  const renamed = await service.update(id, {
+    revision,
+    name: 'Postora Main',
+    accountEmail: 'admin@postora.cloud',
+  });
+  assert.equal(renamed.connectors[0].name, 'Postora Main');
+  assert.equal(renamed.connectors[0].accountEmail, 'admin@postora.cloud');
+
+  const enabled = await service.update(id, {
+    revision: renamed.revision,
+    enabled: true,
+  });
+  assert.equal(enabled.connectors[0].enabled, true);
+
+  const disconnected = await service.update(id, {
+    revision: enabled.revision,
+    disconnect: true,
+    enabled: false,
+  });
+  assert.equal(disconnected.connectors[0].enabled, false);
+  assert.equal(Boolean(local[`connectorAuth.${id}`]?.tokens?.accessToken), false, 'OAuth access token cleared on disconnect');
+  assert.equal(disconnected.connectors[0].auth.signedIn, false);
+  assert.equal(disconnected.connectors[0].auth.signedOut, true);
+});

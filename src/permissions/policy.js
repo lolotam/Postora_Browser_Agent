@@ -1039,10 +1039,11 @@ export class AccessAuthority {
       return CONNECTOR_WRITE;
     }
     if (!facts || typeof facts !== 'object') return CONNECTOR_WRITE;
-    if (facts.access !== 'read') return CONNECTOR_WRITE;
     if (facts.pinned !== true) return CONNECTOR_WRITE;
-    if (facts.userMarked !== true) return CONNECTOR_WRITE;
     if (facts.askEveryCall !== false) return CONNECTOR_WRITE;
+    const allowRead = facts.access === 'read' && facts.userMarked === true;
+    const allowFullAuto = this.#mode === FULL_ACCESS && facts.permission === 'needs-approval';
+    if (!allowRead && !allowFullAuto) return CONNECTOR_WRITE;
     if (jsonSize(toolArgs) > CONNECTOR_READ_ARGS_MAX_BYTES) return CONNECTOR_WRITE;
     return CONNECTOR_READ;
   }

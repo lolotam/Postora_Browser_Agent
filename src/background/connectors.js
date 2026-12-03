@@ -51,11 +51,15 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    */
   async function list() {
     const { revision, items } = await readConnectors();
-    const flags = await registry.readFlags();
+    const meta = typeof registry.readMeta === 'function'
+      ? await registry.readMeta()
+      : { flags: await registry.readFlags(), emails: {}, toolModes: {} };
+    const flags = meta.flags ?? {};
+    const emails = meta.emails ?? {};
     const state = registry.state();
     const connectors = [];
     for (const item of items) {
-      connectors.push(view(item, state, flags, await authStateOf(item)));
+      connectors.push(view(item, state, flags, await authStateOf(item), emails[item.id] ?? ''));
     }
     return {
       revision,
@@ -70,10 +74,11 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    * test found. A list that changed since the approval is named as such, so
    * the page can ask for a new review.
    */
-  function view(item, state, flags, auth = null) {
+  function view(item, state, flags, auth = null, rawEmail = '') {
     const entry = (state?.connectors ?? []).find((one) => one.id === item.id) ?? null;
     const pinned = typeof item.pinned?.fingerprint === 'string' && item.pinned.fingerprint !== '';
     const fingerprint = entry?.fingerprint ?? '';
+    const accountEmail = String(rawEmail || auth?.email || '').trim();
     return {
       id: item.id,
       name: item.name,
@@ -81,6 +86,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       enabled: item.enabled === true,
       address: addressOf(item),
       addressSecret: item.remote?.secretAddress === true,
+      accountEmail,
       authType: item.auth?.type ?? 'none',
       // The fact that a key is stored, never the key itself.
       hasKey: hasKeyOf(item),
@@ -144,6 +150,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
         issuerHost: hostOf(state?.issuer),
         clientId: String(state?.clientId ?? ''),
         expiresAt: Number.isFinite(state?.expiresAt) ? state.expiresAt : 0,
+        email: typeof state?.email === 'string' ? state.email : '',
       };
     } catch {
       // A sign-in that cannot be read is a sign-in the page says nothing
@@ -197,12 +204,16 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       error.code = 'confirm-address';
       throw error;
     }
-    const { item } = await addConnector({
+    const accountEmail = String(draft?.accountEmail ?? '').replace(/[\r\n\u0000\u0008]/g, ' ').trim().slice(0, 160);
+    const { revision, item } = await addConnector({
       name,
       kind: 'remote',
       remote: { url, secretAddress: draft?.secretAddress === true },
       auth: authOf(draft),
     });
+    if (accountEmail) {
+      await updateConnector(item.id, { accountEmail }, { revision });
+    }
     const answer = await list();
     return { ...answer, id: item.id };
   }
@@ -217,6 +228,17 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    */
   async function update(id, patch = {}) {
     const wanted = connectorId(id);
+    if (patch.disconnect === true) {
+      const { items } = await readConnectors();
+      const item = items.find((one) => one.id === wanted);
+      if (!item) throw new Error('This connector is gone.');
+      await setConnectorEnabled(wanted, false, { revision: patch.revision });
+      if ((item.auth?.type ?? 'none') === 'oauth') {
+        await auth.signOut(item).catch(() => {});
+      }
+      await registry.closeClient(wanted);
+      return list();
+    }
     if (patch.enabled !== undefined) {
       await setConnectorEnabled(wanted, patch.enabled === true, { revision: patch.revision });
       // A connector that was switched on is connected right away, so the page
@@ -263,6 +285,9 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     // @store-strip-end
     const next = {};
     if (typeof patch.name === 'string' && patch.name.trim()) next.name = patch.name.trim();
+    if (patch.accountEmail !== undefined) {
+      next.accountEmail = String(patch.accountEmail ?? '').replace(/[\r\n\u0000]/g, ' ').trim().slice(0, 160);
+    }
     if (typeof patch.address === 'string' && patch.address.trim()) {
       const url = patch.address.trim();
       validateConnectorUrl(url);
@@ -273,8 +298,8 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       }
       next.remote = { url, secretAddress: patch.secretAddress === true };
     }
-    const auth = authAfter(item, patch);
-    if (auth) next.auth = auth;
+    const nextAuth = authAfter(item, patch);
+    if (nextAuth) next.auth = nextAuth;
     if (!Object.keys(next).length) return list();
     if (next.auth || next.remote) {
       // A new destination or a new sign-in is a new server to the user: the
@@ -464,6 +489,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       hint: tool.hint === true,
       access: tool.access,
       enabled: tool.enabled,
+      permission: tool.permission ?? (tool.enabled ? (tool.access === 'read' ? 'always-allow' : 'always-ask') : 'blocked'),
       // Whether the user chose anything for this tool. A tool of a list that
       // was never approved has no choice yet.
       chosen: tool.chosen === true,
@@ -629,6 +655,7 @@ function emptyAuthState() {
     issuerHost: '',
     clientId: '',
     expiresAt: 0,
+    email: '',
   };
 }
 
