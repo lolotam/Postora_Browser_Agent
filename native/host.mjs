@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { projectOperation } from './project.mjs';
 import { speechOperation } from './speech.mjs';
-import { installUpdate, recoverPendingUpdate, UPDATE_ERROR_CODES } from './update.mjs';
+import { installUpdate, UPDATE_ERROR_CODES } from './update.mjs';
 import { killTree, planConnector, startConnector, MAX_MESSAGE_BYTES } from './connector.mjs';
 
 export { killTree } from './connector.mjs';
@@ -292,15 +292,6 @@ export function startHost(origin, options = {}) {
     process.stderr.write('Postora native host: unauthorized extension origin.\n');
     process.exitCode = 1;
     return;
-  }
-  // A host that died in the middle of an update leaves a journal behind: the
-  // files that were moved aside are put back before this host does anything
-  // else.
-  try {
-    recoverPendingUpdate(hostDirectory(configPath), { config });
-  } catch {
-    // A recovery that fails is not a reason to stop the host: the update
-    // itself refuses when the folder is not in order.
   }
 
   let input = Buffer.alloc(0);

@@ -235,9 +235,9 @@ the release, and the host does everything:
    `%LOCALAPPDATA%\Postora\update\backup-<old version>`, the new ones are
    copied in, and the host of the new version replaces the old one. If
    anything fails, the files that were moved aside are put back and the
-   update fails. Only the last backup is kept. A journal of the swap is
-   written before the first file moves, so an update that a host died in the
-   middle of is put back when the host starts again.
+   update fails. Only the last backup is kept, and it is kept until the next
+   successful update. There is no automatic recovery from a crash or a power
+   loss in the middle of the swap: see *Recovery* below.
 9. **One update at a time.** A lock file keeps two updates from writing the
    same folder at once. The lock holds a token, so only the host that took it
    may give it back. A lock left behind by a host that died is taken over
@@ -250,6 +250,24 @@ After that the extension reloads. The account, the settings and the sessions
 live in the storage of the extension, and that storage survives a reload; the
 private build keeps its `key`, so the ID of the extension does not change.
 The panel says once that it was updated.
+
+### Recovery
+
+If the computer stopped in the middle of an update (power loss, the host was
+killed), the extension folder or the host may be half replaced. The old files
+are not lost:
+
+- `%LOCALAPPDATA%\Postora\update\backup-<old version>` holds the previous
+  extension folder.
+- `%LOCALAPPDATA%\Postora\update\backup-host-<old version>` holds the
+  previous host files, when that backup exists.
+
+Copy the contents of the first folder back over the extension folder, copy the
+host files back into `%LOCALAPPDATA%\Postora\native`, and reload the
+extension. Or extract the release zip over the extension folder, run
+`node native/install.mjs` from it, and reload. This is documented and not
+automated on purpose: a recovery step that runs by itself is another place
+where files can be lost.
 
 ### What the checksum does and does not promise
 

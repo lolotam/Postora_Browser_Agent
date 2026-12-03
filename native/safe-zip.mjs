@@ -59,6 +59,10 @@ function diskName(name) {
 // The names a Windows folder cannot hold, with or without an extension:
 // the devices of Windows, and the ports with a superscript number.
 const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/iu;
+// The limits of a name and of a path inside the archive.
+const MAX_NAME_LENGTH = 255;
+const MAX_PATH_DEPTH = 32;
+const MAX_PATH_LENGTH = 4096;
 
 /**
  * A name that stays inside the folder it is unpacked into: no absolute path,
@@ -74,9 +78,13 @@ function safeName(name) {
   const relative = directory ? name.slice(0, -1) : name;
   if (!relative) throw fail('zip-unsafe', 'A file of the archive has an empty name.');
   if (relative.startsWith('/')) throw fail('zip-unsafe', 'A file of the archive has an absolute name.');
-  for (const part of relative.split('/')) {
+  if (relative.length > MAX_PATH_LENGTH) throw fail('zip-unsafe', 'A file of the archive has a name that is too long.');
+  const parts = relative.split('/');
+  if (parts.length > MAX_PATH_DEPTH) throw fail('zip-unsafe', 'A file of the archive is too deep in a folder.');
+  for (const part of parts) {
     if (!part) throw fail('zip-unsafe', 'A file of the archive has an empty part in its name.');
     if (part === '.' || part === '..') throw fail('zip-unsafe', 'A file of the archive points outside the folder.');
+    if (part.length > MAX_NAME_LENGTH) throw fail('zip-unsafe', 'A file of the archive has a name that is too long.');
     // Windows cannot write a name that ends in a space or a dot, and two
     // names that differ only there would be one file there.
     if (/[ .]$/.test(part)) throw fail('zip-unsafe', 'A file of the archive has a name Windows cannot write.');
@@ -127,7 +135,6 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
   const entries = [];
   const files = new Set();
   const folders = new Set();
-  const parents = new Set();
   let cursor = offset;
   let totalBytes = 0;
   let totalCompressed = 0;
@@ -159,22 +166,25 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
     const key = diskName(safe.name);
     if (safe.directory) {
       if (files.has(key)) throw fail('zip-unsafe', 'A file and a folder of the archive have the same name.');
-      if (folders.has(key)) throw fail('zip-unsafe', 'The archive holds two folders with the same name.');
       folders.add(key);
     } else {
-      if (files.has(key) || folders.has(key) || parents.has(key)) throw fail('zip-unsafe', 'The archive holds two files with the same name.');
-      files.add(key);
-      // The folders the file is in are folders of the archive now: a folder
-      // that the archive names and a folder that a file implies are one.
+      if (files.has(key)) throw fail('zip-unsafe', 'The archive holds two files with the same name.');
+      if (folders.has(key)) throw fail('zip-unsafe', 'A file and a folder of the archive have the same name.');
+      // The folders the file is in are folders of the archive now: a file may
+      // not be one of them.
       const parts = safe.name.split('/');
       parts.pop();
       let prefix = '';
       for (const part of parts) {
-        prefix = prefix ? `${prefix}/${part}` : part;
+        prefix = prefix ? prefix + '/' + part : part;
         const folder = diskName(prefix);
         if (files.has(folder)) throw fail('zip-unsafe', 'A file of the archive is a folder of another file.');
-        parents.add(folder);
       }
+      // And this file may not be the folder of a file that is already there.
+      for (const existing of files) {
+        if (existing.startsWith(key + '/')) throw fail('zip-unsafe', 'A file of the archive is a folder of another file.');
+      }
+      files.add(key);
     }
     if (uncompressed > maxTotalBytes || totalBytes + uncompressed > maxTotalBytes) {
       throw fail('zip-too-large', 'The archive is bigger than the limit.');

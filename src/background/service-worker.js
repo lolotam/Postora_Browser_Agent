@@ -82,8 +82,12 @@ const DRIVE_BACKUP_DELAY_MS = 3000; // one upload for a burst of changes (a save
 export const IDLE_RUNNER_TTL_MS = 5 * 60_000;
 let driveBackupTimer = null;
 let idleEvictTimer = null;
-// One update at a time: a second one would write the same folder twice.
-let updateInProgress = false;
+// The gate of the tasks while the extension updates itself: the panel that
+// holds it owns it, and it is given back when that panel goes or after a
+// quarter of an hour.
+let updateGate = null;
+const UPDATE_GATE_MS = 15 * 60 * 1000;
+const updateInProgress = () => Boolean(updateGate && updateGate.until > Date.now());
 
 export function evictIdleRunners({ now = Date.now(), maxIdleMs = IDLE_RUNNER_TTL_MS } = {}) {
   let evicted = 0;
@@ -619,24 +623,32 @@ async function handleRequest(msg, sender) {
       return {
         updateInfo: await updateService.info(),
         agentRunning: [...runners.values()].some((runner) => runner.running),
-        updating: updateInProgress,
+        updating: updateInProgress(),
       };
     case 'update-begin': {
       // The gate of the tasks: while the extension updates itself, no task
       // starts, and the reload does not end one in the middle. Only the panel
-      // of this extension may ask for it.
+      // of this extension may ask for it, and only one panel holds it.
       if (!isSidePanelSender(sender)) throw new Error('The update gate requires the extension panel.');
+      if (updateGate && updateGate.until > Date.now()) {
+        const busy = new Error('Another update is already running.');
+        busy.code = 'busy';
+        throw busy;
+      }
       if ([...runners.values()].some((runner) => runner.running)) {
         const busy = new Error('A task is running.');
         busy.code = 'busy';
         throw busy;
       }
-      updateInProgress = true;
-      return null;
+      const token = crypto.randomUUID();
+      updateGate = { token, until: Date.now() + UPDATE_GATE_MS };
+      return { token };
     }
     case 'update-end': {
+      // Only the panel that holds the gate may give it back.
       if (!isSidePanelSender(sender)) throw new Error('The update gate requires the extension panel.');
-      updateInProgress = false;
+      if (!updateGate || msg.token !== updateGate.token) throw new Error('The update gate belongs to another panel.');
+      updateGate = null;
       return null;
     }
     // @store-strip-start
@@ -644,12 +656,15 @@ async function handleRequest(msg, sender) {
       // The update is started by the user, in the panel of this extension, and
       // by nobody else: the agent has no way to send this.
       if (!isSidePanelSender(sender)) throw new Error('Installing an update requires the extension panel.');
-      if (updateInProgress) {
+      if (updateInProgress()) {
         const busy = new Error('An update is already running.');
         busy.code = 'busy';
         throw busy;
       }
-      updateInProgress = true;
+      // The gate is taken for the time of the update: no task starts while
+      // the release is put in place.
+      const token = crypto.randomUUID();
+      updateGate = { token, until: Date.now() + UPDATE_GATE_MS };
       try {
         // The download of a release takes longer than the worker may be idle:
         // it is kept awake until the host answers.
@@ -658,7 +673,7 @@ async function handleRequest(msg, sender) {
           onProgress: (stage) => postToPanels({ type: 'update-progress', stage }),
         }));
       } finally {
-        updateInProgress = false;
+        if (updateGate?.token === token) updateGate = null;
       }
     }
     // @store-strip-end

@@ -270,7 +270,7 @@ test('the store build opens the release page when the browser has no update', as
     runtime,
     storeBuild: true,
     tabs: { create: (options) => opened.push(options) },
-    request: async (type, payload) => { asked.push({ type, payload }); return {}; },
+    request: async (type, payload) => { asked.push({ type, payload }); return type === 'update-begin' ? { token: 'gate-1' } : {}; },
   });
   ui.applyInfo({ version: '1.1.0', htmlUrl: 'https://github.com/lolotam/Postora_Browser_Agent/releases/tag/v1.1.0' });
   await ui.open();

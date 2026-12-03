@@ -175,6 +175,20 @@ test('the gate of the tasks is only for the panel of this extension', async () =
 
   const taken = await request({ type: 'update-begin' });
   assert.equal(taken.ok, true, 'the panel may take the gate');
-  const given = await request({ type: 'update-end' });
-  assert.equal(given.ok, true, 'the panel may give it back');
+  assert.equal(typeof taken.result.token, 'string');
+
+  // The gate belongs to the panel that took it.
+  const other = await request({ type: 'update-end', token: 'someone-elses-value' });
+  assert.equal(other.ok, false, 'another panel may not give the gate back');
+
+  // And it may not be taken twice.
+  const second = await request({ type: 'update-begin' });
+  assert.equal(second.ok, false, 'the gate is held');
+  assert.equal(second.code, 'busy');
+
+  const given = await request({ type: 'update-end', token: taken.result.token });
+  assert.equal(given.ok, true, 'the owner may give the gate back');
+  const again = await request({ type: 'update-begin' });
+  assert.equal(again.ok, true, 'the gate is free again');
+  await request({ type: 'update-end', token: again.result.token });
 });

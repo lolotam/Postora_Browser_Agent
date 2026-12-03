@@ -30,8 +30,8 @@ export const DIGEST_TIMEOUT_MS = 30000;
 export const MAX_METADATA_BYTES = 1024 * 1024;
 // A lock left behind by a host that died is taken over after this long.
 export const LOCK_STALE_MS = 10 * 60 * 1000;
-// The journal of an update that is in the middle of its swap.
-export const JOURNAL_NAME = 'journal.json';
+
+
 // The files an extension folder has to hold, so a folder of something else is
 // never written to.
 export const EXTENSION_MARKERS = ['manifest.json', 'native/host.mjs', 'src/background/service-worker.js'];
@@ -324,6 +324,26 @@ function copyTree(from, to) {
   fs.cpSync(from, to, { recursive: true, force: true, errorOnExist: false, verbatimSymlinks: true });
 }
 
+/** The names of a folder, or nothing when it is not there. */
+function entriesOf(directory) {
+  try {
+    return fs.readdirSync(directory);
+  } catch {
+    return [];
+  }
+}
+
+/** Takes every entry of a folder away. */
+function clearEntries(directory) {
+  for (const name of entriesOf(directory)) {
+    try {
+      fs.rmSync(path.join(directory, name), { recursive: true, force: true });
+    } catch {
+      // The entry that cannot be taken away is replaced by the restore.
+    }
+  }
+}
+
 /**
  * Puts the files that were moved aside back where they were.
  *
@@ -455,101 +475,46 @@ function releaseOf(lockPath, token) {
   };
 }
 
-// ---------- the journal of an update that was interrupted ----------
-
 /**
- * The journal of an update that is in the middle of its work.
- *
- * The journal holds no path at all: the folder of the extension is the one
- * the config of the host names, and the backups are always inside the folder
- * of the update. Every field is checked before it is used, and a field that
- * is not what it may be makes the journal worthless: a journal that was
- * changed by hand may not point the recovery somewhere else.
+ * The backups of the older versions are of no use any more: the ones of the
+ * update that just worked stay, so that a computer that died in the middle
+ * can be repaired by hand.
  */
-const JOURNAL_STATES = new Set(['moving', 'copying', 'host-refresh']);
-const BACKUP_NAME = /^backup-(host-)?\d+\.\d+\.\d+$/;
-const PLAIN_VERSION = /^\d+\.\d+\.\d+$/;
-
-/** Writes the journal of an update that is in the middle of its work. */
-export function writeJournal(updateDirectory, journal) {
-  const target = path.join(updateDirectory, JOURNAL_NAME);
-  const temporary = `${target}.new`;
-  fs.writeFileSync(temporary, JSON.stringify(journal));
-  fs.renameSync(temporary, target);
-}
-
-/** The journal of an interrupted update, or null when there is none. */
-export function readJournal(updateDirectory) {
-  let journal;
+export function cleanBackups(updateDirectory, keep = []) {
+  const kept = new Set(Array.isArray(keep) ? keep : [keep]);
+  let entries = [];
   try {
-    journal = JSON.parse(fs.readFileSync(path.join(updateDirectory, JOURNAL_NAME), 'utf8'));
+    entries = fs.readdirSync(updateDirectory);
   } catch {
-    return null;
+    return;
   }
-  if (!journal || typeof journal !== 'object' || Array.isArray(journal)) return null;
-  if (!JOURNAL_STATES.has(journal.state)) return null;
-  if (!PLAIN_VERSION.test(String(journal.from ?? ''))) return null;
-  if (!PLAIN_VERSION.test(String(journal.to ?? ''))) return null;
-  if (!BACKUP_NAME.test(String(journal.extensionBackup ?? ''))) return null;
-  if (!BACKUP_NAME.test(String(journal.hostBackup ?? ''))) return null;
-  if (!Array.isArray(journal.hostFilesTouched)) return null;
-  if (!journal.hostFilesTouched.every((name) => typeof name === 'string' && name && !/[\\/]/.test(name) && name !== '.' && name !== '..')) return null;
-  return journal;
-}
-
-/** Takes the journal away: the update is done, or it was rolled back. */
-export function clearJournal(updateDirectory) {
-  try {
-    fs.rmSync(path.join(updateDirectory, JOURNAL_NAME), { force: true });
-  } catch {
-    // A journal that stays is read again, and it does nothing.
-  }
-}
-
-/** The names of a folder, or nothing when it is not there. */
-function entriesOf(directory) {
-  try {
-    return fs.readdirSync(directory);
-  } catch {
-    return [];
-  }
-}
-
-/** Takes every entry of a folder away. */
-function clearEntries(directory) {
-  for (const name of entriesOf(directory)) {
-    try {
-      fs.rmSync(path.join(directory, name), { recursive: true, force: true });
-    } catch {
-      // The entry that cannot be taken away is replaced by the restore.
-    }
-  }
-}
-
-/**
- * Puts the entries of a backup back where they were.
- *
- * The place of an entry is cleared first: a folder that is there with files
- * in it cannot be replaced by a rename, and a half-copied folder of the new
- * version would stay otherwise.
- */
-function restoreEntries(target, backup) {
-  const entries = entriesOf(backup);
-  const restored = [];
-  const failed = [];
   for (const name of entries) {
-    const from = path.join(backup, name);
-    const to = path.join(target, name);
+    if (!name.startsWith('backup-') || kept.has(name)) continue;
     try {
-      fs.rmSync(to, { recursive: true, force: true });
-      moveEntry(from, to);
-      restored.push(name);
+      fs.rmSync(path.join(updateDirectory, name), { recursive: true, force: true });
     } catch {
-      // What could not be put back keeps its place in the backup.
-      failed.push(name);
+      // A backup that cannot be removed is not worth failing the update for.
     }
   }
-  return { restored, failed };
+}
+
+/**
+ * The files of the host that the new version replaces, and the copies of them
+ * that are kept aside, so a failure can put the old host back.
+ */
+export function backupHostFiles({ nativeDirectory, backupDirectory, files }) {
+  fs.rmSync(backupDirectory, { recursive: true, force: true });
+  fs.mkdirSync(backupDirectory, { recursive: true });
+  const backed = [];
+  for (const relative of files) {
+    const from = path.join(nativeDirectory, relative);
+    if (!fs.existsSync(from)) continue;
+    const to = path.join(backupDirectory, relative);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.copyFileSync(from, to);
+    backed.push(relative);
+  }
+  return backed;
 }
 
 /**
@@ -577,132 +542,6 @@ export function restoreHostFiles({ nativeDirectory, backupDirectory, files }) {
     }
   }
   return { restored, failed };
-}
-
-/**
- * The folder of the extension, for the recovery.
- *
- * It is the folder the config of the host names, and it is checked the same
- * way the target of an update is checked: an absolute normal path that is not
- * the folder of the host or of the update. The recovery does not need the
- * manifest of the extension: after an interrupted update it may be gone.
- */
-export function recoveryTarget(config, { nativeDirectory, updateDirectory } = {}) {
-  const target = config?.extensionRoot;
-  if (typeof target !== 'string' || !target.trim()) throw fail('target-invalid', 'The extension folder is not known.');
-  if (!path.isAbsolute(target)) throw fail('target-invalid', 'The extension folder is not an absolute path.');
-  if (target.split(/[\\/]/).includes('..')) throw fail('target-invalid', 'The extension folder is not a normal path.');
-  const resolved = path.resolve(target);
-  if (resolved === path.parse(resolved).root) throw fail('target-invalid', 'The extension folder may not be a drive root.');
-  for (const other of [nativeDirectory, updateDirectory]) {
-    if (!other) continue;
-    if (inside(resolved, other) || inside(other, resolved)) {
-      throw fail('target-invalid', 'The extension folder may not be the folder of the host or of the update.');
-    }
-  }
-  return resolved;
-}
-
-/**
- * Puts an interrupted update back the way it was.
- *
- * The folder of the extension and the files of the host are one thing: both
- * are put back. The journal is only taken away when everything is back, so a
- * recovery that failed is tried again the next time.
- */
-export function recoverFromJournal(updateDirectory, { target, nativeDirectory } = {}) {
-  const journal = readJournal(updateDirectory);
-  if (!journal) return null;
-  const extensionBackup = path.join(updateDirectory, journal.extensionBackup);
-  const hostBackup = path.join(updateDirectory, journal.hostBackup);
-  let restored = { restored: [], failed: [] };
-  let host = { restored: [], failed: [] };
-  try {
-    if (target) {
-      if (journal.state !== 'moving') {
-        // Every entry of the folder is a file of the new version: they go,
-        // and the old ones come back.
-        clearEntries(target);
-      }
-      restored = restoreEntries(target, extensionBackup);
-    }
-    if (nativeDirectory) {
-      host = restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: journal.hostFilesTouched });
-    }
-  } catch {
-    // The journal stays: the recovery is tried again.
-  }
-  if (restored.failed.length || host.failed.length) return { state: journal.state, from: journal.from, to: journal.to, failed: true };
-  clearJournal(updateDirectory);
-  return { state: journal.state, from: journal.from, to: journal.to, failed: false };
-}
-
-/**
- * The recovery of an update that a host died in the middle of.
- *
- * It runs when the host starts and when an update starts. The lock keeps it
- * away from an update that is running right now.
- */
-export function recoverPendingUpdate(nativeDirectory, { config, now = () => Date.now() } = {}) {
-  const updateDirectory = path.join(path.dirname(nativeDirectory), 'update');
-  if (!readJournal(updateDirectory)) return null;
-  let release = null;
-  try {
-    release = acquireLock(path.join(updateDirectory, 'update.lock'), { now });
-  } catch {
-    // Another update is running: it will do the recovery itself.
-    return null;
-  }
-  try {
-    let target = null;
-    try {
-      target = recoveryTarget(config, { nativeDirectory, updateDirectory });
-    } catch {
-      // The folder of the extension is not known: there is nothing to put
-      // back, and the journal stays for the next host that knows it.
-      return null;
-    }
-    return recoverFromJournal(updateDirectory, { target, nativeDirectory });
-  } finally {
-    release();
-  }
-}
-
-/** Only the last backup is kept: the older ones are of no use any more. */
-export function cleanBackups(updateDirectory, keep) {
-  let entries = [];
-  try {
-    entries = fs.readdirSync(updateDirectory);
-  } catch {
-    return;
-  }
-  for (const name of entries) {
-    if (!name.startsWith('backup-') || name === keep) continue;
-    try {
-      fs.rmSync(path.join(updateDirectory, name), { recursive: true, force: true });
-    } catch {
-      // A backup that cannot be removed is not worth failing the update for.
-    }
-  }
-}
-
-/**
- * The files of the host that the new version replaces, and the copies of them
- * that are kept aside, so a failure can put the old host back.
- */
-export function backupHostFiles({ nativeDirectory, backupDirectory, files }) {
-  fs.rmSync(backupDirectory, { recursive: true, force: true });
-  fs.mkdirSync(backupDirectory, { recursive: true });
-  const backed = [];
-  for (const relative of files) {
-    const from = path.join(nativeDirectory, relative);
-    if (!fs.existsSync(from)) continue;
-    const to = path.join(backupDirectory, relative);
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    fs.copyFileSync(from, to);
-    backed.push(relative);
-  }
-  return backed;
 }
 
 /** The files of the host that the new version brings. */
@@ -734,13 +573,15 @@ function defaultWriteConfig({ nativeDirectory, config, extensionRoot }) {
 /**
  * Installs a release over the extension that is running.
  *
- * The order is the same every time: the lock is taken, an update that was
- * interrupted is put back, the manifest of the running extension is read and
- * checked, the release is downloaded and checked, the unpacked files are
- * checked against the running extension, the journal is written, the old
- * files are moved aside, the new ones are put in place, and the host of the
- * new version replaces the old one. A failure at any point puts the old
+ * The order is the same every time: the lock is taken, the manifest of the
+ * running extension is read and checked, the release is downloaded and
+ * checked, the unpacked files are checked against the running extension, the
+ * old files are moved aside, the new ones are put in place, and the host of
+ * the new version replaces the old one. A failure at any point puts the old
  * files and the old host back.
+ *
+ * A computer that dies in the middle is not repaired by this code: the
+ * backups stay where they are, and the guide says how to put them back.
  */
 export async function installUpdate({
   version,
@@ -767,18 +608,6 @@ export async function installUpdate({
   // extension, and another update must not be able to change it meanwhile.
   const release = acquireLock(path.join(updateDirectory, 'update.lock'), { now });
   try {
-    // An update that a host died in the middle of is put back first: the
-    // folder of the extension may be half replaced, and the manifest of it
-    // may be gone. The folder is the one the config names, checked the way
-    // the target of an update is checked.
-    let interrupted = null;
-    try {
-      interrupted = recoveryTarget(config, { nativeDirectory, updateDirectory });
-    } catch {
-      interrupted = null;
-    }
-    if (interrupted) recoverFromJournal(updateDirectory, { target: interrupted, nativeDirectory });
-
     const manifest = readInstalledManifest(config);
     const target = validateTarget(config?.extensionRoot, { currentManifest: manifest, nativeDirectory, updateDirectory });
     if (!isNewerVersion(normalized, manifest.version)) {
@@ -801,32 +630,14 @@ export async function installUpdate({
     validateStaging(staging, { version: normalized, currentManifest: manifest });
 
     onProgress('installing');
-    // The journal is written before the first file moves: a host that dies
-    // here leaves a trace of what has to be put back. It holds no path: the
-    // folder of the extension is the one the config names, and the backups
-    // are the ones inside the folder of the update.
-    const journal = {
-      state: 'moving',
-      from: manifest.version,
-      to: normalized,
-      extensionBackup: backupName,
-      hostBackup: hostBackupName,
-      hostFilesTouched: [],
-    };
-    writeJournal(updateDirectory, journal);
-
     let moved = [];
     let swapped = false;
     let hostFiles = [];
     try {
       moved = swap({ target, staging, backup });
       swapped = true;
-      // The copy is done: the folder holds the new version now.
-      writeJournal(updateDirectory, { ...journal, state: 'copying' });
-
       hostFiles = hostFilesToReplace({ sourceNative: path.join(staging, 'native'), sourceRoot: staging });
-      journal.hostFilesTouched = hostFiles;
-      writeJournal(updateDirectory, { ...journal, state: 'host-refresh' });
+      // The host of the running version is kept aside before it is replaced.
       backupHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
       copyHost({ sourceNative: path.join(staging, 'native'), sourceRoot: staging, nativeDirectory });
       writeConfig({ nativeDirectory, config, extensionRoot: target });
@@ -839,11 +650,13 @@ export async function installUpdate({
         restore(target, backup, moved);
         restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
       }
-      clearJournal(updateDirectory);
+      // The backups stay where they are: a rollback that did not work is
+      // read by hand (see the recovery in the guide).
       throw fail('install-failed', 'The new files could not be put in place.');
     }
-    clearJournal(updateDirectory);
-    cleanBackups(updateDirectory, backupName);
+    // The update is done: the backups of the older version stay until the
+    // next successful update, and the older ones go.
+    cleanBackups(updateDirectory, [backupName, hostBackupName]);
     // The unpacked files are of no use any more: the release is installed.
     try {
       fs.rmSync(staging, { recursive: true, force: true });

@@ -77,6 +77,8 @@ export function createUpdateUi({
 } = {}) {
   const state = { info: null, shown: null, stage: '', error: '', working: false };
   const currentVersion = runtime?.getManifest?.()?.version ?? '';
+  // The gate of the tasks, while the extension updates itself.
+  let gateToken = null;
 
   function applyTitle() {
     if (!state.info) return;
@@ -146,7 +148,8 @@ export function createUpdateUi({
    * does not end a task that another panel started in the meantime.
    */
   async function storeUpdate() {
-    await request('update-begin');
+    const gate = await request('update-begin');
+    gateToken = gate?.token ?? null;
     try {
       const wait = waitForUpdate(runtime, STORE_WAIT_MS);
       try {
@@ -169,9 +172,26 @@ export function createUpdateUi({
       return { reloaded: false, opened: true };
     } finally {
       // The gate is given back when the extension does not reload.
-      await request('update-end').catch(() => {});
+      await releaseGate();
     }
   }
+
+  /**
+   * Gives the gate of the tasks back.
+   *
+   * The gate belongs to the panel that took it: only that panel may give it
+   * back, and it is given back when the panel goes away, so that a panel that
+   * is closed in the middle does not hold it for ever.
+   */
+  async function releaseGate() {
+    const token = gateToken;
+    gateToken = null;
+    if (!token) return;
+    await request('update-end', { token }).catch(() => {});
+  }
+
+  globalThis.addEventListener?.('pagehide', () => { void releaseGate(); });
+  globalThis.addEventListener?.('beforeunload', () => { void releaseGate(); });
 
   /** The private build: the native host does the work, and reloads after it. */
   // @store-strip-start
