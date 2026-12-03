@@ -344,7 +344,12 @@ export function acquireLock(lockPath, { staleMs = LOCK_STALE_MS, now = () => Dat
   } catch {
     throw fail('update-busy', 'Another update is running.');
   }
-  return take();
+  try {
+    return take();
+  } catch (error) {
+    if (error.code === 'EEXIST') throw fail('update-busy', 'Another update is running.');
+    throw fail('install-failed', 'The update lock could not be taken.');
+  }
 }
 
 /** Only the last backup is kept: the older ones are of no use any more. */
@@ -421,6 +426,12 @@ export async function installUpdate({
       throw fail('install-failed', 'The host of the new version could not be put in place.');
     }
     cleanBackups(updateDirectory, path.basename(backup));
+    // The unpacked files are of no use any more: the release is installed.
+    try {
+      fs.rmSync(staging, { recursive: true, force: true });
+    } catch {
+      // A staging folder that stays is not worth failing the update for.
+    }
     return { version };
   } finally {
     release();
