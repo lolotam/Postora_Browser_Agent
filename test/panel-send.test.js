@@ -15,6 +15,7 @@ const voiceMessage = source.slice(source.indexOf('function sendVoiceMessage('), 
 const voiceCommand = source.slice(source.indexOf('async function runVoiceCommand('), source.indexOf('\n/** The fast layer runs the command itself'));
 const fastCommand = source.slice(source.indexOf('async function runFastVoiceCommand('), source.indexOf("\n/** The name of a step, in the panel"));
 const questionSource = source.slice(source.indexOf('function showPendingQuestion('), source.indexOf('\nfunction setRunning('));
+const optionSource = source.slice(source.indexOf('function answerWithOption('), source.indexOf('\nfunction showPendingQuestion('));
 const chatSource = source.slice(source.indexOf('function closeVoice('), source.indexOf('\n// ---------- the commands ----------'));
 const finishTaskSource = source.slice(source.indexOf('function finishVoiceTask('), source.indexOf('\nfunction cancelVoiceTask('));
 const connectSource = source.slice(source.indexOf('function connect('), source.indexOf('\n// Picking the session'));
@@ -39,6 +40,104 @@ function panel({ postMessage = () => {}, picking = null, attached = [] } = {}) {
   vm.runInContext(`${send}\n${composer}\n${questionSource}\n${chatSource}`, context);
   return context;
 }
+
+/** The question card of the panel, with the port boundary mocked. */
+function optionPanel({ send = () => Promise.resolve() } = {}) {
+  const created = [];
+  const elements = new Map();
+  const context = vm.createContext({
+    Promise,
+    ui: { running: false, question: null, questionId: 0, answering: null },
+    connectorsMenu: { attachedIds: () => [] },
+    send,
+    t: (key) => key,
+    document: {
+      createElement: () => {
+        const node = {
+          className: '',
+          textContent: '',
+          disabled: false,
+          dataset: {},
+          children: [],
+          append(...nodes) { this.children.push(...nodes); },
+          addEventListener(type, handler) { if (type === 'click') this.click = handler; },
+        };
+        created.push(node);
+        return node;
+      },
+    },
+    add: (className, text) => ({ className, textContent: text, children: [], append(...nodes) { this.children.push(...nodes); } }),
+    $: (id) => {
+      if (!elements.has(id)) {
+        elements.set(id, {
+          hidden: false,
+          textContent: '',
+          value: '',
+          focus() {},
+          // The cards of older questions stay in the chat, as they do in the panel.
+          querySelectorAll: (selector) => created.filter((node) => node.className.split(' ').includes(selector.replace('.', ''))),
+        });
+      }
+      return elements.get(id);
+    },
+  });
+  vm.runInContext(`${optionSource}\n${questionSource}`, context);
+  return { context, buttons: () => context.$('messages').querySelectorAll('.ask-option-btn') };
+}
+
+test('an option that could not be sent may be clicked again', async () => {
+  const sent = [];
+  let fail = true;
+  const { context, buttons } = optionPanel({
+    send: (message) => {
+      sent.push(message);
+      return fail ? Promise.reject(new Error('port disconnected')) : Promise.resolve();
+    },
+  });
+  context.setQuestion('Pick an account', ['Work', 'Personal']);
+  const pills = buttons();
+  assert.deepEqual(pills.map((button) => button.textContent), ['Work', 'Personal']);
+  assert.deepEqual(pills.map((button) => button.disabled), [false, false], 'the options of a new question are ready');
+  assert.deepEqual(pills.map((button) => button.dataset.questionId), ['1', '1'], 'every option knows its question');
+
+  pills[0].click();
+  assert.deepEqual(pills.map((button) => button.disabled), [true, true], 'the options are spent while the answer is on its way');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(context.ui.question, 'Pick an account', 'the question still waits for an answer');
+  assert.deepEqual(pills.map((button) => button.disabled), [false, false], 'both options may be tried again');
+
+  fail = false;
+  pills[1].click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(sent.map((message) => message.text), ['Work', 'Personal']);
+  assert.equal(context.ui.question, null, 'the question is cleared once the answer went out');
+});
+
+test('a failed option of an older question does not wake its pills, and leaves the newer question alone', async () => {
+  let rejectOld;
+  const { context, buttons } = optionPanel({
+    send: () => new Promise((resolve, reject) => { rejectOld = reject; }),
+  });
+  context.setQuestion('Pick an account', ['Work', 'Personal']);
+  const older = buttons();
+  older[0].click();
+  assert.deepEqual(older.map((button) => button.disabled), [true, true]);
+
+  // A newer question arrives while the answer of the older one is on its way.
+  context.setQuestion('Newer', ['Yes']);
+  const newer = buttons().slice(older.length);
+  assert.equal(newer.length, 1);
+  assert.equal(newer[0].dataset.questionId, '2');
+  assert.equal(newer[0].disabled, false, 'the newer question has its own options');
+
+  rejectOld(new Error('port disconnected'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(context.ui.question, 'Newer');
+  assert.deepEqual(older.map((button) => button.disabled), [true, true], 'the options of the older question stay spent');
+  assert.equal(newer[0].disabled, false, 'the newer question may still be answered');
+});
 
 test('composer submission returns the real send failure instead of claiming success', async () => {
   const app = panel({ postMessage: () => { throw new Error('port disconnected'); } });

@@ -285,7 +285,12 @@ export const REMOTE_PRESETS = Object.freeze([
 export function canonicalPresetUrl(value) {
   try {
     const parsed = new URL(String(value ?? '').trim());
-    const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    // A query or a fragment addresses another resource of the same server: it
+    // is never the address of an entry of the catalog.
+    if (parsed.search || parsed.hash) return '';
+    // Only the root slash is dropped. A trailing slash elsewhere is part of
+    // the path: `/mcp` and `/mcp/` are two different addresses.
+    const pathname = parsed.pathname === '/' ? '' : parsed.pathname;
     return `${parsed.origin.toLowerCase()}${pathname}`;
   } catch {
     return '';

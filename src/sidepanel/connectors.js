@@ -81,7 +81,7 @@
 //   connector.import.*           the words of the problems of an import
 
 import { addressNeedsConfirmation } from '../connectors/http-transport.js';
-import { REMOTE_PRESETS, canonicalPresetUrl, findRemotePreset, findRemotePresetByUrl, freePresetName } from '../connectors/remote-presets.js';
+import { REMOTE_PRESETS, findRemotePreset, findRemotePresetByUrl, freePresetName } from '../connectors/remote-presets.js';
 import { MAX_IMPORT_BYTES } from '../connectors/import.js';
 import { CONFIRM_ANSWER, CONFIRM_QUESTION, CONFIRM_READY } from '../background/connector-confirm.js';
 // @store-strip-start
@@ -275,10 +275,20 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   let confirmPort = null;
   // The button the question was asked from, so the focus goes back to it.
   let confirmOpener = null;
-  // One save of the choices of the tools at a time, and whether another one
-  // waits for it.
+  // One save of the choices of the tools at a time, and the connectors whose
+  // choices wait for it.
   let savingChoices = false;
-  let saveChoicesQueued = false;
+  // The choices the user made and that are not saved yet, by connector: only
+  // the edits of the user, never what the worker says is stored.
+  const dirtyByConnector = new Map();
+  // The review of the list of the tools the page last read, by connector, so a
+  // save that waited for another one still carries the review id and the tools
+  // of its own connector.
+  const reviewByConnector = new Map();
+  // The connectors whose choices wait for the save that is on its way.
+  const queuedSaveIds = new Set();
+  // The connector whose Disconnect failed: the button stays for another try.
+  let disconnectFailedId = '';
   // The timer that puts the label of the copy button back.
   let copyUrlTimer = null;
 
@@ -380,24 +390,84 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
   }
 
+  /**
+   * What a list of tools belongs to: the connector, where it points and the
+   * names of the tools.
+   *
+   * An edit that was made for one signature says nothing about a list with
+   * another: another destination, another program, or other tools.
+   */
+  function reviewSignatureOf(id, tools) {
+    const item = state.connectors.find((one) => one.id === id);
+    const localSig = item?.kind === 'local'
+      ? `${item.local?.command ?? ''}\u0001${(item.local?.args ?? []).join('\u0001')}`
+      : '';
+    const addr = item
+      ? `${item.kind ?? ''}:${item.addressSecret === true ? '1' : '0'}:${item.address ?? ''}:${item.authType ?? ''}:${localSig}`
+      : '';
+    const names = (tools ?? []).map((tool) => keyOf(tool)).join('\u0000');
+    return `${id}\u0000${addr}\u0000${names}`;
+  }
+
+  /** The edits the user made for the list of tools of one connector. */
+  function dirtyChoicesOf(id, tools) {
+    const entry = dirtyByConnector.get(id);
+    if (!entry) return {};
+    if (entry.sig !== reviewSignatureOf(id, tools)) {
+      dirtyByConnector.delete(id);
+      return {};
+    }
+    return entry.choices;
+  }
+
+  /** Keeps the edits the user made for the list of tools of one connector. */
+  function rememberDirtyChoices(id, tools, updated) {
+    if (!id) return;
+    dirtyByConnector.set(id, {
+      sig: reviewSignatureOf(id, tools),
+      choices: { ...dirtyChoicesOf(id, tools), ...updated },
+    });
+  }
+
+  /**
+   * Forgets the edits that were made for a connector that is not the one they
+   * were made for any more: another destination, another list of tools, or a
+   * connector that is switched off and holds no list.
+   */
+  function pruneDirtyChoices() {
+    for (const [id, entry] of dirtyByConnector) {
+      const item = state.connectors.find((one) => one.id === id);
+      const tools = reviewByConnector.get(id)?.tools ?? [];
+      if (!item?.enabled || entry.sig !== reviewSignatureOf(id, tools)) dirtyByConnector.delete(id);
+    }
+  }
+
   /** Takes what the worker answered: the revision and the list. */
-  function take(answer, { keepReview = false } = {}) {
+  function take(answer, { keepReview = false, focusReview = false } = {}) {
     // An answer that was made for an older list than the one the page holds
     // says nothing about it any more: the page keeps what it has.
     if (Number.isSafeInteger(answer?.revision) && answer.revision < state.revision) return;
     if (Number.isSafeInteger(answer?.revision)) state.revision = answer.revision;
     if (Array.isArray(answer?.connectors)) state.connectors = answer.connectors;
+    // An edit that was made for another destination or another list of tools
+    // says nothing about the connector that is there now.
+    pruneDirtyChoices();
     const found = answer?.connector ?? null;
+    if (!found || !found.id) return;
     // A review that is open is the one the user is looking at: an answer that
     // comes in meanwhile does not replace it.
-    if (found && found.id && !(keepReview && reviewing)) {
-      // Choices the user made for the list that is on the screen stay on top
-      // of what the worker says now; the choices of another connector go.
-      const sameList = state.review?.id === found.id;
-      const made = state.choices;
-      state.review = { id: found.id, reviewId: answer.reviewId ?? found.reviewId ?? '', tools: found.tools ?? [] };
-      state.choices = sameList ? { ...choicesOf(found.tools ?? []), ...made } : choicesOf(found.tools ?? []);
-    }
+    if (keepReview && reviewing) return;
+    const nextReview = { id: found.id, reviewId: answer.reviewId ?? found.reviewId ?? '', tools: found.tools ?? [] };
+    reviewByConnector.set(found.id, nextReview);
+    // The answer of another connector never draws its tools under the name of
+    // the one the page is on.
+    const isFocused = focusReview || !state.current || found.id === state.current;
+    if (!isFocused) return;
+    // What the worker says is stored is shown; the edits the user made for
+    // this very list stay on top of it until they are saved.
+    const dirty = dirtyChoicesOf(found.id, nextReview.tools);
+    state.review = nextReview;
+    state.choices = { ...choicesOf(nextReview.tools), ...dirty };
   }
 
   /** Switches the active Business Manager tab between Connected and Unconnected. */
@@ -462,10 +532,33 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    * query — another resource of the same server — is never taken for the entry
    * of the catalog.
    */
-  function matchesPreset(connector, preset, target) {
-    if (connector?.kind === 'local' || connector?.addressSecret === true) return false;
-    if (typeof connector?.presetId === 'string') return connector.presetId === preset.id;
-    return canonicalPresetUrl(connector?.address) === target;
+  /**
+   * The entry of the catalog a connector is, or null when it is not one.
+   *
+   * The worker says which entry a connector is: `presetId: ''` is a custom
+   * connector, even when its address reads like the address of an entry.
+   */
+  function presetOf(connector) {
+    if (!connector || connector.kind === 'local' || connector.addressSecret === true) return null;
+    if (typeof connector.presetId === 'string') {
+      return connector.presetId ? findRemotePreset(connector.presetId) : null;
+    }
+    return findRemotePresetByUrl(connector.address);
+  }
+
+  /**
+   * The account a connector is signed in as, as the page shows it.
+   *
+   * The label the user typed wins, and an empty label is a label the user
+   * cleared: it never falls back to the address the server gave.
+   */
+  function accountEmailOf(connector) {
+    if (typeof connector?.accountEmail === 'string') return connector.accountEmail;
+    return connector?.auth?.email || '';
+  }
+
+  function matchesPreset(connector, preset) {
+    return presetOf(connector)?.id === preset.id;
   }
 
   /** Draws the Business Manager Connected and Unconnected 3-column grids. */
@@ -506,7 +599,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     emailField.autocomplete = 'off';
     emailField.dataset.cardEdit = 'email';
     emailField.placeholder = t('connector.accountEmailHint');
-    emailField.value = connector.accountEmail || connector.auth?.email || '';
+    emailField.value = accountEmailOf(connector);
     emailField.setAttribute('aria-label', t('connector.accountEmail'));
     const actions = doc.createElement('div');
     actions.className = 'connector-card-inline-actions';
@@ -584,11 +677,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     open.dataset.connector = connector.id;
     open.addEventListener('click', () => { void openConnector(connector.id, open); });
 
-    const preset = findRemotePresetByUrl(connector.address);
+    const preset = presetOf(connector);
     const logo = logoNode(preset);
     const name = doc.createElement('strong');
     name.textContent = connector.name;
-    const emailText = connector.accountEmail || connector.auth?.email || '';
+    const emailText = accountEmailOf(connector);
     const email = doc.createElement('span');
     email.className = 'connector-card-email';
     email.dir = 'ltr';
@@ -615,9 +708,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** One cloud service card in the Unconnected tab; shows ✓ N badge when accounts are connected. */
   function remotePresetCard(preset, connected, unconnected) {
-    const target = canonicalPresetUrl(preset.url);
-    const activeCount = connected.filter((one) => isReadyConnected(one) && matchesPreset(one, preset, target)).length;
-    const offExisting = unconnected.find((one) => matchesPreset(one, preset, target)) ?? null;
+    const activeCount = connected.filter((one) => isReadyConnected(one) && matchesPreset(one, preset)).length;
+    const offExisting = unconnected.find((one) => matchesPreset(one, preset)) ?? null;
 
     const card = doc.createElement('div');
     card.className = `connector-row ${activeCount > 0 ? 'connected' : 'unconnected'}`;
@@ -756,7 +848,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const tested = await ask('connectors-test', { id });
     take(tested, { keepReview: true });
     const reviewed = await ask('connectors-review', { id });
-    take(reviewed);
+    // The review opens with the list of the connector that was just set up,
+    // whatever connector the page was on before.
+    take(reviewed, { focusReview: true });
     const connector = state.connectors.find((one) => one.id === id);
     if (connector?.approved === true) return;
     const tools = state.review?.tools ?? [];
@@ -799,6 +893,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    */
   async function openConnector(id, opener = null) {
     state.current = typeof id === 'string' ? id : '';
+    // The retry of a Disconnect that failed belongs to the connector it
+    // failed for, and to no other.
+    if (disconnectFailedId !== state.current) disconnectFailedId = '';
     state.opener = opener;
     state.choices = {};
     detailSubtab = 'permissions';
@@ -930,7 +1027,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   /** Populates the Claude-style Overview sub-tab fields. */
   function fillOverview(connector, preset, readTools, writeTools) {
     if (el.copyUrl) el.copyUrl.hidden = !connector.address;
-    const email = connector.accountEmail || connector.auth?.email || '';
+    const email = accountEmailOf(connector);
     if (el.overviewEmail) el.overviewEmail.textContent = email || '—';
     const summarize = (list) => {
       if (!list.length) return '—';
@@ -957,7 +1054,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   function renderDetail() {
     const connector = state.connectors.find((one) => one.id === state.current);
     if (!connector || !el.name) return;
-    const preset = findRemotePresetByUrl(connector.address);
+    const preset = presetOf(connector);
     const active = isConnectedConnector(connector);
     el.name.textContent = connector.name;
     if (el.logo) {
@@ -967,13 +1064,17 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       if (img) el.logo.replaceChildren(img);
       else el.logo.textContent = preset ? preset.badge : '🔌';
     }
-    const email = connector.accountEmail || connector.auth?.email || '';
+    const email = accountEmailOf(connector);
     if (el.emailSub) {
       el.emailSub.textContent = email;
       el.emailSub.hidden = !email;
     }
     if (el.connectedBadge) el.connectedBadge.hidden = !isReadyConnected(connector);
-    if (el.disconnect) el.disconnect.hidden = !active;
+    // A Disconnect that failed left a sign-in behind: the button stays, so
+    // the user can try to clear it again without switching the connector on.
+    const canDisconnect = active
+      || (connector.authType === 'oauth' && (connector.auth?.signedIn === true || disconnectFailedId === connector.id));
+    if (el.disconnect) el.disconnect.hidden = !canDisconnect;
     if (el.address) {
       el.address.textContent = connector.address;
       el.address.hidden = !connector.address;
@@ -1248,98 +1349,129 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    */
   function choose(tool, field, value) {
     const key = keyOf(tool);
-    // A new map every time, so a save that is on its way can tell the choices
-    // it sent from the ones the user made after it.
-    state.choices = { ...state.choices, [key]: nextChoice(choiceOf(tool), field, value) };
+    const id = state.current || state.review?.id || '';
+    const tools = state.review?.tools ?? [];
+    // A new object every time, so a save that is on its way can tell the
+    // choices it sent from the ones the user made after it.
+    const updated = { [key]: nextChoice(choiceOf(tool), field, value) };
+    rememberDirtyChoices(id, tools, updated);
+    state.choices = { ...state.choices, ...updated };
     if (reviewing) return;
     // A list that was not approved is approved only in the review, where the
     // user sees the whole list: one switch never approves the others.
-    const connector = state.connectors.find((one) => one.id === state.current);
+    const connector = state.connectors.find((one) => one.id === id);
     if (!connector?.approved) {
       openReview();
       return;
     }
-    saveChoices();
+    saveChoices(id);
   }
 
   /** Applies one permission mode to every tool in the Read-only or Write/delete group. */
   function bulkSetGroupPermission(group, mode) {
     if (!mode || mode === 'mixed') return;
+    const id = state.current || state.review?.id || '';
     const tools = state.review?.tools ?? [];
-    const next = { ...state.choices };
+    const updated = {};
     let touched = 0;
     for (const tool of tools) {
       if (toolGroupOf(tool) !== group) continue;
-      next[keyOf(tool)] = nextChoice(choiceOf(tool), 'permission', mode);
+      updated[keyOf(tool)] = nextChoice(choiceOf(tool), 'permission', mode);
       touched += 1;
     }
     if (!touched) return;
-    state.choices = next;
-    const connector = state.connectors.find((one) => one.id === state.current);
+    rememberDirtyChoices(id, tools, updated);
+    state.choices = { ...state.choices, ...updated };
+    const connector = state.connectors.find((one) => one.id === id);
     if (!connector?.approved) {
       openReview();
       return;
     }
-    saveChoices();
+    saveChoices(id);
   }
 
   /**
-   * Saves the choices of the tools, with the review id of the list.
+   * Saves the choices of the tools of one connector, with the review id of
+   * its list.
    *
    * One save at a time: a choice made while a save is on its way waits for it
-   * to end, and goes out after it with the review id the list has then.
+   * to end, and goes out after it — with the review id and the tools of its
+   * own connector, whatever the page shows in the meantime.
    */
-  async function saveChoices() {
-    if (!state.current) return;
-    if (savingChoices) {
-      saveChoicesQueued = true;
-      return;
-    }
+  async function saveChoices(id = state.current) {
+    if (!id) return;
+    queuedSaveIds.add(id);
+    if (savingChoices) return;
     savingChoices = true;
     hide(el.detailError);
     try {
-      do {
-        saveChoicesQueued = false;
-        await sendChoices();
-      } while (saveChoicesQueued);
+      while (queuedSaveIds.size > 0) {
+        const [nextId] = queuedSaveIds;
+        queuedSaveIds.delete(nextId);
+        await sendChoices(nextId);
+      }
     } finally {
       savingChoices = false;
     }
   }
 
-  /** Sends the choices that are not saved yet, and reads the list again. */
-  async function sendChoices() {
-    const sent = state.choices;
+  /** Sends the choices of one connector that are not saved yet, and reads its list again. */
+  async function sendChoices(id) {
+    if (!id) return;
+    const reviewEntry = state.review?.id === id ? state.review : reviewByConnector.get(id);
+    // A connector the page holds no list of has nothing to save: a connector
+    // that was switched off while its save waited is one of them.
+    if (!reviewEntry) {
+      dirtyByConnector.delete(id);
+      return;
+    }
+    const tools = reviewEntry.tools ?? [];
+    const sentSig = reviewSignatureOf(id, tools);
+    const sentDirty = dirtyChoicesOf(id, tools);
+    const sentChoices = { ...choicesOf(tools), ...sentDirty };
     try {
       const answer = await ask('connectors-approve', {
-        id: state.current,
-        reviewId: state.review?.reviewId ?? '',
-        choices: sent,
+        id,
+        reviewId: reviewEntry.reviewId ?? '',
+        choices: sentChoices,
       });
       // Choices the user made while the answer was on its way stay for the
       // next round; the ones that were sent are saved.
-      const pending = state.choices !== sent;
+      const currentDirty = dirtyByConnector.get(id);
+      if (currentDirty && currentDirty.sig === sentSig) {
+        const remaining = {};
+        for (const [key, value] of Object.entries(currentDirty.choices)) {
+          if (value !== sentDirty[key]) remaining[key] = value;
+        }
+        if (Object.keys(remaining).length > 0) {
+          dirtyByConnector.set(id, { sig: sentSig, choices: remaining });
+          queuedSaveIds.add(id);
+        } else {
+          dirtyByConnector.delete(id);
+        }
+      }
       take(answer);
-      if (!pending) state.choices = {};
       renderList();
-      renderDetail();
+      if (state.current === id) renderDetail();
       // The list is asked for again, so the page holds a review id of its own
       // for the next change.
-      await openReviewData();
+      await openReviewData(id);
     } catch (error) {
-      show(el.detailError, messageOf(error));
+      if (state.current === id) show(el.detailError, messageOf(error));
+      else show(el.error, messageOf(error));
       // The list may have changed: the page asks for it again, so the user
       // sees what is there now.
-      await openReviewData();
+      await openReviewData(id);
     }
   }
 
-  /** Asks the worker for the list of the tools again. */
-  async function openReviewData() {
+  /** Asks the worker for the list of the tools of one connector again. */
+  async function openReviewData(id = state.current) {
+    if (!id) return;
     try {
-      const answer = await ask('connectors-review', { id: state.current });
+      const answer = await ask('connectors-review', { id });
       take(answer);
-      renderDetail();
+      if (state.current === id) renderDetail();
     } catch {
       // The page keeps what it has; the error above says what went wrong.
     }
@@ -1354,11 +1486,19 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       const answer = await ask('connectors-update', { id, revision: state.revision, patch: { enabled } });
       take(answer);
       // A connector that was switched off holds no list in the worker, so the
-      // tools the page showed are gone with it.
-      if (!enabled && state.review?.id === id) {
-        state.review = null;
-        state.choices = {};
+      // tools the page showed are gone with it, and so are its edits.
+      if (!enabled) {
+        dirtyByConnector.delete(id);
+        queuedSaveIds.delete(id);
+        reviewByConnector.delete(id);
+        if (state.review?.id === id) {
+          state.review = null;
+          state.choices = {};
+        }
       }
+      // A connector that is on again is disconnected like any other one that
+      // is on: the retry of a Disconnect that failed is over.
+      if (enabled && disconnectFailedId === id) disconnectFailedId = '';
       if (enabled && !state.current) catalogTab = 'connected';
       renderList();
       renderDetail();
@@ -1372,15 +1512,20 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** Disconnects the open connector, clears OAuth credentials, and returns to Unconnected. */
   async function disconnectConnector() {
-    if (!state.current) return;
+    const id = state.current;
+    if (!id) return;
     hide(el.detailError);
     try {
       const answer = await ask('connectors-update', {
-        id: state.current,
+        id,
         revision: state.revision,
         patch: { enabled: false, disconnect: true },
       });
       take(answer);
+      disconnectFailedId = '';
+      dirtyByConnector.delete(id);
+      queuedSaveIds.delete(id);
+      reviewByConnector.delete(id);
       state.current = '';
       state.review = null;
       state.choices = {};
@@ -1388,6 +1533,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       renderList();
       onCloseConnector();
     } catch (error) {
+      // The connector may be off already, and still hold a sign-in: the
+      // button stays, so the user can try to clear it again.
+      disconnectFailedId = id;
       await refresh();
       show(el.detailError, messageOf(error));
     }
@@ -1643,14 +1791,14 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (el.dialogTitle) el.dialogTitle.textContent = t('connector.editTitle');
     if (el.nameInput) el.nameInput.value = connector.name;
     if (el.addressInput) el.addressInput.value = connector.address;
-    if (el.emailInput) el.emailInput.value = connector.accountEmail || connector.auth?.email || '';
+    if (el.emailInput) el.emailInput.value = accountEmailOf(connector);
     if (el.authType) el.authType.value = connector.authType;
     if (el.tokenInput) el.tokenInput.value = '';
     if (el.headerName) el.headerName.value = '';
     if (el.headerValue) el.headerValue.value = '';
     if (el.secretAddress) el.secretAddress.checked = connector.addressSecret === true;
     if (el.getKeyLink) {
-      const preset = findRemotePresetByUrl(connector.address);
+      const preset = presetOf(connector);
       if (preset?.docsUrl && connector.authType === 'bearer') {
         el.getKeyLink.href = preset.docsUrl;
         el.getKeyLink.hidden = false;
@@ -2271,14 +2419,17 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   /** Approves the list of the tools that was reviewed. */
   async function approve() {
     hide(el.reviewError);
-    const id = state.current;
+    const id = state.current || state.review?.id || '';
+    const sentTools = state.review?.tools ?? [];
+    const sentChoices = { ...choicesOf(sentTools), ...dirtyChoicesOf(id, sentTools) };
     try {
       const answer = await ask('connectors-approve', {
         id,
         reviewId: state.review?.reviewId ?? '',
-        choices: state.choices,
+        choices: sentChoices,
       });
       reviewing = false;
+      dirtyByConnector.delete(id);
       take(answer);
       state.choices = {};
       closeDialog(el.reviewDialog);
@@ -2286,7 +2437,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       renderDetail();
       // The list of the tools is asked for again, so the page shows the tools
       // that are approved now.
-      await openReviewData();
+      await openReviewData(id);
     } catch (error) {
       // The review stays a review: a switch changed now waits for the button.
       reviewing = true;
@@ -2296,8 +2447,14 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       try {
         const answer = await ask('connectors-review', { id });
         take(answer);
-        state.choices = choicesOf(state.review?.tools ?? []);
-        if (el.reviewTools) el.reviewTools.replaceChildren(...(state.review?.tools ?? []).map((tool) => toolRow(tool, true)));
+        const tools = reviewByConnector.get(id)?.tools ?? [];
+        // The choices the user made for the list that is still there stay for
+        // another try; a list that changed takes the choices of the worker.
+        const kept = dirtyChoicesOf(id, tools);
+        if (state.current === id) {
+          state.choices = { ...choicesOf(tools), ...kept };
+          if (el.reviewTools) el.reviewTools.replaceChildren(...tools.map((tool) => toolRow(tool, true)));
+        }
       } catch {
         // The error above says what went wrong.
       }
@@ -2317,11 +2474,16 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** Removes the connector the page is on. */
   async function removeConnector() {
-    if (!state.current) return;
+    const id = state.current;
+    if (!id) return;
     try {
-      const answer = await ask('connectors-remove', { id: state.current, revision: state.revision });
+      const answer = await ask('connectors-remove', { id, revision: state.revision });
       take(answer);
       closeDialog(el.removeDialog);
+      if (disconnectFailedId === id) disconnectFailedId = '';
+      dirtyByConnector.delete(id);
+      queuedSaveIds.delete(id);
+      reviewByConnector.delete(id);
       state.current = '';
       state.review = null;
       state.choices = {};
@@ -2609,7 +2771,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     el.inlineEditor.hidden = !willOpen;
     if (willOpen) {
       if (el.inlineNameInput) el.inlineNameInput.value = connector.name ?? '';
-      if (el.inlineEmailInput) el.inlineEmailInput.value = connector.accountEmail || connector.auth?.email || '';
+      if (el.inlineEmailInput) el.inlineEmailInput.value = accountEmailOf(connector);
       el.inlineNameInput?.focus?.();
     }
   });

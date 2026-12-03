@@ -1374,8 +1374,9 @@ function answerWithOption(option, questionId) {
     releaseAnswer(questionId);
   }, () => {
     // The answer did not go out: the question stays, and it may be answered
-    // again from the composer.
+    // again from its options or from the composer.
     releaseAnswer(questionId);
+    enableAskOptionButtons(questionId);
   });
 }
 
@@ -1396,6 +1397,9 @@ function setQuestion(question, options = []) {
       btn.type = 'button';
       btn.className = 'ghost sm ask-option-btn';
       btn.textContent = option;
+      // The button knows which question it belongs to, so an answer that did
+      // not go out re-enables the options of that question and of no other.
+      if (btn.dataset) btn.dataset.questionId = String(questionId);
       btn.addEventListener('click', () => { answerWithOption(option, questionId); });
       box.append(btn);
     }
@@ -1429,6 +1433,17 @@ function showPendingQuestion(question) {
  */
 function disableAskOptionButtons() {
   for (const button of $('messages').querySelectorAll('.ask-option-btn')) button.disabled = true;
+}
+
+/**
+ * Re-enables only the option buttons of the question that is still waiting
+ * when submitting an option fails and the user may try again.
+ */
+function enableAskOptionButtons(questionId) {
+  if (!ui.question || ui.questionId !== questionId) return;
+  for (const button of $('messages').querySelectorAll('.ask-option-btn')) {
+    if (button.dataset?.questionId === String(questionId)) button.disabled = false;
+  }
 }
 
 /**

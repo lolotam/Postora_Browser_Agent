@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { createConnectorsUi } from '../src/sidepanel/connectors.js';
-import { REMOTE_PRESETS } from '../src/connectors/remote-presets.js';
+import { REMOTE_PRESETS, canonicalPresetUrl, findRemotePresetByUrl } from '../src/connectors/remote-presets.js';
 import { setLanguage, t } from '../src/sidepanel/i18n.js';
 
 // A DOM with just enough of itself to draw in. It is deliberately plainer
@@ -285,6 +285,10 @@ function fakeWorker() {
     },
   };
   const calls = [];
+  // A connector may have a list of its own; a connector without one shares
+  // the list and the review id of the worker.
+  const toolsOf = (id) => state.toolsBy?.[id] ?? state.tools;
+  const reviewIdOf = (id) => state.reviewIdBy?.[id] ?? state.reviewId;
 
   async function request(type, payload = {}) {
     calls.push({ type, payload });
@@ -335,15 +339,15 @@ function fakeWorker() {
       return {
         revision: state.revision,
         connectors: state.connectors,
-        connector: { ...state.connectors.find((one) => one.id === payload.id), tools: state.tools },
+        connector: { ...state.connectors.find((one) => one.id === payload.id), tools: toolsOf(payload.id) },
       };
     }
     if (type === 'connectors-review') {
       return {
         revision: state.revision,
         connectors: state.connectors,
-        reviewId: state.reviewId,
-        connector: { ...state.connectors.find((one) => one.id === payload.id), tools: state.tools },
+        reviewId: reviewIdOf(payload.id),
+        connector: { ...state.connectors.find((one) => one.id === payload.id), tools: toolsOf(payload.id) },
       };
     }
     if (type === 'connectors-approve') {
@@ -353,7 +357,7 @@ function fakeWorker() {
       return {
         revision: state.revision,
         connectors: state.connectors,
-        connector: { ...found, pinned: true, approved: true, tools: state.tools.map((one) => ({ ...one, chosen: true, enabled: payload.choices?.[one.protocolName]?.enabled !== false })) },
+        connector: { ...found, pinned: true, approved: true, tools: toolsOf(payload.id).map((one) => ({ ...one, chosen: true, enabled: payload.choices?.[one.protocolName]?.enabled !== false })) },
       };
     }
     if (type === 'connectors-signin') {
@@ -1325,4 +1329,340 @@ test('catalog includes all 24 official remote presets with high-res SVG logos', 
   const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
   const postoraImg = postoraCard.all().find((node) => node.tagName === 'IMG');
   assert.match(postoraImg?.getAttribute('src') ?? '', /logo\.png$/);
+});
+
+test('refreshed permissions of the worker win over saved choices, and an unsaved edit stays only for the list it was made for', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, approved: true })];
+  const echo = (over) => tool({ name: 'echo', chosen: true, ...over });
+  const add = (over) => tool({ name: 'add', protocolName: 'add', chosen: true, access: 'write', permission: 'needs-approval', ...over });
+  worker.state.tools = [echo({ enabled: true, access: 'write', permission: 'always-ask' }), add({ enabled: true })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+  assert.equal(ui.state.choices.echo.permission, 'always-ask', 'the page starts with what the worker says is stored');
+
+  // The server changed what it says about a tool, and the page tests again.
+  worker.state.tools = [echo({ enabled: false, access: 'write', permission: 'blocked' }), add({ enabled: true })];
+  worker.state.reviewId = 'rv_second';
+  document.getElementById('connectorTest').dispatch('click');
+  await tick();
+  assert.deepEqual(ui.state.choices.echo, { enabled: false, access: 'write', permission: 'blocked' }, 'a choice that was saved before does not win over what the worker says now');
+
+  // The list is read again: the page holds the new list and its review id.
+  await ui.openConnector('c_1');
+  assert.equal(ui.state.review.reviewId, 'rv_second');
+  assert.deepEqual(ui.state.choices.echo, { enabled: false, access: 'write', permission: 'blocked' });
+  const echoRow = document.getElementById('connectorTools').children.find((one) => one.dataset.tool === 'echo');
+  assert.equal(echoRow.all().find((node) => node.tagName === 'SELECT').value, 'blocked');
+
+  // An edit of the user that could not be saved stays on top of the list.
+  worker.state.failure = new Error('The worker is gone.');
+  const addBox = document.getElementById('connectorTools').children.find((one) => one.dataset.tool === 'add').inputs().find((one) => one.dataset.field === 'enabled');
+  addBox.checked = false;
+  addBox.dispatch('change');
+  await tick();
+  await tick();
+  assert.equal(document.getElementById('connectorError').hidden, false, 'the page says that the save failed');
+  assert.equal(ui.state.choices.add.enabled, false, 'the edit that was not saved is kept');
+
+  // The server changes its mind again: its new value is shown, and the edit
+  // that is still not saved stays on top of it.
+  worker.state.tools = [echo({ enabled: true, access: 'read', permission: 'always-allow' }), add({ enabled: true })];
+  await ui.openConnector('c_1');
+  assert.deepEqual(ui.state.choices.echo, { enabled: true, access: 'read', permission: 'always-allow' }, 'the refreshed permission is shown');
+  assert.equal(ui.state.choices.add.enabled, false, 'the unsaved edit of the same list stays');
+
+  // The server shows another list: the edit was made for a list that is gone.
+  worker.state.tools = [echo({ enabled: true, access: 'read', permission: 'always-allow' }), add({ enabled: true }), tool({ name: 'third', protocolName: 'third', description: 'A new tool.' })];
+  await ui.openConnector('c_1');
+  assert.equal(ui.state.choices.add.enabled, true, 'an edit for a list that changed is gone');
+  assert.deepEqual(Object.keys(ui.state.choices).sort(), ['add', 'echo']);
+
+  // An edit for a connector that points somewhere else is gone as well.
+  worker.state.failure = new Error('The worker is gone.');
+  const echoBox = document.getElementById('connectorTools').children.find((one) => one.dataset.tool === 'echo').inputs().find((one) => one.dataset.field === 'enabled');
+  echoBox.checked = false;
+  echoBox.dispatch('change');
+  await tick();
+  await tick();
+  assert.equal(ui.state.choices.echo.enabled, false, 'the edit is not saved yet');
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, approved: true, address: 'https://elsewhere.test/mcp' })];
+  worker.state.revision += 1;
+  await ui.openConnector('c_1');
+  assert.equal(ui.state.choices.echo.enabled, true, 'an edit for another destination is gone');
+});
+
+test('a save that is on its way for one connector never overwrites the connector the user opened', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_a', name: 'Alpha', enabled: true, approved: true }),
+    connector({ id: 'c_b', name: 'Beta', enabled: true, approved: true }),
+  ];
+  worker.state.toolsBy = {
+    c_a: [tool({ name: 'echo', chosen: true, enabled: true, access: 'write', permission: 'always-ask' })],
+    c_b: [tool({ name: 'search', protocolName: 'search', chosen: true, enabled: true, access: 'read', permission: 'always-allow' })],
+  };
+  worker.state.reviewIdBy = { c_a: 'rv_a', c_b: 'rv_b' };
+  // The answer of the worker to a save is held back until the test lets it
+  // go: the save of Alpha is on its way while the user works on Beta.
+  const gates = new Map();
+  const gate = (id) => {
+    let open;
+    gates.set(id, new Promise((resolve) => { open = resolve; }));
+    return () => open();
+  };
+  const openAlpha = gate('c_a');
+  const openBeta = gate('c_b');
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    const answer = await inner(type, payload);
+    const held = type === 'connectors-approve' ? gates.get(payload.id) : null;
+    if (held) await held;
+    return answer;
+  };
+  const { document, ui } = makePage({ ...worker, request });
+  await ui.refresh();
+  await ui.openConnector('c_a');
+
+  const alphaBox = document.getElementById('connectorTools').children[0].inputs().find((one) => one.dataset.field === 'enabled');
+  alphaBox.checked = false;
+  alphaBox.dispatch('change');
+  await tick();
+  const saves = () => worker.calls.filter((one) => one.type === 'connectors-approve');
+  assert.equal(saves().length, 1, 'the save of Alpha is on its way');
+
+  // While it is on its way the user opens Beta and changes a tool of Beta.
+  await ui.openConnector('c_b');
+  const betaRow = document.getElementById('connectorTools').children.find((one) => one.dataset.tool === 'search');
+  const betaSelect = betaRow.all().find((node) => node.tagName === 'SELECT');
+  betaSelect.value = 'blocked';
+  betaSelect.dispatch('change');
+  await tick();
+  assert.equal(saves().length, 1, 'the save of Beta waits for the one that is on its way');
+
+  // The answer of Alpha comes: it must not touch what Beta shows.
+  openAlpha();
+  await tick();
+  await tick();
+
+  assert.equal(saves().length, 2, 'the save of Beta went out after the one of Alpha');
+  assert.deepEqual(saves().map((one) => one.payload.id), ['c_a', 'c_b']);
+  assert.equal(saves()[0].payload.reviewId, 'rv_a');
+  assert.equal(saves()[1].payload.reviewId, 'rv_b', 'the save of Beta carries the review id of Beta');
+  assert.equal(saves()[1].payload.choices.search.permission, 'blocked', 'the save of Beta carries the choice of Beta');
+  assert.equal(ui.state.review.id, 'c_b', 'the tools of Alpha are not drawn under the name of Beta');
+  assert.equal(ui.state.review.reviewId, 'rv_b');
+  assert.deepEqual(document.getElementById('connectorTools').children.map((one) => one.dataset.tool), ['search']);
+  assert.equal(ui.state.choices.search.permission, 'blocked', 'the choice of Beta is still on the screen while its save is on its way');
+
+  openBeta();
+  await tick();
+  await tick();
+  assert.equal(ui.state.review.id, 'c_b');
+  assert.equal(saves().length, 2, 'nothing was saved twice');
+});
+
+test('an account label the user cleared is not filled with the address the server gave', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_1',
+      name: 'Notion',
+      enabled: true,
+      approved: true,
+      accountEmail: '',
+      auth: authState({ method: 'oauth', signedIn: true, email: 'oauth@acme.com' }),
+    }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  // The card of the connector.
+  const row = document.getElementById('connectorsList').children[0];
+  const cardEmail = row.all().find((node) => node.className === 'connector-card-email');
+  assert.equal(cardEmail.textContent, '', 'the card shows no account');
+  assert.equal(cardEmail.hidden, true, 'the card hides the line of an empty account');
+  assert.equal(row.textContent.includes('oauth@acme.com'), false);
+
+  // The head of the page of the connector.
+  assert.equal(document.getElementById('connectorEmailSub').textContent, '');
+  assert.equal(document.getElementById('connectorEmailSub').hidden, true);
+
+  // The Overview.
+  assert.equal(document.getElementById('connectorOverviewEmail').textContent, '—');
+
+  // The inline editor of the name and the account.
+  document.getElementById('connectorNameEditBtn').dispatch('click');
+  assert.equal(document.getElementById('connectorInlineEmailInput').value, '');
+
+  // The dialog that changes the connector.
+  document.getElementById('connectorEdit').dispatch('click');
+  assert.equal(document.getElementById('connectorEmailInput').value, '');
+
+  // The inline editor of the card.
+  document.getElementById('connectorsList').children[0].all().find((node) => node.dataset.action === 'rename').dispatch('click');
+  const editor = document.getElementById('connectorsList').children[0].inputs().find((node) => node.dataset.cardEdit === 'email');
+  assert.equal(editor.value, '');
+
+  // A label the user typed is still shown.
+  worker.state.connectors = [connector({
+    id: 'c_1',
+    name: 'Notion',
+    enabled: true,
+    approved: true,
+    accountEmail: 'typed@acme.com',
+    auth: authState({ method: 'oauth', signedIn: true, email: 'oauth@acme.com' }),
+  })];
+  await ui.refresh();
+  assert.match(document.getElementById('connectorsList').children[0].textContent, /typed@acme\.com/);
+});
+
+test('a connector the worker calls custom is not dressed as an entry of the catalog', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_1',
+      name: 'Postora Private',
+      // The page never shows the query of an address, so the address alone
+      // cannot tell a custom connector from the entry of the catalog.
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      presetId: '',
+      enabled: true,
+      approved: true,
+      status: 'ready',
+    }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  const row = document.getElementById('connectorsList').children[0];
+  assert.equal(row.all().find((node) => node.className === 'connector-card-logo').dataset.brand, 'custom', 'the card is not branded as the entry');
+  assert.equal(document.getElementById('connectorLogo').dataset.brand, 'custom', 'the head of the page is not branded as the entry');
+  assert.equal(document.getElementById('connectorOverviewFrom').textContent, t('connector.overviewFromCustom'));
+  assert.notEqual(t('connector.overviewFromCustom'), t('connector.overviewFromCatalog'));
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  assert.doesNotMatch(postoraCard.textContent, /✓/, 'the entry of the catalog counts no account for it');
+
+  // A connector the worker names as the entry is branded as the entry.
+  worker.state.connectors = [connector({
+    id: 'c_1',
+    name: 'Postora',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    presetId: 'postora',
+    enabled: true,
+    approved: true,
+    status: 'ready',
+  })];
+  await ui.openConnector('c_1');
+  assert.equal(document.getElementById('connectorLogo').dataset.brand, 'postora');
+  assert.equal(document.getElementById('connectorOverviewFrom').textContent, t('connector.overviewFromCatalog'));
+});
+
+test('a Disconnect that failed leaves the button to try again', async () => {
+  const worker = fakeWorker();
+  const oauth = (id, name, over = {}) => connector({
+    id,
+    name,
+    authType: 'oauth',
+    enabled: true,
+    approved: true,
+    status: 'ready',
+    auth: authState({ method: 'oauth', signedIn: true, issuerHost: 'auth.acme.test' }),
+    ...over,
+  });
+  worker.state.connectors = [oauth('c_1', 'Alpha'), oauth('c_2', 'Beta')];
+  // The worker switches a connector off and then fails to clear its sign-in,
+  // as it does when the server of the sign-in does not answer.
+  const failing = new Map([
+    ['c_1', authState({ method: 'oauth', signedIn: true, issuerHost: 'auth.acme.test' })],
+    ['c_2', authState({ method: 'oauth', signedIn: false, needsSignIn: true })],
+  ]);
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-update' && payload.patch?.disconnect && failing.has(payload.id)) {
+      const auth = failing.get(payload.id);
+      failing.delete(payload.id);
+      worker.calls.push({ type, payload });
+      worker.state.connectors = worker.state.connectors.map((one) => (one.id === payload.id ? { ...one, enabled: false, status: 'off', auth } : one));
+      worker.state.revision += 1;
+      throw new Error('The sign-out did not work.');
+    }
+    return inner(type, payload);
+  };
+  const { document, ui } = makePage({ ...worker, request });
+  await ui.refresh();
+  const disconnect = document.getElementById('connectorDisconnect');
+  const disconnects = () => worker.calls.filter((one) => one.type === 'connectors-update' && one.payload.patch.disconnect === true);
+  const switchOf = (id, checked) => {
+    const rows = [...document.getElementById('connectorsList').children, ...document.getElementById('connectorsUnconnectedList').children];
+    const row = rows.find((node) => node.dataset.connector === id);
+    const box = row.inputs()[0];
+    box.checked = checked;
+    box.dispatch('change');
+  };
+
+  // The sign-in is still there, and the connector is off: the button stays.
+  await ui.openConnector('c_1');
+  assert.equal(disconnect.hidden, false);
+  disconnect.dispatch('click');
+  await tick();
+  await tick();
+  assert.equal(document.getElementById('connectorEnabled').checked, false, 'the connector is off');
+  assert.equal(document.getElementById('connectorError').hidden, false, 'the page says what went wrong');
+  assert.match(document.getElementById('connectorError').textContent, /sign-out did not work/);
+  assert.equal(disconnect.hidden, false, 'the button stays to try again');
+
+  // The second try works.
+  disconnect.dispatch('click');
+  await tick();
+  await tick();
+  assert.equal(disconnects().length, 2, 'the click went to the worker again');
+  assert.equal(document.getElementById('connectorsUnconnectedPanel').hidden, false, 'the page goes back to Unconnected');
+
+  // The worker says the connector is not signed in any more and still failed
+  // to clear it: the button stays all the same.
+  await ui.openConnector('c_2');
+  disconnect.dispatch('click');
+  await tick();
+  await tick();
+  assert.equal(document.getElementById('connectorEnabled').checked, false);
+  assert.equal(disconnect.hidden, false, 'the retry is offered for a connector that is off and not signed in');
+
+  // A connector that is switched on again is disconnected like any other one
+  // that is on: the retry of the failed Disconnect is over.
+  switchOf('c_2', true);
+  await tick();
+  assert.equal(disconnect.hidden, false, 'a connector that is on can be disconnected');
+  switchOf('c_2', false);
+  await tick();
+  assert.equal(disconnect.hidden, true, 'the retry is not offered any more');
+
+  // A connector that never failed to disconnect has nothing to retry.
+  worker.state.connectors = [...worker.state.connectors, oauth('c_3', 'Gamma', {
+    enabled: false,
+    status: 'off',
+    auth: authState({ method: 'oauth', signedIn: false, needsSignIn: true }),
+  })];
+  await ui.openConnector('c_3');
+  assert.equal(disconnect.hidden, true);
+});
+
+test('an address of the catalog keeps its trailing slash, and a query or a fragment is never one', () => {
+  assert.equal(canonicalPresetUrl('https://api.githubcopilot.com/mcp/'), 'https://api.githubcopilot.com/mcp/', 'a trailing slash is part of the path');
+  assert.equal(canonicalPresetUrl('https://api.githubcopilot.com/mcp'), 'https://api.githubcopilot.com/mcp');
+  assert.notEqual(canonicalPresetUrl('https://api.githubcopilot.com/mcp/'), canonicalPresetUrl('https://api.githubcopilot.com/mcp'));
+  assert.equal(findRemotePresetByUrl('https://api.githubcopilot.com/mcp/')?.id, 'github');
+  assert.equal(findRemotePresetByUrl('https://api.githubcopilot.com/mcp'), null, '/mcp is not /mcp/');
+  assert.equal(canonicalPresetUrl('https://mcp.notion.com/mcp?x=1'), '', 'a query is another resource');
+  assert.equal(canonicalPresetUrl('https://mcp.notion.com/mcp#part'), '', 'a fragment is another resource');
+  assert.equal(findRemotePresetByUrl('https://mcp.notion.com/mcp?x=1'), null);
+  assert.equal(findRemotePresetByUrl('https://mcp.notion.com/mcp#part'), null);
+  assert.equal(canonicalPresetUrl('https://mcp.stripe.com/'), 'https://mcp.stripe.com', 'the root slash is still dropped');
+  assert.equal(findRemotePresetByUrl('https://mcp.stripe.com/')?.id, 'stripe');
+  assert.equal(canonicalPresetUrl('HTTPS://MCP.NOTION.COM/mcp'), 'https://mcp.notion.com/mcp');
+  assert.equal(findRemotePresetByUrl('https://mcp.notion.com/mcp')?.id, 'notion');
 });
