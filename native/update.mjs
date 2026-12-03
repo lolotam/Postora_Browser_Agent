@@ -372,7 +372,9 @@ function restore(target, backup, moved) {
  * knows that the folder was put back.
  */
 export function swapExtension({ target, staging, backup, copy = copyTree, move = moveEntry }) {
-  fs.rmSync(backup, { recursive: true, force: true });
+  // A backup that is already there is never removed: it may be the only copy
+  // of the files of an update that was interrupted.
+  if (fs.existsSync(backup)) throw fail('install-failed', 'A backup of that name is already there.');
   fs.mkdirSync(backup, { recursive: true });
   const moved = [];
   try {
@@ -614,8 +616,11 @@ export async function installUpdate({
       throw fail('version-not-newer', 'That version is not newer than the running one.');
     }
     const staging = path.join(updateDirectory, `staging-${normalized}`);
-    const backupName = `backup-${manifest.version}`;
-    const hostBackupName = `backup-host-${manifest.version}`;
+    // Every update has backups of its own: one that an interrupted update left
+    // behind is not touched, and goes only after an update that worked.
+    const stamp = now();
+    const backupName = `backup-${manifest.version}-${stamp}`;
+    const hostBackupName = `backup-host-${manifest.version}-${stamp}`;
     const backup = path.join(updateDirectory, backupName);
     const hostBackup = path.join(updateDirectory, hostBackupName);
 
@@ -633,12 +638,14 @@ export async function installUpdate({
     let moved = [];
     let swapped = false;
     let hostFiles = [];
+    let hostBacked = false;
     try {
       moved = swap({ target, staging, backup });
       swapped = true;
       hostFiles = hostFilesToReplace({ sourceNative: path.join(staging, 'native'), sourceRoot: staging });
       // The host of the running version is kept aside before it is replaced.
       backupHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
+      hostBacked = true;
       copyHost({ sourceNative: path.join(staging, 'native'), sourceRoot: staging, nativeDirectory });
       writeConfig({ nativeDirectory, config, extensionRoot: target });
     } catch (error) {
@@ -648,7 +655,9 @@ export async function installUpdate({
         // only for a failure after it.
         clearEntries(target);
         restore(target, backup, moved);
-        restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
+        // The host is put back only from a backup that is complete: before
+        // that, nothing of the host was changed.
+        if (hostBacked) restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
       }
       // The backups stay where they are: a rollback that did not work is
       // read by hand (see the recovery in the guide).

@@ -257,15 +257,17 @@ If the computer stopped in the middle of an update (power loss, the host was
 killed), the extension folder or the host may be half replaced. The old files
 are not lost:
 
-- `%LOCALAPPDATA%\Postora\update\backup-<old version>` holds the previous
-  extension folder.
-- `%LOCALAPPDATA%\Postora\update\backup-host-<old version>` holds the
-  previous host files, when that backup exists.
+- `%LOCALAPPDATA%\Postora\update\backup-<old version>-<time>` holds the
+  previous extension folder.
+- `%LOCALAPPDATA%\Postora\update\backup-host-<old version>-<time>` holds
+  the previous host files, when that backup exists.
 
-Copy the contents of the first folder back over the extension folder, copy the
-host files back into `%LOCALAPPDATA%\Postora\native`, and reload the
-extension. Or extract the release zip over the extension folder, run
-`node native/install.mjs` from it, and reload. This is documented and not
+Empty the extension folder, copy the contents of the first folder into it,
+copy the host files back into `%LOCALAPPDATA%\Postora\native`, and reload the
+extension. Or empty the extension folder, extract a release zip into it, run
+`node native/install.mjs` from it (with the same `POSTORA_ALLOWED_ROOTS` you
+used the first time, if you set one), and reload. A backup of an interrupted
+update is not deleted by the next update; it goes after an update that worked. This is documented and not
 automated on purpose: a recovery step that runs by itself is another place
 where files can be lost.
 

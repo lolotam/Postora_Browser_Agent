@@ -178,7 +178,7 @@ test('the gate of the tasks is only for the panel of this extension', async () =
   assert.equal(typeof taken.result.token, 'string');
 
   // The gate belongs to the panel that took it.
-  const other = await request({ type: 'update-end', token: 'someone-elses-value' });
+  const other = await request({ type: 'update-end', token: 'x'.repeat(16) });
   assert.equal(other.ok, false, 'another panel may not give the gate back');
 
   // And it may not be taken twice.
@@ -191,4 +191,14 @@ test('the gate of the tasks is only for the panel of this extension', async () =
   const again = await request({ type: 'update-begin' });
   assert.equal(again.ok, true, 'the gate is free again');
   await request({ type: 'update-end', token: again.result.token });
+});
+
+test('a task starts when no update is running', async () => {
+  const port = fakePort();
+  onConnect(port);
+  await flush();
+  for (const hold of [...port.messageListeners]) hold({ type: 'run', text: 'a task with no update' });
+  await flush();
+  assert.equal(port.posted.some((message) => message.type === 'user'), true, 'the task began');
+  assert.equal(port.posted.some((message) => message.type === 'error' && /updating/i.test(message.message)), false, 'nothing refused it');
 });

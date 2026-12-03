@@ -224,7 +224,7 @@ async function runnerFor(sessionId) {
         getProfileAccess: () => accessPref.snapshot(),
         // No task starts while the extension updates itself: the reload would
         // end it in the middle.
-        canStartTask: () => !updateInProgress,
+        canStartTask: () => !updateInProgress(),
       });
       runners.set(sessionId, runner);
       return runner;
@@ -664,7 +664,8 @@ async function handleRequest(msg, sender) {
       // The gate is taken for the time of the update: no task starts while
       // the release is put in place.
       const token = crypto.randomUUID();
-      updateGate = { token, until: Date.now() + UPDATE_GATE_MS };
+      // It does not expire: it is given back when the host has answered.
+      updateGate = { token, until: Number.POSITIVE_INFINITY };
       try {
         // The download of a release takes longer than the worker may be idle:
         // it is kept awake until the host answers.

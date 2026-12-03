@@ -633,7 +633,7 @@ test('the lock holds a token, and only the host that has it may give it back', (
     assert.throws(() => acquireLock(lockPath), (error) => error.code === 'update-busy');
 
     // The lock of another host is not removed by the release of this one.
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: Date.now(), token: 'holder-one-0000' }));
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: Date.now(), token: 'a'.repeat(12) }));
     release();
     assert.equal(fs.existsSync(lockPath), true, 'the lock of another host is not removed');
   } finally {
@@ -645,13 +645,13 @@ test('a lock of a host that died is taken over by one host only', () => {
   const directory = temporary('postora-lock-');
   try {
     const lockPath = path.join(directory, 'update.lock');
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: 0, token: 'holder-two-1111' }));
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: 0, token: 'b'.repeat(12) }));
     const old = Date.now() - 11 * 60 * 1000;
     fs.utimesSync(lockPath, new Date(old), new Date(old));
 
     const taken = acquireLock(lockPath);
     const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    assert.notEqual(holder.token, 'holder-two-1111', 'the lock has a new owner');
+    assert.notEqual(holder.token, 'b'.repeat(12), 'the lock has a new owner');
     // A second host cannot take it now: the takeover moved the old one aside
     // first, so only one host could take it.
     assert.throws(() => acquireLock(lockPath), (error) => error.code === 'update-busy');
@@ -975,4 +975,32 @@ test('the versions are compared strictly', () => {
   assert.equal(isNewerVersion('1.1.0', '1.0.9'), true);
   assert.equal(isNewerVersion('2.0.0', '1.99.99'), true);
   assert.equal(isNewerVersion('x', '1.0.0'), false);
+});
+
+test('a backup that is already there is never removed by a new swap', () => {
+  const directory = temporary('postora-backup-kept-');
+  try {
+    const target = path.join(directory, 'extension');
+    const staging = path.join(directory, 'staging');
+    const backup = path.join(directory, 'backup');
+    fs.mkdirSync(target, { recursive: true });
+    fs.mkdirSync(staging, { recursive: true });
+    fs.mkdirSync(backup, { recursive: true });
+    fs.writeFileSync(path.join(backup, 'only-copy.txt'), 'the only copy');
+    fs.writeFileSync(path.join(target, 'manifest.json'), 'old');
+    fs.writeFileSync(path.join(staging, 'manifest.json'), 'new');
+    assert.throws(() => swapExtension({ target, staging, backup }), (error) => error.code === 'install-failed');
+    assert.equal(fs.readFileSync(path.join(backup, 'only-copy.txt'), 'utf8'), 'the only copy');
+    assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), 'old', 'the extension was not touched');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a file of the archive may not be the folder of another file, in any order', () => {
+  const archive = buildZip([
+    { name: 'a/b.txt', data: 'x' },
+    { name: 'a', data: 'y' },
+  ]);
+  assert.throws(() => readEntries(archive), (error) => error.code === 'zip-unsafe');
 });

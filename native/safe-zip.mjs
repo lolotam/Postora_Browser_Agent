@@ -135,6 +135,8 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
   const entries = [];
   const files = new Set();
   const folders = new Set();
+  // The folders every file is in: a name here is a folder, so no file has it.
+  const parents = new Set();
   let cursor = offset;
   let totalBytes = 0;
   let totalCompressed = 0;
@@ -181,9 +183,8 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
         if (files.has(folder)) throw fail('zip-unsafe', 'A file of the archive is a folder of another file.');
       }
       // And this file may not be the folder of a file that is already there.
-      for (const existing of files) {
-        if (existing.startsWith(key + '/')) throw fail('zip-unsafe', 'A file of the archive is a folder of another file.');
-      }
+      if (parents.has(key)) throw fail('zip-unsafe', 'A file of the archive is a folder of another file.');
+      for (let index = key.indexOf('/'); index !== -1; index = key.indexOf('/', index + 1)) parents.add(key.slice(0, index));
       files.add(key);
     }
     if (uncompressed > maxTotalBytes || totalBytes + uncompressed > maxTotalBytes) {
