@@ -331,14 +331,7 @@ function copyTree(from, to) {
  * moved are still in the target, and they are left alone: a rollback must not
  * delete a file it never took.
  */
-function restore(target, backup, moved, { clearTarget = false } = {}) {
-  if (clearTarget) {
-    try {
-      for (const name of fs.readdirSync(target)) fs.rmSync(path.join(target, name), { recursive: true, force: true });
-    } catch {
-      // The restore goes on: the files that are left are removed below.
-    }
-  }
+function restore(target, backup, moved) {
   for (const name of moved) {
     try {
       moveEntry(path.join(backup, name), path.join(target, name));
@@ -354,6 +347,9 @@ function restore(target, backup, moved, { clearTarget = false } = {}) {
  * The old files are moved aside one by one, and a file is only remembered as
  * moved when it really is. When something goes wrong, the files that were
  * moved aside are put back, and the ones that were never touched stay.
+ *
+ * The rollback belongs to this function: it throws once, and the caller
+ * knows that the folder was put back.
  */
 export function swapExtension({ target, staging, backup, copy = copyTree, move = moveEntry }) {
   fs.rmSync(backup, { recursive: true, force: true });
@@ -374,7 +370,8 @@ export function swapExtension({ target, staging, backup, copy = copyTree, move =
   } catch (error) {
     // The copy put some new files in the folder: they go, and the old ones
     // come back.
-    restore(target, backup, moved, { clearTarget: true });
+    clearEntries(target);
+    restore(target, backup, moved);
     throw fail('install-failed', 'The new files could not be put in place.');
   }
   return moved;
@@ -460,7 +457,20 @@ function releaseOf(lockPath, token) {
 
 // ---------- the journal of an update that was interrupted ----------
 
-/** Writes the journal of an update that is in the middle of its swap. */
+/**
+ * The journal of an update that is in the middle of its work.
+ *
+ * The journal holds no path at all: the folder of the extension is the one
+ * the config of the host names, and the backups are always inside the folder
+ * of the update. Every field is checked before it is used, and a field that
+ * is not what it may be makes the journal worthless: a journal that was
+ * changed by hand may not point the recovery somewhere else.
+ */
+const JOURNAL_STATES = new Set(['moving', 'copying', 'host-refresh']);
+const BACKUP_NAME = /^backup-(host-)?\d+\.\d+\.\d+$/;
+const PLAIN_VERSION = /^\d+\.\d+\.\d+$/;
+
+/** Writes the journal of an update that is in the middle of its work. */
 export function writeJournal(updateDirectory, journal) {
   const target = path.join(updateDirectory, JOURNAL_NAME);
   const temporary = `${target}.new`;
@@ -468,14 +478,23 @@ export function writeJournal(updateDirectory, journal) {
   fs.renameSync(temporary, target);
 }
 
-/** The journal of an interrupted update, or null. */
+/** The journal of an interrupted update, or null when there is none. */
 export function readJournal(updateDirectory) {
+  let journal;
   try {
-    const journal = JSON.parse(fs.readFileSync(path.join(updateDirectory, JOURNAL_NAME), 'utf8'));
-    return journal && typeof journal === 'object' ? journal : null;
+    journal = JSON.parse(fs.readFileSync(path.join(updateDirectory, JOURNAL_NAME), 'utf8'));
   } catch {
     return null;
   }
+  if (!journal || typeof journal !== 'object' || Array.isArray(journal)) return null;
+  if (!JOURNAL_STATES.has(journal.state)) return null;
+  if (!PLAIN_VERSION.test(String(journal.from ?? ''))) return null;
+  if (!PLAIN_VERSION.test(String(journal.to ?? ''))) return null;
+  if (!BACKUP_NAME.test(String(journal.extensionBackup ?? ''))) return null;
+  if (!BACKUP_NAME.test(String(journal.hostBackup ?? ''))) return null;
+  if (!Array.isArray(journal.hostFilesTouched)) return null;
+  if (!journal.hostFilesTouched.every((name) => typeof name === 'string' && name && !/[\\/]/.test(name) && name !== '.' && name !== '..')) return null;
+  return journal;
 }
 
 /** Takes the journal away: the update is done, or it was rolled back. */
@@ -487,42 +506,135 @@ export function clearJournal(updateDirectory) {
   }
 }
 
+/** The names of a folder, or nothing when it is not there. */
+function entriesOf(directory) {
+  try {
+    return fs.readdirSync(directory);
+  } catch {
+    return [];
+  }
+}
+
+/** Takes every entry of a folder away. */
+function clearEntries(directory) {
+  for (const name of entriesOf(directory)) {
+    try {
+      fs.rmSync(path.join(directory, name), { recursive: true, force: true });
+    } catch {
+      // The entry that cannot be taken away is replaced by the restore.
+    }
+  }
+}
+
+/**
+ * Puts the entries of a backup back where they were.
+ *
+ * The place of an entry is cleared first: a folder that is there with files
+ * in it cannot be replaced by a rename, and a half-copied folder of the new
+ * version would stay otherwise.
+ */
+function restoreEntries(target, backup) {
+  const entries = entriesOf(backup);
+  const restored = [];
+  const failed = [];
+  for (const name of entries) {
+    const from = path.join(backup, name);
+    const to = path.join(target, name);
+    try {
+      fs.rmSync(to, { recursive: true, force: true });
+      moveEntry(from, to);
+      restored.push(name);
+    } catch {
+      // What could not be put back keeps its place in the backup.
+      failed.push(name);
+    }
+  }
+  return { restored, failed };
+}
+
+/**
+ * Puts the files of the host back that were kept aside.
+ *
+ * A file that only the new version has is not in the backup: it goes, so
+ * the host of the old version is the one that is left.
+ */
+export function restoreHostFiles({ nativeDirectory, backupDirectory, files }) {
+  const restored = [];
+  const failed = [];
+  for (const relative of files) {
+    const from = path.join(backupDirectory, relative);
+    const to = path.join(nativeDirectory, relative);
+    try {
+      if (fs.existsSync(from)) {
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        fs.copyFileSync(from, to);
+      } else {
+        fs.rmSync(to, { recursive: true, force: true });
+      }
+      restored.push(relative);
+    } catch {
+      failed.push(relative);
+    }
+  }
+  return { restored, failed };
+}
+
+/**
+ * The folder of the extension, for the recovery.
+ *
+ * It is the folder the config of the host names, and it is checked the same
+ * way the target of an update is checked: an absolute normal path that is not
+ * the folder of the host or of the update. The recovery does not need the
+ * manifest of the extension: after an interrupted update it may be gone.
+ */
+export function recoveryTarget(config, { nativeDirectory, updateDirectory } = {}) {
+  const target = config?.extensionRoot;
+  if (typeof target !== 'string' || !target.trim()) throw fail('target-invalid', 'The extension folder is not known.');
+  if (!path.isAbsolute(target)) throw fail('target-invalid', 'The extension folder is not an absolute path.');
+  if (target.split(/[\\/]/).includes('..')) throw fail('target-invalid', 'The extension folder is not a normal path.');
+  const resolved = path.resolve(target);
+  if (resolved === path.parse(resolved).root) throw fail('target-invalid', 'The extension folder may not be a drive root.');
+  for (const other of [nativeDirectory, updateDirectory]) {
+    if (!other) continue;
+    if (inside(resolved, other) || inside(other, resolved)) {
+      throw fail('target-invalid', 'The extension folder may not be the folder of the host or of the update.');
+    }
+  }
+  return resolved;
+}
+
 /**
  * Puts an interrupted update back the way it was.
  *
- * The files that were moved aside are put back, and the files of the new
- * version that were already copied in are removed. Running it twice does
- * nothing the second time: it is the same as it never happened.
+ * The folder of the extension and the files of the host are one thing: both
+ * are put back. The journal is only taken away when everything is back, so a
+ * recovery that failed is tried again the next time.
  */
-export function recoverFromJournal(updateDirectory) {
+export function recoverFromJournal(updateDirectory, { target, nativeDirectory } = {}) {
   const journal = readJournal(updateDirectory);
-  if (!journal || journal.state !== 'swapping') return null;
-  const target = journal.target;
-  const backup = journal.backup;
-  if (typeof target !== 'string' || typeof backup !== 'string') {
-    clearJournal(updateDirectory);
-    return null;
-  }
-  const entries = Array.isArray(journal.entries) ? journal.entries : [];
+  if (!journal) return null;
+  const extensionBackup = path.join(updateDirectory, journal.extensionBackup);
+  const hostBackup = path.join(updateDirectory, journal.hostBackup);
+  let restored = { restored: [], failed: [] };
+  let host = { restored: [], failed: [] };
   try {
-    for (const name of fs.readdirSync(target)) {
-      // A file that was not in the folder before is one of the new version.
-      if (!entries.includes(name)) fs.rmSync(path.join(target, name), { recursive: true, force: true });
+    if (target) {
+      if (journal.state !== 'moving') {
+        // Every entry of the folder is a file of the new version: they go,
+        // and the old ones come back.
+        clearEntries(target);
+      }
+      restored = restoreEntries(target, extensionBackup);
+    }
+    if (nativeDirectory) {
+      host = restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: journal.hostFilesTouched });
     }
   } catch {
-    // The folder is gone: there is nothing to put back into.
+    // The journal stays: the recovery is tried again.
   }
-  for (const name of entries) {
-    const from = path.join(backup, name);
-    if (!fs.existsSync(from)) continue;
-    try {
-      moveEntry(from, path.join(target, name));
-    } catch {
-      // The backup keeps what could not be put back.
-    }
-  }
+  if (restored.failed.length || host.failed.length) return { state: journal.state, from: journal.from, to: journal.to, failed: true };
   clearJournal(updateDirectory);
-  return { target, backup, restored: entries };
+  return { state: journal.state, from: journal.from, to: journal.to, failed: false };
 }
 
 /**
@@ -531,7 +643,7 @@ export function recoverFromJournal(updateDirectory) {
  * It runs when the host starts and when an update starts. The lock keeps it
  * away from an update that is running right now.
  */
-export function recoverPendingUpdate(nativeDirectory, { now = () => Date.now() } = {}) {
+export function recoverPendingUpdate(nativeDirectory, { config, now = () => Date.now() } = {}) {
   const updateDirectory = path.join(path.dirname(nativeDirectory), 'update');
   if (!readJournal(updateDirectory)) return null;
   let release = null;
@@ -542,7 +654,15 @@ export function recoverPendingUpdate(nativeDirectory, { now = () => Date.now() }
     return null;
   }
   try {
-    return recoverFromJournal(updateDirectory);
+    let target = null;
+    try {
+      target = recoveryTarget(config, { nativeDirectory, updateDirectory });
+    } catch {
+      // The folder of the extension is not known: there is nothing to put
+      // back, and the journal stays for the next host that knows it.
+      return null;
+    }
+    return recoverFromJournal(updateDirectory, { target, nativeDirectory });
   } finally {
     release();
   }
@@ -583,25 +703,6 @@ export function backupHostFiles({ nativeDirectory, backupDirectory, files }) {
     backed.push(relative);
   }
   return backed;
-}
-
-/** Puts the files of the host back that were kept aside. */
-export function restoreHostFiles({ nativeDirectory, backupDirectory, files }) {
-  const restored = [];
-  for (const relative of files) {
-    const from = path.join(backupDirectory, relative);
-    if (!fs.existsSync(from)) continue;
-    const to = path.join(nativeDirectory, relative);
-    try {
-      fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.copyFileSync(from, to);
-      restored.push(relative);
-    } catch {
-      // A file that cannot be put back keeps the copy in the backup: the
-      // failure of the rollback never hides the failure of the update.
-    }
-  }
-  return restored;
 }
 
 /** The files of the host that the new version brings. */
@@ -652,6 +753,10 @@ export async function installUpdate({
   // parameters so that a test can make one of them fail on every computer.
   copyHost = defaultCopyHost,
   writeConfig = defaultWriteConfig,
+  // The swap of the files of the extension. It is a parameter so that a test
+  // can make it fail, and so that the rollback of a failure stays the one of
+  // the swap: the code around it does not roll back a second time.
+  swap = swapExtension,
 } = {}) {
   const normalized = normalizeVersion(version);
   if (!normalized) throw fail('version-invalid', 'That is not a version number.');
@@ -662,8 +767,17 @@ export async function installUpdate({
   // extension, and another update must not be able to change it meanwhile.
   const release = acquireLock(path.join(updateDirectory, 'update.lock'), { now });
   try {
-    // An update that a host died in the middle of is put back first.
-    recoverFromJournal(updateDirectory);
+    // An update that a host died in the middle of is put back first: the
+    // folder of the extension may be half replaced, and the manifest of it
+    // may be gone. The folder is the one the config names, checked the way
+    // the target of an update is checked.
+    let interrupted = null;
+    try {
+      interrupted = recoveryTarget(config, { nativeDirectory, updateDirectory });
+    } catch {
+      interrupted = null;
+    }
+    if (interrupted) recoverFromJournal(updateDirectory, { target: interrupted, nativeDirectory });
 
     const manifest = readInstalledManifest(config);
     const target = validateTarget(config?.extensionRoot, { currentManifest: manifest, nativeDirectory, updateDirectory });
@@ -671,8 +785,10 @@ export async function installUpdate({
       throw fail('version-not-newer', 'That version is not newer than the running one.');
     }
     const staging = path.join(updateDirectory, `staging-${normalized}`);
-    const backup = path.join(updateDirectory, `backup-${manifest.version}`);
-    const hostBackup = path.join(updateDirectory, `backup-host-${manifest.version}`);
+    const backupName = `backup-${manifest.version}`;
+    const hostBackupName = `backup-host-${manifest.version}`;
+    const backup = path.join(updateDirectory, backupName);
+    const hostBackup = path.join(updateDirectory, hostBackupName);
 
     onProgress('downloading');
     const bytes = await downloadRelease(normalized, { fetchImpl });
@@ -686,32 +802,48 @@ export async function installUpdate({
 
     onProgress('installing');
     // The journal is written before the first file moves: a host that dies
-    // here leaves a trace of what has to be put back.
-    writeJournal(updateDirectory, {
-      state: 'swapping',
-      target,
-      backup,
+    // here leaves a trace of what has to be put back. It holds no path: the
+    // folder of the extension is the one the config names, and the backups
+    // are the ones inside the folder of the update.
+    const journal = {
+      state: 'moving',
       from: manifest.version,
       to: normalized,
-      entries: fs.readdirSync(target),
-    });
+      extensionBackup: backupName,
+      hostBackup: hostBackupName,
+      hostFilesTouched: [],
+    };
+    writeJournal(updateDirectory, journal);
+
     let moved = [];
+    let swapped = false;
     let hostFiles = [];
     try {
-      moved = swapExtension({ target, staging, backup });
+      moved = swap({ target, staging, backup });
+      swapped = true;
+      // The copy is done: the folder holds the new version now.
+      writeJournal(updateDirectory, { ...journal, state: 'copying' });
+
       hostFiles = hostFilesToReplace({ sourceNative: path.join(staging, 'native'), sourceRoot: staging });
+      journal.hostFilesTouched = hostFiles;
+      writeJournal(updateDirectory, { ...journal, state: 'host-refresh' });
       backupHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
       copyHost({ sourceNative: path.join(staging, 'native'), sourceRoot: staging, nativeDirectory });
       writeConfig({ nativeDirectory, config, extensionRoot: target });
     } catch (error) {
-      // The extension and the host both go back to what they were.
-      restore(target, backup, moved, { clearTarget: true });
-      restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
+      if (swapped) {
+        // The swap is done: the extension and the host both go back to what
+        // they were. The swap itself rolls back its own failures, so this is
+        // only for a failure after it.
+        clearEntries(target);
+        restore(target, backup, moved);
+        restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
+      }
       clearJournal(updateDirectory);
       throw fail('install-failed', 'The new files could not be put in place.');
     }
     clearJournal(updateDirectory);
-    cleanBackups(updateDirectory, path.basename(backup));
+    cleanBackups(updateDirectory, backupName);
     // The unpacked files are of no use any more: the release is installed.
     try {
       fs.rmSync(staging, { recursive: true, force: true });

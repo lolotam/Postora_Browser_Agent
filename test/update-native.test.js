@@ -41,7 +41,7 @@ import {
 } from '../native/update.mjs';
 import { extractZip, readEntries } from '../native/safe-zip.mjs';
 
-const KEY = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtest';
+const KEY = 'not-a-real-key-0000';
 const MANIFEST = { name: 'Postora', version: '1.0.0', key: KEY };
 
 // ---------- archives made here ----------
@@ -349,13 +349,29 @@ test('two names that are one name on the disk are refused', () => {
 });
 
 test('the names of the devices of Windows are refused', () => {
-  for (const name of ['CON', 'con.txt', 'PRN', 'AUX', 'NUL', 'com1', 'COM9.log', 'lpt1', 'LPT9.txt']) {
+  for (const name of ['CON', 'con.txt', 'PRN', 'AUX', 'NUL', 'com0', 'COM9.log', 'lpt1', 'LPT9.txt', 'COM¹', 'com².txt', 'LPT³']) {
     const archive = buildZip([{ name, data: 'x' }]);
     assert.throws(() => readEntries(archive), (error) => error.code === 'zip-unsafe', `the name ${name} was accepted`);
   }
   // A name that only holds the device as a part of it is an ordinary name.
   const archive = buildZip([{ name: 'console.txt', data: 'x' }, { name: 'com10.txt', data: 'x' }]);
   assert.equal(readEntries(archive).length, 2);
+});
+
+test('a folder that the archive names and a folder that a file implies are the same folder', () => {
+  // The order of the entries does not matter: a file may come before the
+  // folder it is in.
+  const cases = [
+    [['a/b.txt', 'a/']],
+    [['a/', 'a/b.txt']],
+  ];
+  for (const [names] of cases) {
+    const archive = buildZip(names.map((name) => ({ name, data: 'x' })));
+    assert.equal(readEntries(archive).length, names.length, `${names.join(' and ')} was refused`);
+  }
+  // A file may not be a folder of another file.
+  const fileAndFolder = buildZip([{ name: 'a', data: 'x' }, { name: 'a/b.txt', data: 'x' }]);
+  assert.throws(() => readEntries(fileAndFolder), (error) => error.code === 'zip-unsafe');
 });
 
 test('a file may not grow beyond the size it says', () => {
@@ -435,7 +451,9 @@ test('a checkout of the sources is not updated, and another extension is not eit
     assert.throws(() => validateTarget(target, { currentManifest: MANIFEST }), (error) => error.code === 'target-checkout');
     fs.rmSync(path.join(target, '.git'), { recursive: true, force: true });
 
-    assert.throws(() => validateTarget(path.join(target, '..', 'other'), { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
+    // The path is written as it is: a path that is put together with path.join
+    // has its ".." resolved before the check sees it.
+    assert.throws(() => validateTarget(`${target}/../other`, { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
     assert.throws(() => validateTarget('relative/path', { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
     assert.throws(() => validateTarget('', { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
 
@@ -455,7 +473,7 @@ test('the folder of the extension has to be one, and not a place of its own', ()
 
     // A relative path is refused before it is made absolute.
     assert.throws(() => validateTarget('extension', { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
-    assert.throws(() => validateTarget(path.join(target, '..', 'other'), { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
+    assert.throws(() => validateTarget(`${target}/../other`, { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
     // A drive root is not an extension folder.
     assert.throws(() => validateTarget(path.parse(target).root, { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
     // The folder of the host and the folder of the update are not extension
@@ -593,7 +611,7 @@ test('the lock holds a token, and only the host that has it may give it back', (
     assert.throws(() => acquireLock(lockPath), (error) => error.code === 'update-busy');
 
     // The lock of another host is not removed by the release of this one.
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: Date.now(), token: 'someone-else' }));
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: Date.now(), token: 'not-a-real-token-0000' }));
     release();
     assert.equal(fs.existsSync(lockPath), true, 'the lock of another host is not removed');
   } finally {
@@ -605,13 +623,13 @@ test('a lock of a host that died is taken over by one host only', () => {
   const directory = temporary('postora-lock-');
   try {
     const lockPath = path.join(directory, 'update.lock');
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: 0, token: 'the-old-one' }));
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: 0, token: 'not-a-real-token-1111' }));
     const old = Date.now() - 11 * 60 * 1000;
     fs.utimesSync(lockPath, new Date(old), new Date(old));
 
     const taken = acquireLock(lockPath);
     const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    assert.notEqual(holder.token, 'the-old-one', 'the lock has a new owner');
+    assert.notEqual(holder.token, 'not-a-real-token-1111', 'the lock has a new owner');
     // A second host cannot take it now: the takeover moved the old one aside
     // first, so only one host could take it.
     assert.throws(() => acquireLock(lockPath), (error) => error.code === 'update-busy');
@@ -632,29 +650,85 @@ test('an update that died in the middle is put back, and putting it back twice i
     const target = extensionFolder(path.join(directory, 'extension'));
     const backup = path.join(updateDirectory, 'backup-1.0.0');
     fs.mkdirSync(backup, { recursive: true });
-    // The manifest was moved aside and a file of the new version was copied in.
-    fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify(MANIFEST));
-    fs.rmSync(path.join(target, 'manifest.json'));
+    // The old files are all in the backup, and the new ones are in the folder:
+    // the copy of the new version was interrupted.
+    for (const name of fs.readdirSync(target)) {
+      fs.renameSync(path.join(target, name), path.join(backup, name));
+    }
+    fs.writeFileSync(path.join(target, 'manifest.json'), JSON.stringify({ ...MANIFEST, version: '1.1.0' }));
+    fs.mkdirSync(path.join(target, 'native'), { recursive: true });
+    fs.writeFileSync(path.join(target, 'native', 'host.mjs'), '// the new host');
     fs.writeFileSync(path.join(target, 'new.txt'), 'new');
     writeJournal(updateDirectory, {
-      state: 'swapping',
-      target,
-      backup,
+      state: 'copying',
       from: '1.0.0',
       to: '1.1.0',
-      entries: ['manifest.json', 'native', 'src'],
+      extensionBackup: 'backup-1.0.0',
+      hostBackup: 'backup-host-1.0.0',
+      hostFilesTouched: [],
     });
 
-    const recovered = recoverFromJournal(updateDirectory);
+    const recovered = recoverFromJournal(updateDirectory, { target });
     assert.ok(recovered, 'the interrupted update was found');
     assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST), 'the old manifest is back');
     assert.equal(fs.existsSync(path.join(target, 'new.txt')), false, 'the file of the new version is gone');
-    assert.equal(fs.existsSync(path.join(target, 'native', 'host.mjs')), true, 'the files that were never moved are still there');
+    assert.equal(fs.existsSync(path.join(target, 'native', 'host.mjs')), true, 'the old host of the extension is back');
     assert.equal(readJournal(updateDirectory), null, 'the journal is taken away');
 
     // Doing it again changes nothing.
-    assert.equal(recoverFromJournal(updateDirectory), null);
+    assert.equal(recoverFromJournal(updateDirectory, { target }), null);
     assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a folder that is there with files in it is replaced by the one of the backup', () => {
+  const directory = temporary('postora-journal-');
+  try {
+    const updateDirectory = path.join(directory, 'update');
+    const target = extensionFolder(path.join(directory, 'extension'));
+    const backup = path.join(updateDirectory, 'backup-1.0.0');
+    fs.mkdirSync(path.join(backup, 'native'), { recursive: true });
+    // The old folder of the host is in the backup, and the new one is in the
+    // target: a rename over a folder that has files in it cannot work.
+    fs.writeFileSync(path.join(backup, 'native', 'host.mjs'), '// the old host');
+    fs.writeFileSync(path.join(target, 'native', 'host.mjs'), '// the new host');
+    fs.writeFileSync(path.join(target, 'native', 'extra.txt'), 'new');
+    writeJournal(updateDirectory, {
+      state: 'copying',
+      from: '1.0.0',
+      to: '1.1.0',
+      extensionBackup: 'backup-1.0.0',
+      hostBackup: 'backup-host-1.0.0',
+      hostFilesTouched: [],
+    });
+
+    recoverFromJournal(updateDirectory, { target });
+    assert.equal(fs.readFileSync(path.join(target, 'native', 'host.mjs'), 'utf8'), '// the old host', 'the old folder is back');
+    assert.equal(fs.existsSync(path.join(target, 'native', 'extra.txt')), false, 'the file of the new version is gone');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a journal that names something else is not used', () => {
+  const directory = temporary('postora-journal-');
+  try {
+    const updateDirectory = path.join(directory, 'update');
+    fs.mkdirSync(updateDirectory, { recursive: true });
+    const journals = [
+      { state: 'copying', from: '1.0.0', to: '1.1.0', extensionBackup: '../escape', hostBackup: 'backup-host-1.0.0', hostFilesTouched: [] },
+      { state: 'copying', from: '1.0.0', to: '1.1.0', extensionBackup: 'backup-1.0.0', hostBackup: 'C:\\Windows', hostFilesTouched: [] },
+      { state: 'something-else', from: '1.0.0', to: '1.1.0', extensionBackup: 'backup-1.0.0', hostBackup: 'backup-host-1.0.0', hostFilesTouched: [] },
+      { state: 'copying', from: 'not-a-version', to: '1.1.0', extensionBackup: 'backup-1.0.0', hostBackup: 'backup-host-1.0.0', hostFilesTouched: [] },
+      { state: 'copying', from: '1.0.0', to: '1.1.0', extensionBackup: 'backup-1.0.0', hostBackup: 'backup-host-1.0.0', hostFilesTouched: ['../escape'] },
+      { state: 'copying', from: '1.0.0', to: '1.1.0', extensionBackup: 'backup-1.0.0', hostBackup: 'backup-host-1.0.0' },
+    ];
+    for (const journal of journals) {
+      writeJournal(updateDirectory, journal);
+      assert.equal(readJournal(updateDirectory), null, `the journal ${JSON.stringify(journal)} was used`);
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -670,11 +744,19 @@ test('the host puts an interrupted update back when it starts', () => {
     const target = extensionFolder(path.join(directory, 'extension'));
     const backup = path.join(updateDirectory, 'backup-1.0.0');
     fs.mkdirSync(backup, { recursive: true });
-    fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify(MANIFEST));
-    fs.rmSync(path.join(target, 'manifest.json'));
-    writeJournal(updateDirectory, { state: 'swapping', target, backup, from: '1.0.0', to: '1.1.0', entries: ['manifest.json', 'native', 'src'] });
+    for (const name of fs.readdirSync(target)) {
+      fs.renameSync(path.join(target, name), path.join(backup, name));
+    }
+    writeJournal(updateDirectory, {
+      state: 'moving',
+      from: '1.0.0',
+      to: '1.1.0',
+      extensionBackup: 'backup-1.0.0',
+      hostBackup: 'backup-host-1.0.0',
+      hostFilesTouched: [],
+    });
 
-    const recovered = recoverPendingUpdate(nativeDirectory);
+    const recovered = recoverPendingUpdate(nativeDirectory, { config: { extensionRoot: target } });
     assert.ok(recovered, 'the host puts the interrupted update back');
     assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST));
   } finally {
@@ -899,8 +981,74 @@ test('the files of the host are kept aside before they are replaced', () => {
     assert.equal(fs.readFileSync(path.join(backupDirectory, 'host.mjs'), 'utf8'), '// the old host');
 
     fs.writeFileSync(path.join(nativeDirectory, 'host.mjs'), '// the new host');
-    restoreHostFiles({ nativeDirectory, backupDirectory, files: ['host.mjs', 'config.json'] });
+    const restored = restoreHostFiles({ nativeDirectory, backupDirectory, files: ['host.mjs', 'config.json'] });
+    assert.deepEqual(restored.restored, ['host.mjs', 'config.json']);
+    assert.deepEqual(restored.failed, []);
     assert.equal(fs.readFileSync(path.join(nativeDirectory, 'host.mjs'), 'utf8'), '// the old host', 'the old host is back');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a file that only the new version has goes when the host is put back', () => {
+  const directory = temporary('postora-host-backup-');
+  try {
+    const nativeDirectory = path.join(directory, 'native');
+    fs.mkdirSync(nativeDirectory, { recursive: true });
+    fs.writeFileSync(path.join(nativeDirectory, 'host.mjs'), '// the old host');
+    const backupDirectory = path.join(directory, 'backup-host-1.0.0');
+    // The new version has a module the old one did not have: it is not in the
+    // backup, so it goes when the host is put back.
+    backupHostFiles({ nativeDirectory, backupDirectory, files: ['host.mjs', 'new-module.mjs'] });
+    fs.writeFileSync(path.join(nativeDirectory, 'new-module.mjs'), '// the new module');
+    const restored = restoreHostFiles({ nativeDirectory, backupDirectory, files: ['host.mjs', 'new-module.mjs'] });
+    assert.deepEqual(restored.restored, ['host.mjs', 'new-module.mjs']);
+    assert.equal(fs.existsSync(path.join(nativeDirectory, 'new-module.mjs')), false, 'the file of the new version is gone');
+    assert.equal(fs.readFileSync(path.join(nativeDirectory, 'host.mjs'), 'utf8'), '// the old host');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a swap that fails does not make the code around it delete the extension', async () => {
+  const directory = temporary('postora-swap-rollback-');
+  try {
+    const target = extensionFolder(path.join(directory, 'extension'));
+    const nativeDirectory = path.join(directory, 'native');
+    fs.mkdirSync(nativeDirectory, { recursive: true });
+    const archive = buildZip([
+      { name: 'manifest.json', data: JSON.stringify({ ...MANIFEST, version: '1.1.0' }) },
+      { name: 'native/host.mjs', data: '// the new host' },
+      { name: 'src/background/service-worker.js', data: '// the new worker' },
+    ]);
+    const digest = createHash('sha256').update(archive).digest('hex');
+    const { impl } = fetcher([
+      answer({ status: 200, body: archive }),
+      answer({ status: 200, body: Buffer.from(JSON.stringify({ assets: [{ name: assetName('1.1.0'), digest: `sha256:${digest}` }] })) }),
+    ]);
+
+    // The swap rolls back its own failure and throws. The code around it must
+    // not roll back a second time: that would delete the extension that was
+    // just put back.
+    const swap = ({ target: folder, staging, backup }) => {
+      fs.mkdirSync(backup, { recursive: true });
+      for (const name of fs.readdirSync(folder)) fs.renameSync(path.join(folder, name), path.join(backup, name));
+      for (const name of fs.readdirSync(backup)) fs.renameSync(path.join(backup, name), path.join(folder, name));
+      const failure = new Error('the swap failed');
+      failure.code = 'install-failed';
+      throw failure;
+    };
+
+    await assert.rejects(installUpdate({
+      version: '1.1.0',
+      config: { origin: 'chrome-extension://a/', extensionRoot: target },
+      nativeDirectory,
+      fetchImpl: impl,
+      swap,
+    }), (error) => error.code === 'install-failed');
+
+    assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST), 'the extension is still there');
+    assert.equal(fs.existsSync(path.join(target, 'native', 'host.mjs')), true);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

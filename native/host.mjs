@@ -297,7 +297,7 @@ export function startHost(origin, options = {}) {
   // files that were moved aside are put back before this host does anything
   // else.
   try {
-    recoverPendingUpdate(hostDirectory(configPath));
+    recoverPendingUpdate(hostDirectory(configPath), { config });
   } catch {
     // A recovery that fails is not a reason to stop the host: the update
     // itself refuses when the folder is not in order.

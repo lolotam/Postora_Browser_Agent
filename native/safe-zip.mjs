@@ -56,8 +56,9 @@ function diskName(name) {
   return name.normalize('NFC').toLowerCase();
 }
 
-// The names a Windows folder cannot hold, with or without an extension.
-const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+// The names a Windows folder cannot hold, with or without an extension:
+// the devices of Windows, and the ports with a superscript number.
+const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/iu;
 
 /**
  * A name that stays inside the folder it is unpacked into: no absolute path,
@@ -126,6 +127,7 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
   const entries = [];
   const files = new Set();
   const folders = new Set();
+  const parents = new Set();
   let cursor = offset;
   let totalBytes = 0;
   let totalCompressed = 0;
@@ -160,9 +162,10 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
       if (folders.has(key)) throw fail('zip-unsafe', 'The archive holds two folders with the same name.');
       folders.add(key);
     } else {
-      if (files.has(key) || folders.has(key)) throw fail('zip-unsafe', 'The archive holds two files with the same name.');
+      if (files.has(key) || folders.has(key) || parents.has(key)) throw fail('zip-unsafe', 'The archive holds two files with the same name.');
       files.add(key);
-      // The folders the file is in are folders of the archive now.
+      // The folders the file is in are folders of the archive now: a folder
+      // that the archive names and a folder that a file implies are one.
       const parts = safe.name.split('/');
       parts.pop();
       let prefix = '';
@@ -170,7 +173,7 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
         prefix = prefix ? `${prefix}/${part}` : part;
         const folder = diskName(prefix);
         if (files.has(folder)) throw fail('zip-unsafe', 'A file of the archive is a folder of another file.');
-        folders.add(folder);
+        parents.add(folder);
       }
     }
     if (uncompressed > maxTotalBytes || totalBytes + uncompressed > maxTotalBytes) {
