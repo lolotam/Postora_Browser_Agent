@@ -45,6 +45,7 @@ import { installTabPanels } from './tab-panels.js';
 import { isSidePanelSender } from '../permissions/panel-sender.js';
 import { createAccessPreferenceStore } from '../permissions/access-preference.js';
 import { ASK_FIRST, FULL_ACCESS } from '../permissions/policy.js';
+import { createUpdateService, UPDATE_ALARM_MINUTES, UPDATE_ALARM_NAME } from './update-service.js';
 // @store-strip-start
 import { nativeRequest, runNativeCommand } from '../native/client.js';
 // @store-strip-end
@@ -78,6 +79,8 @@ const DRIVE_BACKUP_DELAY_MS = 3000; // one upload for a burst of changes (a save
 export const IDLE_RUNNER_TTL_MS = 5 * 60_000;
 let driveBackupTimer = null;
 let idleEvictTimer = null;
+// One update at a time: a second one would write the same folder twice.
+let updateInProgress = false;
 
 export function evictIdleRunners({ now = Date.now(), maxIdleMs = IDLE_RUNNER_TTL_MS } = {}) {
   let evicted = 0;
@@ -134,6 +137,16 @@ chrome.runtime.onStartup.addListener(installHeaderRules);
 // A worker that wakes after this file changes still has to install the rules.
 // onInstalled does not run for that wake.
 installHeaderRules();
+// The release check: an alarm every six hours, and a check when a panel
+// opens. The service itself keeps it to one check per half hour, so an alarm
+// and a panel opening together are one request.
+const updateService = createUpdateService({
+  onChange: (updateInfo) => postToPanels({ type: 'update-info', updateInfo }),
+});
+chrome.alarms.create(UPDATE_ALARM_NAME, { periodInMinutes: UPDATE_ALARM_MINUTES });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === UPDATE_ALARM_NAME) void updateService.check({ force: true });
+});
 chrome.tabs.onRemoved.addListener((tabId) => tabSessions.unbindTab(tabId));
 // chrome.notifications exists only once the optional permission is granted, so the
 // listeners are added at start-up when it is, and again when it is granted later.
@@ -589,6 +602,16 @@ async function handleRequest(msg, sender) {
       return null;
     case 'voice-action':
       return voiceAccess.handleAction(msg, sender);
+    // The release the panel shows and the state it needs before it offers the
+    // update. The check itself is the worker's: the panel only asks.
+    case 'update-check':
+      return updateService.check({ force: msg.force === true });
+    case 'update-state':
+      return {
+        updateInfo: await updateService.info(),
+        agentRunning: [...runners.values()].some((runner) => runner.running),
+        updating: updateInProgress,
+      };
     default:
       throw new Error(`Unknown request ${msg.type}`);
   }

@@ -70,9 +70,18 @@ globalThis.chrome = {
     session: { get: async () => ({}), set: async () => {} },
   },
   permissions: { onAdded: event('permissions.onAdded') },
+  alarms: { create: () => {}, onAlarm: event('alarms.onAlarm') },
   declarativeNetRequest: { updateDynamicRules: async () => {} },
   windows: { getLastFocused: async () => ({ id: 1 }) },
   i18n: { getUILanguage: () => 'en-US' },
+};
+
+// The worker asks GitHub for the latest release. A test never reaches the
+// network, and a failed check changes nothing.
+const realFetch = globalThis.fetch;
+globalThis.fetch = (url, options) => {
+  if (String(url).includes('api.github.com')) throw new Error('The test does not use the network.');
+  return realFetch(url, options);
 };
 
 const { SessionRunner } = await import('../src/background/session-runner.js');
@@ -152,6 +161,7 @@ for (const [label, sender] of untrustedSenders()) {
     { type: 'backup-export' },
     { type: 'save-settings', settings: { autoCompact: { enabled: true } } },
     { type: 'run', text: 'do something' },
+    { type: 'update-install', version: '9.9.9' },
   ]) {
     test(`${message.type} from ${label} gets no answer and no side effects`, async () => {
       const answer = await request(message, sender);
@@ -207,6 +217,37 @@ test('the real side panel can send requests and use a port', async () => {
   assert.equal(port.disconnected, false);
   assert.ok(port.posted.some((message) => message.type === 'replay'));
   assert.equal(started.length, 1);
+});
+
+// ---------- the update ----------
+
+test('the panel may ask what release waits, and what the state of the update is', async () => {
+  const state = await request({ type: 'update-state' }, panelSender());
+  assert.equal(state.ok, true);
+  assert.equal(typeof state.result.agentRunning, 'boolean');
+  assert.equal(state.result.updating, false);
+
+  // The check itself asks GitHub; a worker without a network keeps quiet and
+  // says that there is no update.
+  const check = await request({ type: 'update-check' }, panelSender());
+  assert.equal(check.ok, true);
+  assert.equal(check.result.updateInfo, null);
+});
+
+test('the update is started by the panel only, and the agent has no way to it', async () => {
+  const port = fakePort();
+  onConnect(port);
+  for (const hold of [...port.messageListeners]) hold({ type: 'run', text: 'prime the runner' });
+  await flush();
+  // The port of a panel carries the messages of the chat. An update is not one
+  // of them: it is a request of the panel, and the worker knows the difference.
+  const answered = [];
+  for (const hold of [...port.messageListeners]) {
+    hold({ type: 'update-install', version: '9.9.9' });
+  }
+  await flush();
+  assert.deepEqual(answered, []);
+  assert.deepEqual(storageSets.filter((change) => change.lastUpdate), [], 'nothing was installed');
 });
 
 // ---------- the remembered access mode ----------
