@@ -152,12 +152,16 @@ async function readBody(response, maxBytes) {
  */
 export async function downloadRelease(version, { fetchImpl = globalThis.fetch, maxRedirects = MAX_REDIRECTS, maxBytes = MAX_DOWNLOAD_BYTES, timeoutMs = DOWNLOAD_TIMEOUT_MS } = {}) {
   let current = assertAllowedUrl(downloadUrl(version), { first: true });
+  // The time is for the whole download, redirects included.
+  const deadline = Date.now() + timeoutMs;
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const left = deadline - Date.now();
+    if (left <= 0) throw fail('download-failed', 'The download took too long.');
     const response = await fetchImpl(current, {
       redirect: 'manual',
       credentials: 'omit',
       headers: { accept: 'application/octet-stream', 'user-agent': 'Postora' },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(left),
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers?.get?.('location');

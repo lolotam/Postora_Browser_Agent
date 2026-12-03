@@ -210,6 +210,17 @@ test('a file that is bigger than the limit is refused, and a file that fits is n
   await assert.rejects(downloadRelease('0.6.0', { fetchImpl: over.impl, maxBytes: 1024 }), (error) => error.code === 'download-failed');
 });
 
+test('the time of the download is for the whole download, redirects included', async () => {
+  const { impl, calls } = fetcher([
+    answer({ status: 302, headers: { location: 'https://objects.githubusercontent.com/a' } }),
+    answer({ status: 200, body: Buffer.from('the private build') }),
+  ]);
+  const bytes = await downloadRelease('0.6.0', { fetchImpl: impl, timeoutMs: 60000 });
+  assert.equal(bytes.toString(), 'the private build');
+  assert.equal(calls.length, 2);
+  for (const call of calls) assert.ok(call.options.signal, 'every request of the download has its own time');
+});
+
 // ---------- the checksum of the release ----------
 
 test('the checksum of the release is read from GitHub, and a release without one is refused', async () => {
