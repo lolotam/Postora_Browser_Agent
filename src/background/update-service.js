@@ -1,0 +1,87 @@
+// The update service of the worker.
+//
+// GitHub is asked for the latest release at most once every half hour: an
+// alarm every six hours, and a check when a panel opens. The answer is kept
+// in the local storage, so a panel that opens later sees the same thing, and
+// so the icon of the header is the same in every panel.
+//
+// A network that fails changes nothing: the answer that is already known stays
+// known, and the panel is not told about a failure it cannot do anything with.
+
+import { fetchLatestRelease, readReleaseInfo } from '../lib/update-check.js';
+
+export const UPDATE_INFO_KEY = 'updateInfo';
+export const UPDATE_ETAG_KEY = 'updateEtag';
+export const UPDATE_CHECKED_KEY = 'updateCheckedAt';
+export const UPDATE_ALARM_NAME = 'postora-update-check';
+// The alarm of the worker: six hours.
+export const UPDATE_ALARM_MINUTES = 360;
+// The shortest time between two checks, whatever woke the worker up.
+export const UPDATE_INTERVAL_MS = 30 * 60 * 1000;
+
+export function createUpdateService({
+  storage = globalThis.chrome?.storage?.local,
+  runtime = globalThis.chrome?.runtime,
+  fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+  onChange = () => {},
+} = {}) {
+  let inFlight = null;
+
+  const currentVersion = () => runtime?.getManifest?.()?.version ?? '0.0.0';
+
+  async function read(keys) {
+    if (!storage?.get) return {};
+    return (await storage.get(keys)) ?? {};
+  }
+
+  /**
+   * Asks GitHub, unless the last check is recent enough. The answer is
+   * written to the storage and handed to the panels.
+   */
+  async function check({ force = false } = {}) {
+    const clock = now();
+    const state = await read([UPDATE_CHECKED_KEY, UPDATE_ETAG_KEY, UPDATE_INFO_KEY]);
+    const known = state[UPDATE_INFO_KEY] ?? null;
+    const checkedAt = Number(state[UPDATE_CHECKED_KEY] ?? 0);
+    if (!force && checkedAt && clock - checkedAt < UPDATE_INTERVAL_MS) {
+      return { updateInfo: known, checked: false };
+    }
+    // One check at a time: a second one would ask GitHub twice for the same
+    // answer and could store the older of the two.
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      let info = known;
+      let etag = state[UPDATE_ETAG_KEY] ?? null;
+      try {
+        const answer = await fetchLatestRelease({ fetchImpl, etag });
+        etag = answer.etag ?? etag;
+        if (!answer.notModified) {
+          info = readReleaseInfo(answer.payload, { currentVersion: currentVersion(), now: clock });
+        }
+      } catch {
+        // The network failed: the answer that is known stays known.
+        info = known;
+      }
+      await write(info, etag, clock);
+      onChange(info);
+      return { updateInfo: info, checked: true };
+    })().finally(() => { inFlight = null; });
+    return inFlight;
+  }
+
+  async function write(info, etag, checkedAt) {
+    if (!storage?.set) return;
+    const changes = { [UPDATE_CHECKED_KEY]: checkedAt, [UPDATE_INFO_KEY]: info ?? null };
+    if (etag) changes[UPDATE_ETAG_KEY] = etag;
+    await storage.set(changes);
+  }
+
+  /** What the panels show: the release that is waiting, if there is one. */
+  async function info() {
+    const state = await read([UPDATE_INFO_KEY]);
+    return state[UPDATE_INFO_KEY] ?? null;
+  }
+
+  return { check, info };
+}
