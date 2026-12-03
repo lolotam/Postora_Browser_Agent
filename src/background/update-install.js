@@ -108,7 +108,13 @@ export async function installUpdate(version, {
     throw failure;
   }
   const result = await nativeUpdate({ version, onProgress, runtime });
-  await storage?.set?.({ [LAST_UPDATE_KEY]: { from: current, to: result.version, at: Date.now() } });
+  // The files are already replaced: the notice is a courtesy, and a storage
+  // that refuses it must not keep the extension from reloading.
+  try {
+    await storage?.set?.({ [LAST_UPDATE_KEY]: { from: current, to: result.version, at: Date.now() } });
+  } catch {
+    // The notice is lost; the update is installed.
+  }
   onInstalled(result);
   runtime?.reload?.();
   return result;

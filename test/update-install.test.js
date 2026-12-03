@@ -104,3 +104,18 @@ test('a host that is not there at all is told apart from a host that refused', a
   const runtime = { connectNative: () => { throw new Error('no host'); }, getManifest: () => ({ version: '1.0.0' }) };
   await assert.rejects(installUpdate('1.1.0', { runtime, storage: { set: async () => {} } }), (error) => error.code === 'host-missing');
 });
+
+test('the extension reloads even when the notice cannot be written', async () => {
+  // The files are already replaced when the host answers. A storage that
+  // refuses the notice must not keep the extension from reloading: the
+  // running code would be out of sync with the files on the disk.
+  const host = fakeRuntime([]);
+  const promise = installUpdate('1.1.0', {
+    runtime: host.runtime,
+    storage: { set: async () => { throw new Error('the storage is full'); } },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  host.reply({ type: 'update-installed', version: '1.1.0' });
+  await promise;
+  assert.deepEqual(host.reloaded, [true], 'the extension is reloaded');
+});
