@@ -23,6 +23,7 @@
     "scripting",
     "debugger",
     "nativeMessaging",
+    "alarms",
     "declarativeNetRequestWithHostAccess"
   ],
   "optional_permissions": [

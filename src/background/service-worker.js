@@ -45,7 +45,7 @@ import { installTabPanels } from './tab-panels.js';
 import { isSidePanelSender } from '../permissions/panel-sender.js';
 import { createAccessPreferenceStore } from '../permissions/access-preference.js';
 import { ASK_FIRST, FULL_ACCESS } from '../permissions/policy.js';
-import { createUpdateService, UPDATE_ALARM_MINUTES, UPDATE_ALARM_NAME } from './update-service.js';
+import { createUpdateService, ensureAlarm, UPDATE_ALARM_NAME } from './update-service.js';
 // @store-strip-start
 import { nativeRequest, runNativeCommand } from '../native/client.js';
 // @store-strip-end
@@ -146,8 +146,11 @@ installHeaderRules();
 const updateService = createUpdateService({
   onChange: (updateInfo) => postToPanels({ type: 'update-info', updateInfo }),
 });
-chrome.alarms.create(UPDATE_ALARM_NAME, { periodInMinutes: UPDATE_ALARM_MINUTES });
-chrome.alarms.onAlarm.addListener((alarm) => {
+// The alarm is made once and not again: a worker that wakes often must not
+// start the six hours over every time.
+void ensureAlarm();
+// A browser without the alarms API has no listener and no crash.
+chrome.alarms?.onAlarm?.addListener?.((alarm) => {
   if (alarm.name === UPDATE_ALARM_NAME) void updateService.check({ force: true });
 });
 chrome.tabs.onRemoved.addListener((tabId) => tabSessions.unbindTab(tabId));

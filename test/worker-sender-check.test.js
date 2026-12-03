@@ -70,7 +70,7 @@ globalThis.chrome = {
     session: { get: async () => ({}), set: async () => {} },
   },
   permissions: { onAdded: event('permissions.onAdded') },
-  alarms: { create: () => {}, onAlarm: event('alarms.onAlarm') },
+  alarms: { create: () => {}, get: async () => null, onAlarm: event('alarms.onAlarm') },
   declarativeNetRequest: { updateDynamicRules: async () => {} },
   windows: { getLastFocused: async () => ({ id: 1 }) },
   i18n: { getUILanguage: () => 'en-US' },

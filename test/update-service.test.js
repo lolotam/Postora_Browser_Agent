@@ -186,3 +186,20 @@ test('the alarm of the worker is every six hours', () => {
   assert.equal(UPDATE_ALARM_MINUTES, 360);
   assert.equal(UPDATE_INTERVAL_MS, 30 * 60 * 1000);
 });
+
+test('the alarm is made once, and a worker that wakes again does not start it over', async () => {
+  const { ensureAlarm } = await import('../src/background/update-service.js');
+  const made = [];
+  const alarms = { get: async () => null, create: (name, options) => made.push({ name, options }) };
+  assert.equal(await ensureAlarm({ alarms }), true, 'the alarm is made when there is none');
+  assert.deepEqual(made, [{ name: 'postora-update-check', options: { periodInMinutes: 360 } }]);
+
+  // The alarm is there: the worker finds it and leaves the countdown alone.
+  const second = { get: async () => ({ name: 'postora-update-check' }), create: (name, options) => made.push({ name, options }) };
+  assert.equal(await ensureAlarm({ alarms: second }), false, 'the alarm that is there is not made again');
+  assert.equal(made.length, 1);
+
+  // A browser without the API gets no alarm and no crash.
+  assert.equal(await ensureAlarm({ alarms: undefined }), false);
+  assert.equal(await ensureAlarm({ alarms: { get: async () => null } }), false, 'an API that cannot make an alarm is not a crash');
+});

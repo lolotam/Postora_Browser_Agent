@@ -19,6 +19,29 @@ export const UPDATE_ALARM_MINUTES = 360;
 // The shortest time between two checks, whatever woke the worker up.
 export const UPDATE_INTERVAL_MS = 30 * 60 * 1000;
 
+/**
+ * The alarm of the release check, made once.
+ *
+ * A worker that wakes again finds the alarm it left and does not start the
+ * six hours over: a busy extension would otherwise never check again. A
+ * browser without the alarms API gets no alarm and no crash.
+ */
+export async function ensureAlarm({
+  alarms = globalThis.chrome?.alarms,
+  name = UPDATE_ALARM_NAME,
+  minutes = UPDATE_ALARM_MINUTES,
+} = {}) {
+  if (!alarms?.create || typeof alarms.get !== 'function') return false;
+  try {
+    if (await alarms.get(name)) return false;
+    alarms.create(name, { periodInMinutes: minutes });
+    return true;
+  } catch {
+    // An alarm that cannot be made is not a reason to stop the worker.
+    return false;
+  }
+}
+
 export function createUpdateService({
   storage = globalThis.chrome?.storage?.local,
   runtime = globalThis.chrome?.runtime,
