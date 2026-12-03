@@ -18,19 +18,26 @@ import {
   acquireLock,
   assetName,
   assertAllowedUrl,
+  backupHostFiles,
   cleanBackups,
   downloadRelease,
   downloadUrl,
   expectedDigest,
+  hostFilesToReplace,
   installUpdate,
   isNewerVersion,
   parseVersion,
   readInstalledManifest,
+  readJournal,
+  recoverFromJournal,
+  recoverPendingUpdate,
   releaseApiUrl,
+  restoreHostFiles,
   swapExtension,
   UPDATE_ERROR_CODES,
   validateStaging,
   validateTarget,
+  writeJournal,
 } from '../native/update.mjs';
 import { extractZip, readEntries } from '../native/safe-zip.mjs';
 
@@ -124,6 +131,16 @@ function fetcher(answers) {
 
 function temporary(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+/** A folder that holds an unpacked extension, the way the installer leaves it. */
+function extensionFolder(directory, manifest = MANIFEST) {
+  fs.mkdirSync(path.join(directory, 'native'), { recursive: true });
+  fs.mkdirSync(path.join(directory, 'src', 'background'), { recursive: true });
+  fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(directory, 'native', 'host.mjs'), '// the host');
+  fs.writeFileSync(path.join(directory, 'src', 'background', 'service-worker.js'), '// the worker');
+  return directory;
 }
 
 /**
@@ -236,6 +253,17 @@ test('the checksum of the release is read from GitHub, and a release without one
 
   const other = fetcher([answer({ status: 200, body: Buffer.from(JSON.stringify({ assets: [{ name: 'postora-private-v0.5.0.zip', digest: `sha256:${digest}` }] })) })]);
   await assert.rejects(expectedDigest('0.6.0', { fetchImpl: other.impl }), (error) => error.code === 'digest-missing');
+});
+
+test('the release API may not redirect the request, and its answer may not be big', async () => {
+  // The address of the API is pinned: an answer from anywhere else is not the
+  // answer of the release.
+  const redirected = fetcher([answer({ status: 302, headers: { location: 'https://evil.test/releases' } })]);
+  await assert.rejects(expectedDigest('0.6.0', { fetchImpl: redirected.impl }), (error) => error.code === 'digest-missing');
+
+  // The answer of the release API is small. A bigger one is not read.
+  const big = fetcher([answer({ status: 200, body: Buffer.alloc(2 * 1024 * 1024, 0x61) })]);
+  await assert.rejects(expectedDigest('0.6.0', { fetchImpl: big.impl }), (error) => error.code === 'download-failed');
 });
 
 // ---------- the archive ----------
@@ -360,9 +388,7 @@ test('the unpacked files have to be the version that was asked for, and the same
 test('a checkout of the sources is not updated, and another extension is not either', () => {
   const directory = temporary('postora-target-');
   try {
-    const target = path.join(directory, 'extension');
-    fs.mkdirSync(target, { recursive: true });
-    fs.writeFileSync(path.join(target, 'manifest.json'), JSON.stringify(MANIFEST));
+    const target = extensionFolder(path.join(directory, 'extension'));
     assert.equal(validateTarget(target, { currentManifest: MANIFEST }), target);
 
     fs.mkdirSync(path.join(target, '.git'));
@@ -374,6 +400,36 @@ test('a checkout of the sources is not updated, and another extension is not eit
     assert.throws(() => validateTarget('', { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
 
     fs.writeFileSync(path.join(target, 'manifest.json'), JSON.stringify({ ...MANIFEST, key: 'other' }));
+    assert.throws(() => validateTarget(target, { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('the folder of the extension has to be one, and not a place of its own', () => {
+  const directory = temporary('postora-target-');
+  try {
+    const target = extensionFolder(path.join(directory, 'extension'));
+    const nativeDirectory = path.join(directory, 'native');
+    const updateDirectory = path.join(directory, 'update');
+
+    // A relative path is refused before it is made absolute.
+    assert.throws(() => validateTarget('extension', { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
+    assert.throws(() => validateTarget(path.join(target, '..', 'other'), { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
+    // A drive root is not an extension folder.
+    assert.throws(() => validateTarget(path.parse(target).root, { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
+    // The folder of the host and the folder of the update are not extension
+    // folders, and an extension folder may not hold them.
+    assert.throws(() => validateTarget(nativeDirectory, { currentManifest: MANIFEST, nativeDirectory, updateDirectory }), (error) => error.code === 'target-invalid');
+    assert.throws(() => validateTarget(updateDirectory, { currentManifest: MANIFEST, nativeDirectory, updateDirectory }), (error) => error.code === 'target-invalid');
+    assert.throws(() => validateTarget(path.dirname(nativeDirectory), { currentManifest: MANIFEST, nativeDirectory, updateDirectory }), (error) => error.code === 'target-invalid');
+
+    // A folder that does not hold the extension is refused.
+    const empty = path.join(directory, 'empty');
+    fs.mkdirSync(empty, { recursive: true });
+    fs.writeFileSync(path.join(empty, 'manifest.json'), JSON.stringify(MANIFEST));
+    assert.throws(() => validateTarget(empty, { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
+    fs.rmSync(path.join(target, 'native', 'host.mjs'));
     assert.throws(() => validateTarget(target, { currentManifest: MANIFEST }), (error) => error.code === 'target-invalid');
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
@@ -484,16 +540,168 @@ test('one update at a time: a second one is refused, and a lock of a host that d
   }
 });
 
+test('the lock holds a token, and only the host that has it may give it back', () => {
+  const directory = temporary('postora-lock-');
+  try {
+    const lockPath = path.join(directory, 'update.lock');
+    const release = acquireLock(lockPath);
+    const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    assert.equal(typeof holder.token, 'string');
+    assert.ok(holder.token.length > 8, 'the token is not a guess');
+
+    // Another host cannot take it while it is held.
+    assert.throws(() => acquireLock(lockPath), (error) => error.code === 'update-busy');
+
+    // The lock of another host is not removed by the release of this one.
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: Date.now(), token: 'someone-else' }));
+    release();
+    assert.equal(fs.existsSync(lockPath), true, 'the lock of another host is not removed');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a lock of a host that died is taken over by one host only', () => {
+  const directory = temporary('postora-lock-');
+  try {
+    const lockPath = path.join(directory, 'update.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 1, at: 0, token: 'the-old-one' }));
+    const old = Date.now() - 11 * 60 * 1000;
+    fs.utimesSync(lockPath, new Date(old), new Date(old));
+
+    const taken = acquireLock(lockPath);
+    const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    assert.notEqual(holder.token, 'the-old-one', 'the lock has a new owner');
+    // A second host cannot take it now: the takeover moved the old one aside
+    // first, so only one host could take it.
+    assert.throws(() => acquireLock(lockPath), (error) => error.code === 'update-busy');
+    // And nothing of the old lock is left behind.
+    assert.deepEqual(fs.readdirSync(directory).filter((name) => name.includes('stale')), []);
+    taken();
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// ---------- the journal of an interrupted update ----------
+
+test('an update that died in the middle is put back, and putting it back twice is the same as once', () => {
+  const directory = temporary('postora-journal-');
+  try {
+    const updateDirectory = path.join(directory, 'update');
+    const target = extensionFolder(path.join(directory, 'extension'));
+    const backup = path.join(updateDirectory, 'backup-1.0.0');
+    fs.mkdirSync(backup, { recursive: true });
+    // The manifest was moved aside and a file of the new version was copied in.
+    fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify(MANIFEST));
+    fs.rmSync(path.join(target, 'manifest.json'));
+    fs.writeFileSync(path.join(target, 'new.txt'), 'new');
+    writeJournal(updateDirectory, {
+      state: 'swapping',
+      target,
+      backup,
+      from: '1.0.0',
+      to: '1.1.0',
+      entries: ['manifest.json', 'native', 'src'],
+    });
+
+    const recovered = recoverFromJournal(updateDirectory);
+    assert.ok(recovered, 'the interrupted update was found');
+    assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST), 'the old manifest is back');
+    assert.equal(fs.existsSync(path.join(target, 'new.txt')), false, 'the file of the new version is gone');
+    assert.equal(fs.existsSync(path.join(target, 'native', 'host.mjs')), true, 'the files that were never moved are still there');
+    assert.equal(readJournal(updateDirectory), null, 'the journal is taken away');
+
+    // Doing it again changes nothing.
+    assert.equal(recoverFromJournal(updateDirectory), null);
+    assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('the host puts an interrupted update back when it starts', () => {
+  const directory = temporary('postora-journal-');
+  try {
+    const nativeDirectory = path.join(directory, 'native');
+    const updateDirectory = path.join(directory, 'update');
+    fs.mkdirSync(nativeDirectory, { recursive: true });
+    fs.mkdirSync(updateDirectory, { recursive: true });
+    const target = extensionFolder(path.join(directory, 'extension'));
+    const backup = path.join(updateDirectory, 'backup-1.0.0');
+    fs.mkdirSync(backup, { recursive: true });
+    fs.writeFileSync(path.join(backup, 'manifest.json'), JSON.stringify(MANIFEST));
+    fs.rmSync(path.join(target, 'manifest.json'));
+    writeJournal(updateDirectory, { state: 'swapping', target, backup, from: '1.0.0', to: '1.1.0', entries: ['manifest.json', 'native', 'src'] });
+
+    const recovered = recoverPendingUpdate(nativeDirectory);
+    assert.ok(recovered, 'the host puts the interrupted update back');
+    assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a failure while the files are moved aside leaves the files that were never moved alone', () => {
+  const directory = temporary('postora-move-');
+  try {
+    const target = path.join(directory, 'extension');
+    const staging = path.join(directory, 'staging');
+    const backup = path.join(directory, 'backup');
+    fs.mkdirSync(target, { recursive: true });
+    fs.mkdirSync(staging, { recursive: true });
+    fs.writeFileSync(path.join(target, 'a-moved.txt'), 'a');
+    fs.writeFileSync(path.join(target, 'b-blocked.txt'), 'b');
+    fs.writeFileSync(path.join(target, 'c-untouched.txt'), 'c');
+
+    // The second file cannot be moved: the file is locked.
+    let count = 0;
+    const move = (from, to) => {
+      count += 1;
+      if (count === 2) throw new Error('the file is locked');
+      fs.renameSync(from, to);
+    };
+
+    assert.throws(() => swapExtension({ target, staging, backup, move }), (error) => error.code === 'install-failed');
+    assert.equal(fs.readFileSync(path.join(target, 'a-moved.txt'), 'utf8'), 'a', 'the file that was moved is back');
+    assert.equal(fs.readFileSync(path.join(target, 'c-untouched.txt'), 'utf8'), 'c', 'the file that was never moved is still there');
+    assert.equal(fs.readFileSync(path.join(target, 'b-blocked.txt'), 'utf8'), 'b', 'the file that could not be moved is still there');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// ---------- the lock ----------
+
+test('one update at a time: a second one is refused, and a lock of a host that died is taken over', () => {
+  const directory = temporary('postora-lock-');
+  try {
+    const lockPath = path.join(directory, 'update.lock');
+    const release = acquireLock(lockPath);
+    assert.throws(() => acquireLock(lockPath), (error) => error.code === 'update-busy');
+    release();
+    assert.equal(fs.existsSync(lockPath), false, 'the lock is given back');
+
+    // A lock that is older than ten minutes belongs to a host that died.
+    fs.writeFileSync(lockPath, '{}');
+    const old = Date.now() - 11 * 60 * 1000;
+    fs.utimesSync(lockPath, new Date(old), new Date(old));
+    const taken = acquireLock(lockPath);
+    assert.equal(fs.existsSync(lockPath), true);
+    taken();
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 // ---------- the whole update ----------
 
 test('the update installs a release that passed every check, and the checksum is the one of the release', async () => {
   const directory = temporary('postora-install-');
   try {
-    const target = path.join(directory, 'extension');
+    const target = extensionFolder(path.join(directory, 'extension'));
     const nativeDirectory = path.join(directory, 'native');
-    fs.mkdirSync(target, { recursive: true });
     fs.mkdirSync(nativeDirectory, { recursive: true });
-    fs.writeFileSync(path.join(target, 'manifest.json'), JSON.stringify(MANIFEST));
     fs.writeFileSync(path.join(target, 'old.txt'), 'old');
     fs.mkdirSync(path.join(target, 'native'), { recursive: true });
     fs.writeFileSync(path.join(target, 'native', 'host.mjs'), '// old host');
@@ -532,11 +740,9 @@ test('the update installs a release that passed every check, and the checksum is
 test('a download that does not match the checksum of the release changes nothing', async () => {
   const directory = temporary('postora-mismatch-');
   try {
-    const target = path.join(directory, 'extension');
+    const target = extensionFolder(path.join(directory, 'extension'));
     const nativeDirectory = path.join(directory, 'native');
-    fs.mkdirSync(target, { recursive: true });
     fs.mkdirSync(nativeDirectory, { recursive: true });
-    fs.writeFileSync(path.join(target, 'manifest.json'), JSON.stringify(MANIFEST));
     fs.writeFileSync(path.join(target, 'old.txt'), 'old');
 
     const archive = buildZip([{ name: 'manifest.json', data: JSON.stringify({ ...MANIFEST, version: '1.1.0' }) }]);
@@ -561,11 +767,9 @@ test('a download that does not match the checksum of the release changes nothing
 test('a version that is not newer than the running one is refused before anything is downloaded', async () => {
   const directory = temporary('postora-version-');
   try {
-    const target = path.join(directory, 'extension');
+    const target = extensionFolder(path.join(directory, 'extension'));
     const nativeDirectory = path.join(directory, 'native');
-    fs.mkdirSync(target, { recursive: true });
     fs.mkdirSync(nativeDirectory, { recursive: true });
-    fs.writeFileSync(path.join(target, 'manifest.json'), JSON.stringify(MANIFEST));
     const { impl, calls } = fetcher([]);
     await assert.rejects(installUpdate({
       version: '1.0.0',
@@ -574,6 +778,89 @@ test('a version that is not newer than the running one is refused before anythin
       fetchImpl: impl,
     }), (error) => error.code === 'version-not-newer');
     assert.equal(calls.length, 0, 'nothing was downloaded');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('the lock is taken before the folder of the extension is read', async () => {
+  const directory = temporary('postora-lock-first-');
+  try {
+    const target = extensionFolder(path.join(directory, 'extension'));
+    const nativeDirectory = path.join(directory, 'native');
+    fs.mkdirSync(nativeDirectory, { recursive: true });
+    // Another host holds the lock: the update refuses before it reads the
+    // folder of the extension, so it cannot act on a manifest that is not the
+    // one of the moment.
+    fs.mkdirSync(path.join(directory, 'update'), { recursive: true });
+    const held = acquireLock(path.join(directory, 'update', 'update.lock'));
+    const { impl, calls } = fetcher([]);
+    await assert.rejects(installUpdate({
+      version: '1.1.0',
+      config: { origin: 'chrome-extension://a/', extensionRoot: target },
+      nativeDirectory,
+      fetchImpl: impl,
+    }), (error) => error.code === 'update-busy');
+    assert.equal(calls.length, 0, 'nothing was downloaded');
+    held();
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a failure while the host is replaced puts the old extension and the old host back', async () => {
+  const directory = temporary('postora-host-rollback-');
+  try {
+    const target = extensionFolder(path.join(directory, 'extension'));
+    const nativeDirectory = path.join(directory, 'native');
+    fs.mkdirSync(nativeDirectory, { recursive: true });
+    fs.writeFileSync(path.join(nativeDirectory, 'host.mjs'), '// the old host');
+    fs.writeFileSync(path.join(nativeDirectory, 'config.json'), JSON.stringify({ origin: 'chrome-extension://a/' }));
+    // The config of the host cannot be written: Windows does not replace a
+    // read-only file.
+    fs.chmodSync(path.join(nativeDirectory, 'config.json'), 0o444);
+
+    const archive = buildZip([
+      { name: 'manifest.json', data: JSON.stringify({ ...MANIFEST, version: '1.1.0' }) },
+      { name: 'native/host.mjs', data: '// the new host' },
+      { name: 'src/background/service-worker.js', data: '// the new worker' },
+    ]);
+    const digest = createHash('sha256').update(archive).digest('hex');
+    const { impl } = fetcher([
+      answer({ status: 200, body: archive }),
+      answer({ status: 200, body: Buffer.from(JSON.stringify({ assets: [{ name: assetName('1.1.0'), digest: `sha256:${digest}` }] })) }),
+    ]);
+
+    await assert.rejects(installUpdate({
+      version: '1.1.0',
+      config: { origin: 'chrome-extension://a/', extensionRoot: target },
+      nativeDirectory,
+      fetchImpl: impl,
+    }), (error) => error.code === 'install-failed');
+
+    assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST), 'the old extension is back');
+    assert.equal(fs.readFileSync(path.join(nativeDirectory, 'host.mjs'), 'utf8'), '// the old host', 'the old host is back');
+    fs.chmodSync(path.join(nativeDirectory, 'config.json'), 0o644);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('the files of the host are kept aside before they are replaced', () => {
+  const directory = temporary('postora-host-backup-');
+  try {
+    const nativeDirectory = path.join(directory, 'native');
+    fs.mkdirSync(nativeDirectory, { recursive: true });
+    fs.writeFileSync(path.join(nativeDirectory, 'host.mjs'), '// the old host');
+    fs.writeFileSync(path.join(nativeDirectory, 'config.json'), '{"origin":"x"}');
+    const backupDirectory = path.join(directory, 'backup-host-1.0.0');
+    const backed = backupHostFiles({ nativeDirectory, backupDirectory, files: ['host.mjs', 'config.json'] });
+    assert.deepEqual(backed, ['host.mjs', 'config.json']);
+    assert.equal(fs.readFileSync(path.join(backupDirectory, 'host.mjs'), 'utf8'), '// the old host');
+
+    fs.writeFileSync(path.join(nativeDirectory, 'host.mjs'), '// the new host');
+    restoreHostFiles({ nativeDirectory, backupDirectory, files: ['host.mjs', 'config.json'] });
+    assert.equal(fs.readFileSync(path.join(nativeDirectory, 'host.mjs'), 'utf8'), '// the old host', 'the old host is back');
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

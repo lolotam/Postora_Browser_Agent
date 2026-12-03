@@ -8,13 +8,15 @@
 //
 // What the checksum protects against is corruption and a tampered download.
 // It does not protect against a GitHub account that was taken over: the
-// checksum is read from the same place as the file.
+// checksum is read from the same place as the file, and the release workflow
+// of the repository is inside the same trust boundary.
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { extractZip } from './safe-zip.mjs';
 import { copyHostModules, copyRuntimeFiles, writeHostConfig } from './install-files.mjs';
+import { runtimeFiles } from './runtime-files.mjs';
 
 export const REPO = 'lolotam/Postora_Browser_Agent';
 export const API = 'https://api.github.com';
@@ -24,8 +26,15 @@ export const MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024;
 export const MAX_REDIRECTS = 3;
 export const DOWNLOAD_TIMEOUT_MS = 120000;
 export const DIGEST_TIMEOUT_MS = 30000;
+// The answer of the release API is small. A bigger one is not the answer.
+export const MAX_METADATA_BYTES = 1024 * 1024;
 // A lock left behind by a host that died is taken over after this long.
 export const LOCK_STALE_MS = 10 * 60 * 1000;
+// The journal of an update that is in the middle of its swap.
+export const JOURNAL_NAME = 'journal.json';
+// The files an extension folder has to hold, so a folder of something else is
+// never written to.
+export const EXTENSION_MARKERS = ['manifest.json', 'native/host.mjs', 'src/background/service-worker.js'];
 
 function fail(code, message) {
   const error = new Error(message);
@@ -180,17 +189,32 @@ export async function downloadRelease(version, { fetchImpl = globalThis.fetch, m
  *
  * A release without a digest is refused: there is nothing to compare the
  * download with, and a download without a comparison is not checked at all.
+ *
+ * The request is not allowed to be redirected: the address of the API is
+ * pinned, and an answer from anywhere else is not the answer of the release.
+ * The body is small, and a bigger one is refused before it is read.
  */
-export async function expectedDigest(version, { fetchImpl = globalThis.fetch } = {}) {
+export async function expectedDigest(version, { fetchImpl = globalThis.fetch, maxBytes = MAX_METADATA_BYTES } = {}) {
   const normalized = normalizeVersion(version);
   if (!normalized) throw fail('version-invalid', 'That is not a version number.');
-  const response = await fetchImpl(releaseApiUrl(normalized), {
+  const url = releaseApiUrl(normalized);
+  const response = await fetchImpl(url, {
+    redirect: 'manual',
     credentials: 'omit',
     headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
     signal: AbortSignal.timeout(DIGEST_TIMEOUT_MS),
   });
+  if (response.status >= 300 && response.status < 400) {
+    throw fail('digest-missing', 'The release API redirected the request.');
+  }
   if (!response.ok) throw fail('digest-missing', 'The release could not be read.');
-  const payload = await response.json();
+  const body = await readBody(response, maxBytes);
+  let payload;
+  try {
+    payload = JSON.parse(body.toString('utf8'));
+  } catch {
+    throw fail('digest-missing', 'The release could not be read.');
+  }
   const assets = Array.isArray(payload?.assets) ? payload.assets : [];
   const asset = assets.find((entry) => entry?.name === assetName(normalized));
   const digest = asset?.digest;
@@ -234,16 +258,40 @@ export function validateStaging(staging, { version, currentManifest }) {
   return manifest;
 }
 
+/** True when one path is the other one, or lies inside it. */
+function inside(child, parent) {
+  const from = path.resolve(child).toLowerCase();
+  const to = path.resolve(parent).toLowerCase();
+  return from === to || from.startsWith(to + path.sep);
+}
+
 /**
- * The folder the extension lives in. It has to be the same extension that is
- * running, and it must not be a checkout of the sources: a checkout is
- * changed with git, not with an update.
+ * The folder the extension lives in.
+ *
+ * It has to be an absolute normal path, it may not be a root of a drive, it
+ * may not be the home folder of the user, it may not be the folder of the
+ * native host or the folder of the update, and it has to hold the files of
+ * our extension. A checkout of the sources is not updated either: a checkout
+ * is changed with git.
  */
-export function validateTarget(target, { currentManifest }) {
+export function validateTarget(target, { currentManifest, nativeDirectory, updateDirectory } = {}) {
   if (typeof target !== 'string' || !target.trim()) throw fail('target-invalid', 'The extension folder is not known.');
+  // The checks are on the text itself: a path that is made absolute later
+  // would hide a relative path.
+  if (!path.isAbsolute(target)) throw fail('target-invalid', 'The extension folder is not an absolute path.');
   if (target.split(/[\\/]/).includes('..')) throw fail('target-invalid', 'The extension folder is not a normal path.');
   const resolved = path.resolve(target);
-  if (!path.isAbsolute(resolved)) throw fail('target-invalid', 'The extension folder is not an absolute path.');
+  if (resolved === path.parse(resolved).root) throw fail('target-invalid', 'The extension folder may not be a drive root.');
+  const home = process.env.USERPROFILE || process.env.HOME;
+  if (home && inside(resolved, home) && path.resolve(home) === resolved) {
+    throw fail('target-invalid', 'The extension folder may not be the home folder of the user.');
+  }
+  for (const other of [nativeDirectory, updateDirectory]) {
+    if (!other) continue;
+    if (inside(resolved, other) || inside(other, resolved)) {
+      throw fail('target-invalid', 'The extension folder may not be the folder of the host or of the update.');
+    }
+  }
   if (fs.existsSync(path.join(resolved, '.git'))) throw fail('target-checkout', 'The extension folder is a checkout of the sources.');
   let manifest;
   try {
@@ -252,6 +300,11 @@ export function validateTarget(target, { currentManifest }) {
     throw fail('target-invalid', 'The extension folder has no manifest.');
   }
   if (manifest?.key !== currentManifest?.key) throw fail('target-invalid', 'The extension folder is another extension.');
+  for (const marker of EXTENSION_MARKERS) {
+    if (!fs.existsSync(path.join(resolved, ...marker.split('/')))) {
+      throw fail('target-invalid', 'The extension folder does not hold the extension.');
+    }
+  }
   return resolved;
 }
 
@@ -271,12 +324,20 @@ function copyTree(from, to) {
   fs.cpSync(from, to, { recursive: true, force: true, errorOnExist: false, verbatimSymlinks: true });
 }
 
-/** Puts the files that were moved aside back where they were. */
-function restore(target, backup, moved) {
-  try {
-    for (const name of fs.readdirSync(target)) fs.rmSync(path.join(target, name), { recursive: true, force: true });
-  } catch {
-    // The restore goes on: the files that are left are removed below.
+/**
+ * Puts the files that were moved aside back where they were.
+ *
+ * Only the entries that were moved are touched. The entries that were never
+ * moved are still in the target, and they are left alone: a rollback must not
+ * delete a file it never took.
+ */
+function restore(target, backup, moved, { clearTarget = false } = {}) {
+  if (clearTarget) {
+    try {
+      for (const name of fs.readdirSync(target)) fs.rmSync(path.join(target, name), { recursive: true, force: true });
+    } catch {
+      // The restore goes on: the files that are left are removed below.
+    }
   }
   for (const name of moved) {
     try {
@@ -290,16 +351,18 @@ function restore(target, backup, moved) {
 /**
  * Puts the new files in place of the old ones.
  *
- * The old files are moved aside first, so a failure can put them back. When
- * something goes wrong, the folder is left as it was.
+ * The old files are moved aside one by one, and a file is only remembered as
+ * moved when it really is. When something goes wrong, the files that were
+ * moved aside are put back, and the ones that were never touched stay.
  */
-export function swapExtension({ target, staging, backup, copy = copyTree }) {
+export function swapExtension({ target, staging, backup, copy = copyTree, move = moveEntry }) {
   fs.rmSync(backup, { recursive: true, force: true });
   fs.mkdirSync(backup, { recursive: true });
   const moved = [];
   try {
     for (const name of fs.readdirSync(target)) {
-      moveEntry(path.join(target, name), path.join(backup, name));
+      move(path.join(target, name), path.join(backup, name));
+      // Remembered after the move: a move that failed did not move anything.
       moved.push(name);
     }
   } catch (error) {
@@ -309,33 +372,55 @@ export function swapExtension({ target, staging, backup, copy = copyTree }) {
   try {
     copy(staging, target);
   } catch (error) {
-    restore(target, backup, moved);
+    // The copy put some new files in the folder: they go, and the old ones
+    // come back.
+    restore(target, backup, moved, { clearTarget: true });
     throw fail('install-failed', 'The new files could not be put in place.');
   }
   return moved;
 }
 
+/** The token of a lock: nobody else may write it. */
+function lockToken() {
+  return randomBytes(16).toString('hex');
+}
+
+/** The lock that is there, and who holds it. */
+function readLock(lockPath) {
+  try {
+    const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    return holder && typeof holder === 'object' ? holder : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * One update at a time. The lock is a file: a host that died leaves it
- * behind, and it is taken over when it is old enough.
+ * One update at a time.
+ *
+ * The lock is a file with a token in it. Only the holder of the token may
+ * give it back: a lock that another host took in the meantime is not ours to
+ * remove. A lock of a host that died is taken over by moving it aside first,
+ * so two hosts cannot both take it.
  */
-export function acquireLock(lockPath, { staleMs = LOCK_STALE_MS, now = () => Date.now() } = {}) {
+export function acquireLock(lockPath, { staleMs = LOCK_STALE_MS, now = () => Date.now(), token = lockToken() } = {}) {
   const take = () => {
     const handle = fs.openSync(lockPath, 'wx');
     try {
-      fs.writeSync(handle, JSON.stringify({ pid: process.pid, at: now() }));
+      fs.writeSync(handle, JSON.stringify({ pid: process.pid, at: now(), token }));
     } finally {
       fs.closeSync(handle);
     }
-    return () => {
-      try { fs.rmSync(lockPath, { force: true }); } catch { /* Already gone. */ }
-    };
   };
   try {
-    return take();
+    take();
+    return releaseOf(lockPath, token);
   } catch (error) {
     if (error.code !== 'EEXIST') throw fail('install-failed', 'The update lock could not be taken.');
   }
+  // The lock is there. It is ours only if nobody else took it after us.
+  const holder = readLock(lockPath);
+  if (holder?.token === token) return releaseOf(lockPath, token);
   let age = 0;
   try {
     age = now() - fs.statSync(lockPath).mtimeMs;
@@ -343,16 +428,123 @@ export function acquireLock(lockPath, { staleMs = LOCK_STALE_MS, now = () => Dat
     age = 0;
   }
   if (age <= staleMs) throw fail('update-busy', 'Another update is running.');
+  // The lock is old: it is moved aside first, so only one host can take it.
+  const stale = `${lockPath}.stale-${token}`;
   try {
-    fs.rmSync(lockPath, { force: true });
+    fs.renameSync(lockPath, stale);
   } catch {
     throw fail('update-busy', 'Another update is running.');
   }
   try {
-    return take();
+    take();
   } catch (error) {
-    if (error.code === 'EEXIST') throw fail('update-busy', 'Another update is running.');
-    throw fail('install-failed', 'The update lock could not be taken.');
+    try { fs.rmSync(stale, { force: true }); } catch { /* Already gone. */ }
+    throw fail('update-busy', 'Another update is running.');
+  }
+  try { fs.rmSync(stale, { force: true }); } catch { /* Already gone. */ }
+  return releaseOf(lockPath, token);
+}
+
+/** Gives the lock back, but only the lock this host holds. */
+function releaseOf(lockPath, token) {
+  return () => {
+    try {
+      const holder = readLock(lockPath);
+      if (!holder || holder.token !== token) return;
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // The lock is gone already.
+    }
+  };
+}
+
+// ---------- the journal of an update that was interrupted ----------
+
+/** Writes the journal of an update that is in the middle of its swap. */
+export function writeJournal(updateDirectory, journal) {
+  const target = path.join(updateDirectory, JOURNAL_NAME);
+  const temporary = `${target}.new`;
+  fs.writeFileSync(temporary, JSON.stringify(journal));
+  fs.renameSync(temporary, target);
+}
+
+/** The journal of an interrupted update, or null. */
+export function readJournal(updateDirectory) {
+  try {
+    const journal = JSON.parse(fs.readFileSync(path.join(updateDirectory, JOURNAL_NAME), 'utf8'));
+    return journal && typeof journal === 'object' ? journal : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Takes the journal away: the update is done, or it was rolled back. */
+export function clearJournal(updateDirectory) {
+  try {
+    fs.rmSync(path.join(updateDirectory, JOURNAL_NAME), { force: true });
+  } catch {
+    // A journal that stays is read again, and it does nothing.
+  }
+}
+
+/**
+ * Puts an interrupted update back the way it was.
+ *
+ * The files that were moved aside are put back, and the files of the new
+ * version that were already copied in are removed. Running it twice does
+ * nothing the second time: it is the same as it never happened.
+ */
+export function recoverFromJournal(updateDirectory) {
+  const journal = readJournal(updateDirectory);
+  if (!journal || journal.state !== 'swapping') return null;
+  const target = journal.target;
+  const backup = journal.backup;
+  if (typeof target !== 'string' || typeof backup !== 'string') {
+    clearJournal(updateDirectory);
+    return null;
+  }
+  const entries = Array.isArray(journal.entries) ? journal.entries : [];
+  try {
+    for (const name of fs.readdirSync(target)) {
+      // A file that was not in the folder before is one of the new version.
+      if (!entries.includes(name)) fs.rmSync(path.join(target, name), { recursive: true, force: true });
+    }
+  } catch {
+    // The folder is gone: there is nothing to put back into.
+  }
+  for (const name of entries) {
+    const from = path.join(backup, name);
+    if (!fs.existsSync(from)) continue;
+    try {
+      moveEntry(from, path.join(target, name));
+    } catch {
+      // The backup keeps what could not be put back.
+    }
+  }
+  clearJournal(updateDirectory);
+  return { target, backup, restored: entries };
+}
+
+/**
+ * The recovery of an update that a host died in the middle of.
+ *
+ * It runs when the host starts and when an update starts. The lock keeps it
+ * away from an update that is running right now.
+ */
+export function recoverPendingUpdate(nativeDirectory, { now = () => Date.now() } = {}) {
+  const updateDirectory = path.join(path.dirname(nativeDirectory), 'update');
+  if (!readJournal(updateDirectory)) return null;
+  let release = null;
+  try {
+    release = acquireLock(path.join(updateDirectory, 'update.lock'), { now });
+  } catch {
+    // Another update is running: it will do the recovery itself.
+    return null;
+  }
+  try {
+    return recoverFromJournal(updateDirectory);
+  } finally {
+    release();
   }
 }
 
@@ -375,13 +567,64 @@ export function cleanBackups(updateDirectory, keep) {
 }
 
 /**
+ * The files of the host that the new version replaces, and the copies of them
+ * that are kept aside, so a failure can put the old host back.
+ */
+export function backupHostFiles({ nativeDirectory, backupDirectory, files }) {
+  fs.rmSync(backupDirectory, { recursive: true, force: true });
+  fs.mkdirSync(backupDirectory, { recursive: true });
+  const backed = [];
+  for (const relative of files) {
+    const from = path.join(nativeDirectory, relative);
+    if (!fs.existsSync(from)) continue;
+    const to = path.join(backupDirectory, relative);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.copyFileSync(from, to);
+    backed.push(relative);
+  }
+  return backed;
+}
+
+/** Puts the files of the host back that were kept aside. */
+export function restoreHostFiles({ nativeDirectory, backupDirectory, files }) {
+  const restored = [];
+  for (const relative of files) {
+    const from = path.join(backupDirectory, relative);
+    if (!fs.existsSync(from)) continue;
+    const to = path.join(nativeDirectory, relative);
+    try {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(from, to);
+      restored.push(relative);
+    } catch {
+      // A file that cannot be put back keeps the copy in the backup: the
+      // failure of the rollback never hides the failure of the update.
+    }
+  }
+  return restored;
+}
+
+/** The files of the host that the new version brings. */
+export function hostFilesToReplace({ sourceNative, sourceRoot }) {
+  const files = [];
+  for (const name of fs.readdirSync(sourceNative)) {
+    if (name.endsWith('.mjs')) files.push(name);
+  }
+  for (const relative of runtimeFiles(sourceRoot)) files.push(relative);
+  files.push('config.json');
+  return [...new Set(files)];
+}
+
+/**
  * Installs a release over the extension that is running.
  *
- * The order is the same every time: the file is downloaded and checked, the
- * unpacked files are checked against the running extension, the old files
- * are moved aside, the new ones are put in place, and the host of the new
- * version replaces the old one. A failure at any point puts the old files
- * back.
+ * The order is the same every time: the lock is taken, an update that was
+ * interrupted is put back, the manifest of the running extension is read and
+ * checked, the release is downloaded and checked, the unpacked files are
+ * checked against the running extension, the journal is written, the old
+ * files are moved aside, the new ones are put in place, and the host of the
+ * new version replaces the old one. A failure at any point puts the old
+ * files and the old host back.
  */
 export async function installUpdate({
   version,
@@ -393,18 +636,25 @@ export async function installUpdate({
 } = {}) {
   const normalized = normalizeVersion(version);
   if (!normalized) throw fail('version-invalid', 'That is not a version number.');
-  const manifest = readInstalledManifest(config);
-  const target = validateTarget(config?.extensionRoot, { currentManifest: manifest });
-  if (!isNewerVersion(normalized, manifest.version)) {
-    throw fail('version-not-newer', 'That version is not newer than the running one.');
-  }
   const updateDirectory = path.join(path.dirname(nativeDirectory), 'update');
   fs.mkdirSync(updateDirectory, { recursive: true });
-  const release = acquireLock(path.join(updateDirectory, 'update.lock'), { now });
 
-  const staging = path.join(updateDirectory, `staging-${normalized}`);
-  const backup = path.join(updateDirectory, `backup-${manifest.version}`);
+  // The lock is taken first: everything below reads the folder of the
+  // extension, and another update must not be able to change it meanwhile.
+  const release = acquireLock(path.join(updateDirectory, 'update.lock'), { now });
   try {
+    // An update that a host died in the middle of is put back first.
+    recoverFromJournal(updateDirectory);
+
+    const manifest = readInstalledManifest(config);
+    const target = validateTarget(config?.extensionRoot, { currentManifest: manifest, nativeDirectory, updateDirectory });
+    if (!isNewerVersion(normalized, manifest.version)) {
+      throw fail('version-not-newer', 'That version is not newer than the running one.');
+    }
+    const staging = path.join(updateDirectory, `staging-${normalized}`);
+    const backup = path.join(updateDirectory, `backup-${manifest.version}`);
+    const hostBackup = path.join(updateDirectory, `backup-host-${manifest.version}`);
+
     onProgress('downloading');
     const bytes = await downloadRelease(normalized, { fetchImpl });
     onProgress('verifying');
@@ -416,8 +666,22 @@ export async function installUpdate({
     validateStaging(staging, { version: normalized, currentManifest: manifest });
 
     onProgress('installing');
-    swapExtension({ target, staging, backup });
+    // The journal is written before the first file moves: a host that dies
+    // here leaves a trace of what has to be put back.
+    writeJournal(updateDirectory, {
+      state: 'swapping',
+      target,
+      backup,
+      from: manifest.version,
+      to: normalized,
+      entries: fs.readdirSync(target),
+    });
+    let moved = [];
+    let hostFiles = [];
     try {
+      moved = swapExtension({ target, staging, backup });
+      hostFiles = hostFilesToReplace({ sourceNative: path.join(staging, 'native'), sourceRoot: staging });
+      backupHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
       copyHostModules(path.join(staging, 'native'), nativeDirectory);
       copyRuntimeFiles(staging, nativeDirectory);
       writeHostConfig(nativeDirectory, {
@@ -426,9 +690,13 @@ export async function installUpdate({
         extensionRoot: target,
       });
     } catch (error) {
-      restore(target, backup, fs.readdirSync(backup));
-      throw fail('install-failed', 'The host of the new version could not be put in place.');
+      // The extension and the host both go back to what they were.
+      restore(target, backup, moved, { clearTarget: true });
+      restoreHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
+      clearJournal(updateDirectory);
+      throw fail('install-failed', 'The new files could not be put in place.');
     }
+    clearJournal(updateDirectory);
     cleanBackups(updateDirectory, path.basename(backup));
     // The unpacked files are of no use any more: the release is installed.
     try {
@@ -436,7 +704,7 @@ export async function installUpdate({
     } catch {
       // A staging folder that stays is not worth failing the update for.
     }
-    return { version };
+    return { version: normalized };
   } finally {
     release();
   }
