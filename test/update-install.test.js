@@ -6,7 +6,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { installUpdate, LAST_UPDATE_KEY } from '../src/background/update-install.js';
+import { installUpdate, LAST_UPDATE_KEY, UPDATE_DEADLINE_MS } from '../src/background/update-install.js';
 
 function fakeRuntime(replies, { version = '1.0.0' } = {}) {
   const sent = [];
@@ -118,4 +118,14 @@ test('the extension reloads even when the notice cannot be written', async () =>
   host.reply({ type: 'update-installed', version: '1.1.0' });
   await promise;
   assert.deepEqual(host.reloaded, [true], 'the extension is reloaded');
+});
+
+test('a host that never answers ends the request after the deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const host = fakeRuntime([]);
+  const promise = installUpdate('1.1.0', { runtime: host.runtime, storage: { set: async () => {} } });
+  await Promise.resolve();
+  t.mock.timers.tick(UPDATE_DEADLINE_MS + 1);
+  await assert.rejects(promise, (error) => error.code === 'install-failed');
+  assert.deepEqual(host.reloaded, [], 'nothing was reloaded');
 });

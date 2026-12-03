@@ -13,6 +13,8 @@ import { HOST_NAME } from '../native/client.js';
 import { isNewerVersion, parseSemver } from '../lib/update-check.js';
 
 export const LAST_UPDATE_KEY = 'lastUpdate';
+// The host downloads for two minutes at most; ten minutes is far past that.
+export const UPDATE_DEADLINE_MS = 10 * 60 * 1000;
 
 // The stages the host reports while it works.
 export const UPDATE_STAGES = ['downloading', 'verifying', 'installing'];
@@ -37,9 +39,17 @@ function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtim
       return;
     }
     let settled = false;
+    // A host that is connected and never answers must not hold the gate of the
+    // tasks for ever: the request ends after a deadline.
+    const deadline = setTimeout(() => {
+      const failure = new Error('The native host did not answer in time.');
+      failure.code = 'install-failed';
+      finish(failure);
+    }, UPDATE_DEADLINE_MS);
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadline);
       try { port.disconnect(); } catch { /* Already disconnected. */ }
       if (error) reject(error);
       else resolve(value);

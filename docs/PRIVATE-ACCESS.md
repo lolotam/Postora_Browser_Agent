@@ -262,12 +262,17 @@ are not lost:
 - `%LOCALAPPDATA%\Postora\update\backup-host-<old version>-<time>` holds
   the previous host files, when that backup exists.
 
-Empty the extension folder, copy the contents of the first folder into it,
-copy the host files back into `%LOCALAPPDATA%\Postora\native`, and reload the
-extension. Or empty the extension folder, extract a release zip into it, run
-`node native/install.mjs` from it (with the same `POSTORA_ALLOWED_ROOTS` you
-used the first time, if you set one), and reload. A backup of an interrupted
-update is not deleted by the next update; it goes after an update that worked. This is documented and not
+A backup can be partial (the computer stopped while the files were being
+moved), so **do not delete anything from the extension folder first**. The
+safe way is to extract the zip of the version that was running (the release
+page of that version has it) over the extension folder, so every file of that
+version is back, then run `node native/install.mjs` from it (with the same
+`POSTORA_ALLOWED_ROOTS` you used the first time, if you set one) and reload the
+extension. If the backup folder looks complete (it holds `manifest.json`,
+`src` and `native`), you may copy it over the extension folder instead, and
+copy the host files back into `%LOCALAPPDATA%\Postora\native`. A backup of an
+interrupted update is not deleted by the next update; it goes after an update
+that worked. This is documented and not
 automated on purpose: a recovery step that runs by itself is another place
 where files can be lost.
 
