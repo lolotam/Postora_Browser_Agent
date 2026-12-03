@@ -163,6 +163,117 @@ package, and each version was checked against the registry of its package
 when the entry was added. The host never runs an unpinned name. A custom
 command is accepted under the rules above.
 
+## Update (private build)
+
+### What the button does
+
+The extension asks GitHub whether a newer release of itself exists. The check
+runs in the background worker: an alarm every six hours, and once when a
+panel opens. The answer is used for half an hour at most, so opening ten
+panels asks GitHub once. The request goes to
+`api.github.com/repos/lolotam/Postora_Browser_Agent/releases/latest`, without
+a token and without a cookie.
+
+Only a release that is newer than the running version counts. A draft, a
+prerelease, the same version, an older version and a tag that is not a plain
+`v1.2.3` are all ignored. What is kept is the version, the address of the
+release page and the date; the address is rebuilt from the version and is
+never taken from the answer.
+
+While a newer release waits, the header shows a small button next to the
+session button, and its tooltip names the version. Pressing it opens a
+dialog: the installed version, the new version, where the release comes from
+(`github.com/lolotam/Postora_Browser_Agent`), and what the update costs — the
+extension reloads, a task that works stops, and the account, the settings and
+the sessions stay. Nothing is downloaded before you press Update. A task that
+works right now stops the update, and the dialog says so.
+
+The update is started by that button and by nothing else. The agent has no
+tool for it, no connector reaches it, and a page cannot ask for it: the worker
+accepts the request only from the panel of this extension.
+
+### What the private build does when you press Update
+
+The extension never downloads code itself. It asks the native host to install
+the release, and the host does everything:
+
+1. **The version is checked.** It has to be a plain version and a newer one
+   than the extension that is running. The host reads the manifest of the
+   running extension itself.
+2. **The address is built by the host.** The extension says which version it
+   wants; the host builds
+   `https://github.com/lolotam/Postora_Browser_Agent/releases/download/v<version>/postora-private-v<version>.zip`
+   itself. No other address can be asked for.
+3. **The download is followed by hand.** The redirects are followed by the
+   host and not by the network stack: at most three of them, only over HTTPS,
+   and only to `github.com`, `objects.githubusercontent.com` or
+   `release-assets.githubusercontent.com`. A redirect to another host, or one
+   that leaves the release of this repository, is refused. No cookie is sent.
+   The download stops at 60 MB, and at 120 seconds.
+4. **The checksum is read from GitHub too.** The host reads the `sha256`
+   digest of the asset from the release itself and compares it with the bytes
+   it downloaded. A release without a digest is refused, and so is a download
+   that does not match.
+5. **The archive is opened by the host's own reader.** Absolute names, `..`,
+   drive letters, backslashes, links, special files, unusual attributes, two
+   files with the same name, more than 2000 files, more than 200 MB, and a
+   file that expands more than a hundred times over its size are all
+   refused. The files are unpacked into
+   `%LOCALAPPDATA%\Postora\update\staging-<version>`.
+6. **The unpacked files are checked against the running extension.** The
+   manifest has to be the version that was asked for, it has to carry the
+   **same `key`** (the key decides the ID of the extension: a different key
+   would be a different extension), the same name, and the native host has to
+   be in it.
+7. **The folder is checked.** The extension folder comes from the config of
+   the host (`%LOCALAPPDATA%\Postora\native\config.json`), which the
+   installer now writes. It has to be an absolute normal path, it must not
+   contain a `.git` folder (a checkout of the sources is changed with
+   `git pull`, not with an update), and it has to hold a manifest with the
+   same key.
+8. **The swap can be undone.** The current files are moved to
+   `%LOCALAPPDATA%\Postora\update\backup-<old version>`, the new ones are
+   copied in, and the host of the new version replaces the old one. If
+   anything fails, the files that were moved aside are put back and the
+   update fails. Only the last backup is kept.
+9. **One update at a time.** A lock file keeps two updates from writing the
+   same folder at once. A lock left behind by a host that died is taken over
+   after ten minutes.
+
+After that the extension reloads. The account, the settings and the sessions
+live in the storage of the extension, and that storage survives a reload; the
+private build keeps its `key`, so the ID of the extension does not change.
+The panel says once that it was updated.
+
+### What the checksum does and does not promise
+
+The checksum is read from GitHub, and the file comes from GitHub. It protects
+against a corrupted download, a truncated file and a download that was
+changed on the way. It does **not** protect against an account of the
+repository that was taken over, or against someone who can change the
+release itself: in that case the release and its checksum change together.
+Only the owner of the repository can publish a release, and the extension
+only ever installs a release of this repository.
+
+The update runs with the rights of your Windows user, like the installer. It
+writes only in the extension folder and in `%LOCALAPPDATA%\Postora`.
+
+### The store build
+
+The store build shows the same button, from the same check, but it never
+downloads code: it asks the browser whether the store has a newer version of
+the extension, reloads when it does, and opens the release page on GitHub
+when it does not. None of the install code is in the store package.
+
+### An old native host
+
+A host that was installed before this feature does not know the update
+request. The panel then says: run the native installer once
+(`npm run native:install`, or `node native/install.mjs` from the new
+extension folder), reload the extension, and update again. The installer
+copies the new host and writes the folder of the extension into the config of
+the host, which is what the update needs.
+
 ## Mode changes
 
 Enabling Full access keeps the task running. A pending browser action obtains a
