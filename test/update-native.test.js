@@ -1030,3 +1030,34 @@ test('a rollback that could not put the old files back is not reported as a plai
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('a new file that cannot be removed during the rollback is a failed rollback', () => {
+  const directory = temporary('postora-clear-failed-');
+  try {
+    const target = path.join(directory, 'extension');
+    const staging = path.join(directory, 'staging');
+    const backup = path.join(directory, 'backup');
+    fs.mkdirSync(target, { recursive: true });
+    fs.mkdirSync(staging, { recursive: true });
+    fs.writeFileSync(path.join(target, 'manifest.json'), 'old');
+    fs.writeFileSync(path.join(staging, 'manifest.json'), 'new');
+    // The copy leaves a file behind and then fails; the file is a directory
+    // that cannot be removed because it is the target of the failing copy.
+    const copy = (from, to) => {
+      fs.mkdirSync(path.join(to, 'left-over'), { recursive: true });
+      throw new Error('the disk is full');
+    };
+    const realRm = fs.rmSync;
+    fs.rmSync = (p, o) => {
+      if (String(p).endsWith('left-over')) throw new Error('locked');
+      return realRm(p, o);
+    };
+    try {
+      assert.throws(() => swapExtension({ target, staging, backup, copy }), (error) => error.code === 'rollback-failed');
+    } finally {
+      fs.rmSync = realRm;
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

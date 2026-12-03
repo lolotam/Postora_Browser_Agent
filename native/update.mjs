@@ -349,13 +349,16 @@ function entriesOf(directory) {
 
 /** Takes every entry of a folder away. */
 function clearEntries(directory) {
+  const left = [];
   for (const name of entriesOf(directory)) {
     try {
       fs.rmSync(path.join(directory, name), { recursive: true, force: true });
     } catch {
       // The entry that cannot be taken away is replaced by the restore.
+      left.push(name);
     }
   }
+  return left;
 }
 
 /**
@@ -409,8 +412,8 @@ export function swapExtension({ target, staging, backup, copy = copyTree, move =
   } catch (error) {
     // The copy put some new files in the folder: they go, and the old ones
     // come back.
-    clearEntries(target);
-    if (restore(target, backup, moved, move).length) throw fail('rollback-failed', 'The old files could not be put back.');
+    const left = clearEntries(target);
+    if (restore(target, backup, moved, move).length || left.length) throw fail('rollback-failed', 'The old files could not be put back.');
     throw fail('install-failed', 'The new files could not be put in place.');
   }
   return moved;
@@ -669,12 +672,14 @@ export async function installUpdate({
       copyHost({ sourceNative: path.join(staging, 'native'), sourceRoot: staging, nativeDirectory });
       writeConfig({ nativeDirectory, config, extensionRoot: target });
     } catch (error) {
+      // A rollback that failed inside the swap keeps its own code.
+      if (error?.code === 'rollback-failed') throw error;
       if (swapped) {
         // The swap is done: the extension and the host both go back to what
         // they were. The swap itself rolls back its own failures, so this is
         // only for a failure after it.
-        clearEntries(target);
-        let rolledBack = restore(target, backup, moved).length === 0;
+        const left = clearEntries(target);
+        let rolledBack = restore(target, backup, moved).length === 0 && left.length === 0;
         // The host is put back only from a backup that is complete: before
         // that, nothing of the host was changed.
         if (hostBacked) {
