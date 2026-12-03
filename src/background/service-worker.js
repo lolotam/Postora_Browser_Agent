@@ -621,6 +621,24 @@ async function handleRequest(msg, sender) {
         agentRunning: [...runners.values()].some((runner) => runner.running),
         updating: updateInProgress,
       };
+    case 'update-begin': {
+      // The gate of the tasks: while the extension updates itself, no task
+      // starts, and the reload does not end one in the middle. Only the panel
+      // of this extension may ask for it.
+      if (!isSidePanelSender(sender)) throw new Error('The update gate requires the extension panel.');
+      if ([...runners.values()].some((runner) => runner.running)) {
+        const busy = new Error('A task is running.');
+        busy.code = 'busy';
+        throw busy;
+      }
+      updateInProgress = true;
+      return null;
+    }
+    case 'update-end': {
+      if (!isSidePanelSender(sender)) throw new Error('The update gate requires the extension panel.');
+      updateInProgress = false;
+      return null;
+    }
     // @store-strip-start
     case 'update-install': {
       // The update is started by the user, in the panel of this extension, and

@@ -141,19 +141,35 @@ export function createUpdateUi({
    * `no_update` or `throttled`. Only the first one leads to a reload, and
    only when the browser says the update is ready. Every other answer opens
    the release page, so the user can get the release there.
+   *
+   * The worker holds the gate of the tasks while this happens: the reload
+   * does not end a task that another panel started in the meantime.
    */
   async function storeUpdate() {
-    const wait = waitForUpdate(runtime, STORE_WAIT_MS);
+    await request('update-begin');
     try {
-      const result = await requestUpdateCheck(runtime);
-      if (result?.status === 'update_available' && await wait.promise) {
-        runtime?.reload?.();
-        return { reloaded: true, opened: false };
+      const wait = waitForUpdate(runtime, STORE_WAIT_MS);
+      try {
+        const result = await requestUpdateCheck(runtime);
+        if (result?.status === 'update_available' && await wait.promise) {
+          // The state is checked again right before the reload: a task that
+          // works right now would end in the middle of it.
+          const snapshot = await request('update-state').catch(() => null);
+          if (snapshot?.agentRunning) {
+            setError(t('update.busy'));
+            return { reloaded: false, opened: false };
+          }
+          runtime?.reload?.();
+          return { reloaded: true, opened: false };
+        }
+      } finally {
+        wait.cancel();
       }
       openReleasePage();
       return { reloaded: false, opened: true };
     } finally {
-      wait.cancel();
+      // The gate is given back when the extension does not reload.
+      await request('update-end').catch(() => {});
     }
   }
 

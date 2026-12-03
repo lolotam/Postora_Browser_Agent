@@ -212,27 +212,35 @@ test('a cached release that is already installed is dropped, and its ETag with i
     now: () => 2000,
   });
 
-  // The read of the state drops it.
+  // The read of the state does not show it, and it writes nothing: a check
+  // that is running may have a fresher answer.
   assert.equal(await service.info(), null, 'the installed version is not offered again');
-  assert.equal(storage.records[UPDATE_INFO_KEY], null);
-  assert.equal(storage.records[UPDATE_ETAG_KEY], undefined, 'the ETag of a dropped release goes with it');
+  assert.equal(storage.records[UPDATE_INFO_KEY].version, '1.1.0', 'the read did not touch the cache');
+  assert.equal(storage.records[UPDATE_ETAG_KEY], 'W/"abc"', 'the read did not touch the validator');
 
-  // And the throttled check drops it too.
-  const second = fakeStorage({
+  // The check drops it, and the validator goes with it.
+  const result = await service.check({ force: true });
+  assert.equal(result.updateInfo, null);
+  assert.equal(storage.records[UPDATE_INFO_KEY], null);
+  assert.equal(storage.records[UPDATE_ETAG_KEY], undefined, 'the validator of a dropped release goes with it');
+});
+
+test('the throttled check drops a release that is already installed', async () => {
+  const storage = fakeStorage({
     [UPDATE_INFO_KEY]: { version: '1.1.0' },
     [UPDATE_ETAG_KEY]: 'W/"abc"',
     [UPDATE_CHECKED_KEY]: 1000,
   });
   const throttled = createUpdateService({
-    storage: second,
+    storage,
     runtime: { getManifest: () => ({ version: '1.1.0' }) },
     fetchImpl: async () => { throw new Error('the network is down'); },
     now: () => 1500,
   });
   const answer = await throttled.check();
   assert.equal(answer.updateInfo, null);
-  assert.equal(second.records[UPDATE_INFO_KEY], null);
-  assert.equal(second.records[UPDATE_ETAG_KEY], undefined);
+  assert.equal(storage.records[UPDATE_INFO_KEY], null);
+  assert.equal(storage.records[UPDATE_ETAG_KEY], undefined);
 });
 
 test('a release that is still newer is kept when the answer of GitHub is 304', async () => {

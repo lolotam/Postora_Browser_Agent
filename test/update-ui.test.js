@@ -264,14 +264,37 @@ test('the store build asks the browser for an update, and reloads when there is 
 
 test('the store build opens the release page when the browser has no update', async () => {
   const opened = [];
+  const asked = [];
   const runtime = fakeRuntime({ check: async () => ({ status: 'no_update', details: null }) });
-  const { elements, ui } = setup({ runtime, storeBuild: true, tabs: { create: (options) => opened.push(options) } });
+  const { elements, ui } = setup({
+    runtime,
+    storeBuild: true,
+    tabs: { create: (options) => opened.push(options) },
+    request: async (type, payload) => { asked.push({ type, payload }); return {}; },
+  });
   ui.applyInfo({ version: '1.1.0', htmlUrl: 'https://github.com/lolotam/Postora_Browser_Agent/releases/tag/v1.1.0' });
   await ui.open();
   elements.confirm.dispatch('click');
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(opened, [{ url: 'https://github.com/lolotam/Postora_Browser_Agent/releases/tag/v1.1.0' }]);
   assert.deepEqual(runtime.reloaded, [], 'nothing was reloaded');
+  // The worker holds the gate of the tasks while the browser gets its update.
+  assert.deepEqual(asked.map((entry) => entry.type), ['update-state', 'update-begin', 'update-end']);
+});
+
+test('the store build reloads only when no task works right now', async () => {
+  const runtime = fakeRuntime({ check: async () => ({ status: 'update_available', details: { version: '1.1.0' } }) });
+  const { elements, ui } = setup({
+    runtime,
+    storeBuild: true,
+    request: async (type) => (type === 'update-state' ? { agentRunning: true } : {}),
+  });
+  ui.applyInfo({ version: '1.1.0' });
+  await ui.open();
+  elements.confirm.dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(runtime.reloaded, [], 'a task that works right now is not ended by the reload');
+  assert.equal(elements.error.textContent, translate('update.busy'));
 });
 
 test('the store build opens the release page when the browser throttles the check', async () => {

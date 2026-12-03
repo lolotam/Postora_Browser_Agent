@@ -17,6 +17,40 @@ globalThis.chrome = {
 const { SessionRunner } = await import('../src/background/session-runner.js');
 const sessions = await import('../src/sessions/store.js');
 
+test('a message that waits keeps waiting while the extension updates itself', async () => {
+  const meta = await sessions.createStoredSession('Updating');
+  const runner = new SessionRunner({
+    meta,
+    body: await sessions.loadSession(meta.id),
+    color: 'cyan',
+    isTakenByOther: () => null,
+    onSessionsChanged: () => {},
+    canStartTask: () => false,
+  });
+  const events = [];
+  runner.emit = (event) => events.push(event);
+  runner.enqueue({ id: 'm1', text: 'a message that waits', model: '', images: [], mode: 'queue', now: false });
+
+  // "Send now" does not take the message out of the queue: it would be lost.
+  runner.sendNow('m1');
+  assert.equal(runner.inbox.length, 1, 'the message is still waiting');
+  assert.equal(events.filter((event) => event.type === 'error').length, 1, 'the user is told once');
+  assert.match(events.find((event) => event.type === 'error').message, /updating/i);
+
+  // A second attempt does not say it again.
+  runner.sendNow('m1');
+  assert.equal(events.filter((event) => event.type === 'error').length, 1, 'the user is told once');
+
+  // The follow-up of a finished task keeps the messages as well.
+  runner.drainInbox();
+  assert.equal(runner.inbox.length, 1, 'the message is still waiting');
+  assert.equal(events.filter((event) => event.type === 'error').length, 1);
+
+  runner.dispose();
+  await new Promise((r) => setTimeout(r, 700)); // past the save debounce
+  await sessions.deleteSession(meta.id);
+});
+
 test('a task is refused while the extension updates itself', async () => {
   const meta = await sessions.createStoredSession('Updating');
   const runner = new SessionRunner({

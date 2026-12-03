@@ -119,10 +119,10 @@ function fakePort() {
   return port;
 }
 
-function request(message) {
+function request(message, sender = { id: EXTENSION_ID, url: PANEL_URL }) {
   return new Promise((resolve, reject) => {
     let answered = false;
-    const sync = onMessage(message, { id: EXTENSION_ID, url: PANEL_URL }, (response) => { answered = true; resolve(response); });
+    const sync = onMessage(message, sender, (response) => { answered = true; resolve(response); });
     if (sync !== true) reject(new Error(`onMessage returned ${sync}`));
     if (!answered) setTimeout(() => reject(new Error('no answer')), 1000).unref?.();
   });
@@ -166,4 +166,15 @@ test('the update is refused for a sender that is not the panel of this extension
   });
   assert.equal(answer.ok, false);
   assert.equal(answer.error, 'untrusted sender');
+});
+
+test('the gate of the tasks is only for the panel of this extension', async () => {
+  const refused = await request({ type: 'update-begin' }, { id: EXTENSION_ID, url: 'https://example.test/page' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error, 'untrusted sender');
+
+  const taken = await request({ type: 'update-begin' });
+  assert.equal(taken.ok, true, 'the panel may take the gate');
+  const given = await request({ type: 'update-end' });
+  assert.equal(given.ok, true, 'the panel may give it back');
 });
