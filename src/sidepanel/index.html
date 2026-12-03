@@ -40,6 +40,12 @@
       <button type="button" class="ghost icon session-btn" id="sessionBtn" aria-haspopup="listbox" aria-expanded="false" data-i18n-title="session.open">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l3 2" /></svg>
       </button>
+      <!-- The update button is there only while a newer release waits. Its
+           tooltip names the version; the dot says there is something new. -->
+      <button type="button" class="ghost icon update-btn" id="updateBtn" hidden data-i18n-title="update.availableShort">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M16 8l-4-4-4 4" /><path d="M12 4v12" /></svg>
+        <span class="update-dot" id="updateDot" hidden aria-hidden="true"></span>
+      </button>
       <button type="button" class="ghost icon" id="newChatBtn" data-i18n-title="header.newChat">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20a8 8 0 1 1 7.4-5" /><path d="M18 15v6M15 18h6" /></svg>
       </button>
@@ -949,6 +955,24 @@
     <div class="row end access-warning-actions">
       <button type="button" class="ghost" id="accessCancel" data-i18n="access.warning.cancel"></button>
       <button type="button" class="primary" id="accessConfirm" disabled data-i18n="access.warning.confirm"></button>
+    </div>
+  </dialog>
+
+  <!-- The update, before it happens. The dialog says what is installed, what
+       is coming, where it comes from, and what it costs: the extension
+       reloads, a task that works stops, and the account and the settings
+       stay. Nothing is downloaded before the user says yes. -->
+  <dialog id="updateDialog" class="access-warning" aria-labelledby="updateDialogTitle" aria-describedby="updateExplain">
+    <h2 id="updateDialogTitle" data-i18n="update.title"></h2>
+    <p class="update-version"><span data-i18n="update.current"></span> <b id="updateCurrent" dir="ltr"></b></p>
+    <p class="update-version"><span data-i18n="update.newVersion"></span> <b id="updateNew" dir="ltr"></b></p>
+    <p id="updateExplain" class="access-warning-desc"></p>
+    <p id="updateSource" class="muted" dir="ltr"></p>
+    <p id="updateStatus" class="muted" role="status" hidden></p>
+    <p id="updateError" class="error" role="status" hidden></p>
+    <div class="row end access-warning-actions">
+      <button type="button" class="ghost" id="updateCancel" data-i18n="common.cancel"></button>
+      <button type="button" class="primary" id="updateConfirm" data-i18n="update.confirm"></button>
     </div>
   </dialog>
 
