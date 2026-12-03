@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { projectOperation } from './project.mjs';
 import { speechOperation } from './speech.mjs';
+import { installUpdate, UPDATE_ERROR_CODES } from './update.mjs';
 import { killTree, planConnector, startConnector, MAX_MESSAGE_BYTES } from './connector.mjs';
 
 export { killTree } from './connector.mjs';
@@ -130,6 +131,22 @@ async function startStreamMode(firstMessage, { stdin = process.stdin, stdout = p
 
 function isAuthorizedOrigin(origin, configOrigin) {
   return origin === configOrigin && /^chrome-extension:\/\/[a-p]{32}\/$/.test(origin);
+}
+
+// The requests this host knows. A host that was installed before a feature
+// does not know its request, and says so with a code of its own: the
+// extension can then tell the user what to do instead of failing quietly.
+const KNOWN_REQUESTS = new Set(['run', 'cancel', 'connector-open', 'connector-inspect', 'connector-send', 'connector-close', 'update-install']);
+
+export function isKnownRequest(type) {
+  const name = String(type ?? '');
+  return KNOWN_REQUESTS.has(name) || name.startsWith('speech-') || name.startsWith('project-');
+}
+
+/** The folder the host is installed in: the config.json lives there. */
+function hostDirectory(configPath) {
+  const value = typeof configPath === 'string' ? configPath : fileURLToPath(configPath);
+  return path.dirname(value);
 }
 
 /**
@@ -400,6 +417,13 @@ export function startHost(origin, options = {}) {
       const message = JSON.parse(input.subarray(4, 4 + length).toString('utf8'));
       currentType = String(message?.type ?? '');
 
+      // A request this host does not know is refused with a code of its own,
+      // so the extension can say that the host is older than the feature.
+      if (!isKnownRequest(message?.type)) {
+        reply({ error: 'Unknown native request.', code: 'unsupported' });
+        return;
+      }
+
       if (message?.type === 'speech-stream-open') {
         streamMode = true;
         // The chunk that carried the opening frame can carry more frames.
@@ -468,6 +492,29 @@ export function startHost(origin, options = {}) {
         return;
       }
 
+      // The update of the private build. The host downloads the release,
+      // checks it, and puts it in place; the extension is told what happens
+      // while it works, and the answer says which version is now installed.
+      if (message?.type === 'update-install') {
+        try {
+          const result = await installUpdate({
+            version: message.version,
+            config,
+            nativeDirectory: hostDirectory(configPath),
+            onProgress: (stage) => {
+              if (!ended && !replied) stdout.write(frame({ type: 'progress', stage }));
+            },
+          });
+          reply({ type: 'update-installed', version: result.version });
+        } catch (error) {
+          // The answer carries a code and words of our own: a failure of the
+          // file system may hold a path of the computer of the user.
+          const code = Object.hasOwn(UPDATE_ERROR_CODES, error?.code ?? '') ? error.code : 'install-failed';
+          reply({ error: UPDATE_ERROR_CODES[code], code });
+        }
+        return;
+      }
+
       const args = validateCommand(message);
       const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); $ErrorActionPreference = 'Stop';\n${args.command}`;
       child = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
@@ -493,7 +540,7 @@ export function startHost(origin, options = {}) {
           reply({ cancelled: true, outcome: 'stopped' });
         }
       } else {
-        reply({ error: error.message });
+        reply({ error: error.message, code: error.code ?? 'error' });
       }
     }
   });

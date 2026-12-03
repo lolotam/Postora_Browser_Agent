@@ -26,6 +26,8 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ORIGIN = `chrome-extension://${'a'.repeat(32)}/`;
+// The host and everything it starts: the update lives in its own module.
+const HOST_FILES = ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs', 'update.mjs', 'safe-zip.mjs', 'install-files.mjs', 'runtime-files.mjs'];
 
 /** The fake MCP server of the tests. */
 const FAKE_SERVER = path.join(ROOT, 'test', 'helpers', 'fake-stdio-mcp.js');
@@ -35,7 +37,7 @@ const FAKE_SERVER = path.join(ROOT, 'test', 'helpers', 'fake-stdio-mcp.js');
 /** A directory of the test, with the files of the host in it. */
 function hostDirectory() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'postora-connector-'));
-  for (const name of ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs']) {
+  for (const name of HOST_FILES) {
     fs.copyFileSync(path.join(ROOT, 'native', name), path.join(directory, name));
   }
   fs.writeFileSync(path.join(directory, 'config.json'), JSON.stringify({ origin: ORIGIN }));
@@ -44,7 +46,7 @@ function hostDirectory() {
 
 /** Removes the files of a host directory of the test. */
 function removeHostDirectory(directory) {
-  for (const name of ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs', 'config.json']) {
+  for (const name of [...HOST_FILES, 'config.json']) {
     try {
       fs.unlinkSync(path.join(directory, name));
     } catch {
