@@ -69,6 +69,9 @@ function buildZip(entries) {
     const method = entry.method ?? 8;
     const body = method === 0 ? raw : zlib.deflateRawSync(raw);
     const crc = entry.crc ?? crc32(raw);
+    // The size the archive says, which a test may make smaller than the
+    // bytes really are.
+    const declared = entry.declaredSize ?? raw.length;
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
@@ -76,7 +79,7 @@ function buildZip(entries) {
     local.writeUInt16LE(method, 8);
     local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(body.length, 18);
-    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt32LE(declared, 22);
     local.writeUInt16LE(nameBuf.length, 26);
     locals.push(local, nameBuf, body);
     const central = Buffer.alloc(46);
@@ -87,7 +90,7 @@ function buildZip(entries) {
     central.writeUInt16LE(method, 10);
     central.writeUInt32LE(crc, 16);
     central.writeUInt32LE(body.length, 20);
-    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt32LE(declared, 24);
     central.writeUInt16LE(nameBuf.length, 28);
     central.writeUInt32LE(entry.external ?? 0, 38);
     central.writeUInt32LE(offset, 42);
@@ -328,6 +331,43 @@ test('a link, a special file and an unusual attribute are refused', () => {
 test('two files with the same name are refused', () => {
   const archive = buildZip([{ name: 'a.txt', data: 'one' }, { name: 'a.txt', data: 'two' }]);
   assert.throws(() => readEntries(archive), (error) => error.code === 'zip-unsafe');
+});
+
+test('two names that are one name on the disk are refused', () => {
+  // Windows does not tell the case of a name apart: these are one file.
+  const cases = [
+    [['A.txt', 'a.txt']],
+    [['src/App.js', 'src/app.js']],
+    // A file and a folder with the same name cannot both exist.
+    [['a', 'a/b.txt']],
+    [['a/b.txt', 'a']],
+  ];
+  for (const [names] of cases) {
+    const archive = buildZip(names.map((name) => ({ name, data: 'x' })));
+    assert.throws(() => readEntries(archive), (error) => error.code === 'zip-unsafe', `${names.join(' and ')} was accepted`);
+  }
+});
+
+test('the names of the devices of Windows are refused', () => {
+  for (const name of ['CON', 'con.txt', 'PRN', 'AUX', 'NUL', 'com1', 'COM9.log', 'lpt1', 'LPT9.txt']) {
+    const archive = buildZip([{ name, data: 'x' }]);
+    assert.throws(() => readEntries(archive), (error) => error.code === 'zip-unsafe', `the name ${name} was accepted`);
+  }
+  // A name that only holds the device as a part of it is an ordinary name.
+  const archive = buildZip([{ name: 'console.txt', data: 'x' }, { name: 'com10.txt', data: 'x' }]);
+  assert.equal(readEntries(archive).length, 2);
+});
+
+test('a file may not grow beyond the size it says', () => {
+  // The archive says the file is small, and the bytes of it are many. The
+  // bytes are random on purpose: a file that does not compress is not a bomb.
+  const archive = buildZip([{ name: 'a.txt', data: randomBytes(4096), declaredSize: 16 }]);
+  const directory = temporary('postora-zip-');
+  try {
+    assert.throws(() => extractZip(archive, path.join(directory, 'out')), (error) => error.code === 'zip-unsafe');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('an archive with too many files is refused', () => {

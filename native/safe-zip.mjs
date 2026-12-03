@@ -49,14 +49,26 @@ function decodeName(bytes, flags) {
 }
 
 /**
+ * The name as the disk holds it: Windows does not tell the case of a name
+ * apart, and two names that differ only in their letters are one name.
+ */
+function diskName(name) {
+  return name.normalize('NFC').toLowerCase();
+}
+
+// The names a Windows folder cannot hold, with or without an extension.
+const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/**
  * A name that stays inside the folder it is unpacked into: no absolute path,
  * no drive letter, no "..", no backslash, no empty part, no control
- * character.
+ * character, no name of a device, and no name Windows would change.
  */
 function safeName(name) {
   if (!name) throw fail('zip-unsafe', 'A file of the archive has no name.');
   if (name.includes('\\')) throw fail('zip-unsafe', 'A file of the archive has a backslash in its name.');
   if (name.includes(':')) throw fail('zip-unsafe', 'A file of the archive has a colon in its name.');
+  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f]/.test(name)) throw fail('zip-unsafe', 'A file of the archive has a control character in its name.');
   const directory = name.endsWith('/');
   const relative = directory ? name.slice(0, -1) : name;
@@ -68,6 +80,8 @@ function safeName(name) {
     // Windows cannot write a name that ends in a space or a dot, and two
     // names that differ only there would be one file there.
     if (/[ .]$/.test(part)) throw fail('zip-unsafe', 'A file of the archive has a name Windows cannot write.');
+    // The devices of Windows cannot be files of an archive.
+    if (RESERVED.test(part.split('.')[0])) throw fail('zip-unsafe', 'A file of the archive has the name of a device.');
   }
   return { name: relative, directory };
 }
@@ -111,7 +125,8 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
   if (offset + size > buffer.length) throw fail('zip-unsafe', 'The archive is cut short.');
 
   const entries = [];
-  const names = new Set();
+  const files = new Set();
+  const folders = new Set();
   let cursor = offset;
   let totalBytes = 0;
   let totalCompressed = 0;
@@ -137,8 +152,28 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
     if (method !== 0 && method !== 8) throw fail('zip-unsafe', 'The archive uses a compression this reader does not know.');
     checkAttributes(madeBy, external);
     const safe = safeName(decodeName(rawName, flags));
-    if (names.has(safe.name)) throw fail('zip-unsafe', 'The archive holds two files with the same name.');
-    names.add(safe.name);
+    // The names are compared as the disk holds them: two names that differ
+    // only in their case are one file on Windows, and a file may not be a
+    // folder of another file.
+    const key = diskName(safe.name);
+    if (safe.directory) {
+      if (files.has(key)) throw fail('zip-unsafe', 'A file and a folder of the archive have the same name.');
+      if (folders.has(key)) throw fail('zip-unsafe', 'The archive holds two folders with the same name.');
+      folders.add(key);
+    } else {
+      if (files.has(key) || folders.has(key)) throw fail('zip-unsafe', 'The archive holds two files with the same name.');
+      files.add(key);
+      // The folders the file is in are folders of the archive now.
+      const parts = safe.name.split('/');
+      parts.pop();
+      let prefix = '';
+      for (const part of parts) {
+        prefix = prefix ? `${prefix}/${part}` : part;
+        const folder = diskName(prefix);
+        if (files.has(folder)) throw fail('zip-unsafe', 'A file of the archive is a folder of another file.');
+        folders.add(folder);
+      }
+    }
     if (uncompressed > maxTotalBytes || totalBytes + uncompressed > maxTotalBytes) {
       throw fail('zip-too-large', 'The archive is bigger than the limit.');
     }
@@ -183,9 +218,21 @@ function readEntryData(buffer, entry) {
   const to = from + entry.compressed;
   if (to > buffer.length) throw fail('zip-unsafe', 'A file of the archive is cut short.');
   const raw = buffer.subarray(from, to);
-  const data = entry.method === 0
-    ? Buffer.from(raw)
-    : zlib.inflateRawSync(raw, { maxOutputLength: MAX_TOTAL_BYTES });
+  let data;
+  if (entry.method === 0) {
+    data = Buffer.from(raw);
+  } else if (entry.uncompressed === 0) {
+    // An empty file has nothing to inflate.
+    data = Buffer.alloc(0);
+  } else {
+    try {
+      // The file may not grow beyond the size it says: a file that claims to
+      // be small may not cost a large allocation.
+      data = zlib.inflateRawSync(raw, { maxOutputLength: entry.uncompressed });
+    } catch {
+      throw fail('zip-unsafe', 'A file of the archive could not be unpacked.');
+    }
+  }
   if (data.length !== entry.uncompressed) throw fail('zip-unsafe', 'A file of the archive has another size than it says.');
   if (crc32(data) !== entry.crc) throw fail('zip-unsafe', 'A file of the archive does not match its checksum.');
   return data;
@@ -210,7 +257,13 @@ export function extractZip(buffer, destination, options = {}) {
       continue;
     }
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, readEntryData(buffer, entry));
+    // The file is made once: a name that is already there is not overwritten.
+    try {
+      fs.writeFileSync(target, readEntryData(buffer, entry), { flag: 'wx' });
+    } catch (error) {
+      if (error.code === 'EEXIST') throw fail('zip-unsafe', 'The archive holds two files with the same name.');
+      throw fail('zip-unsafe', 'A file of the archive could not be written.');
+    }
   }
   return entries;
 }
