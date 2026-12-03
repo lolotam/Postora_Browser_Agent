@@ -32,19 +32,27 @@ function waitForUpdate(runtime, timeoutMs) {
 }
 
 /**
- * Asks the browser whether the store has a newer version. The callback form
- * works in every version of Chrome; a promise is used when there is one.
+ * Asks the browser whether the store has a newer version.
+ *
+ * The promise form answers with `{status, details}`. The callback form of the
+ * older browsers answers with `(status, details)`, where the status is a
+ * string. Both are read the same way here, so the answer of the browser is
+ * never mistaken for something else.
  */
 export function requestUpdateCheck(runtime = globalThis.chrome?.runtime) {
   return new Promise((resolve, reject) => {
     const fn = runtime?.requestUpdateCheck;
     if (typeof fn !== 'function') { reject(new Error('no-update-check')); return; }
     let settled = false;
-    const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+    const done = (status, details) => {
+      if (settled) return;
+      settled = true;
+      resolve(typeof status === 'string' ? { status, details: details ?? null } : (status ?? {}));
+    };
     const fail = (error) => { if (!settled) { settled = true; reject(error); } };
     try {
-      const returned = fn.call(runtime, (result) => done(result));
-      if (returned && typeof returned.then === 'function') returned.then(done, fail);
+      const returned = fn.call(runtime, (status, details) => done(status, details));
+      if (returned && typeof returned.then === 'function') returned.then((result) => done(result?.status, result?.details), fail);
     } catch (error) {
       fail(error);
     }
@@ -67,7 +75,7 @@ export function createUpdateUi({
   storeBuild = false,
   onNotice = () => {},
 } = {}) {
-  const state = { info: null, stage: '', error: '', working: false };
+  const state = { info: null, shown: null, stage: '', error: '', working: false };
   const currentVersion = runtime?.getManifest?.()?.version ?? '';
 
   function applyTitle() {
@@ -89,6 +97,12 @@ export function createUpdateUi({
     elements.button.hidden = !usable;
     elements.dot.hidden = !usable;
     applyTitle();
+    // A release that is not the one the dialog shows closes the dialog: the
+    // confirmation would install a version the user never read.
+    if (state.shown && (!usable || usable.version !== state.shown.version)) {
+      state.shown = null;
+      if (elements.dialog.open) close();
+    }
   }
 
   function setStage(stage) {
@@ -115,57 +129,90 @@ export function createUpdateUi({
   }
 
   function openReleasePage() {
-    const url = state.info?.htmlUrl;
+    const url = state.shown?.htmlUrl ?? state.info?.htmlUrl;
     if (!url) return;
     if (tabs?.create) tabs.create({ url });
   }
 
-  /** The store build: the browser installs its own update, or the page opens. */
+  /**
+   * The store build: the browser installs its own update, or the page opens.
+   *
+   * The browser answers with the status of the check: `update_available`,
+   * `no_update` or `throttled`. Only the first one leads to a reload, and
+   only when the browser says the update is ready. Every other answer opens
+   the release page, so the user can get the release there.
+   */
   async function storeUpdate() {
     const wait = waitForUpdate(runtime, STORE_WAIT_MS);
     try {
       const result = await requestUpdateCheck(runtime);
       if (result?.status === 'update_available' && await wait.promise) {
         runtime?.reload?.();
-        return;
+        return { reloaded: true, opened: false };
       }
+      openReleasePage();
+      return { reloaded: false, opened: true };
     } finally {
       wait.cancel();
     }
-    openReleasePage();
   }
 
   /** The private build: the native host does the work, and reloads after it. */
   // @store-strip-start
   async function privateUpdate() {
-    await request('update-install', { version: state.info.version });
+    // The version the user read, and not the one that may have arrived while
+    // the dialog was open.
+    await request('update-install', { version: state.shown.version });
   }
   // @store-strip-end
 
   async function confirm() {
-    if (!state.info || state.working) return;
+    // The release the user read is the release that is installed. The dialog
+    // keeps its own copy of it, so a check that lands while the dialog is
+    // open cannot change what is installed.
+    const shown = state.shown;
+    if (!shown || state.working) return;
+    if (!state.info || state.info.version !== shown.version) {
+      // The release the user read is not the one that is known any more.
+      state.shown = null;
+      setError(t('update.error.changed'));
+      return;
+    }
     state.working = true;
     elements.confirm.disabled = true;
     elements.cancel.disabled = true;
     setError('');
     setStage('downloading');
     try {
-      if (storeBuild) await storeUpdate();
+      if (storeBuild) {
+        const outcome = await storeUpdate();
+        if (outcome?.opened) close();
+        return;
+      }
       // @store-strip-start
       else await privateUpdate();
       // @store-strip-end
     } catch (error) {
+      setError(errorText(error));
+    } finally {
+      // Whatever happened, the dialog is ready again: the extension reloads
+      // (and the panel goes with it), or the user may try once more.
       state.working = false;
       elements.confirm.disabled = false;
       elements.cancel.disabled = false;
       setStage('');
-      setError(errorText(error));
     }
   }
 
-  /** The dialog: what is installed, what is coming, and what it costs. */
+  /**
+   * The dialog: what is installed, what is coming, and what it costs.
+   */
   async function open() {
-    if (!state.info) return;
+    const info = state.info;
+    if (!info) return;
+    // The release the dialog shows is the one it keeps: the confirmation
+    // installs that version, and not another one that arrived meanwhile.
+    state.shown = { version: info.version, htmlUrl: info.htmlUrl };
     let busy = false;
     let updating = false;
     try {
@@ -176,8 +223,21 @@ export function createUpdateUi({
       // A worker that cannot answer is not a reason to pretend nothing runs:
       // the install itself refuses a running task.
     }
+    // The release may have changed while the worker was asked.
+    if (!state.info || state.info.version !== info.version) {
+      state.shown = null;
+      setError(t('update.error.changed'));
+      elements.current.textContent = currentVersion;
+      elements.next.textContent = info.version;
+      elements.explain.textContent = t('update.explain');
+      elements.source.textContent = t('update.source');
+      setStage('');
+      elements.confirm.disabled = true;
+      elements.dialog.showModal();
+      return;
+    }
     elements.current.textContent = currentVersion;
-    elements.next.textContent = state.info.version;
+    elements.next.textContent = info.version;
     elements.explain.textContent = t('update.explain');
     elements.source.textContent = t('update.source');
     setStage('');

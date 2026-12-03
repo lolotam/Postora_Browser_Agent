@@ -73,17 +73,14 @@ function fakeRuntime({ version = '1.0.0', check = async () => ({ status: 'no_upd
     reloaded,
     runtime: {
       getManifest: () => ({ version }),
-      requestUpdateCheck: (callback) => {
-        const result = check().then((value) => {
-          if (callback) callback(value);
+      // The promise form of Chrome: it answers with {status, details}.
+      requestUpdateCheck: () => check().then((result) => {
+        if (result?.status === 'update_available') {
           // The browser says the update is ready, the way it does.
-          if (value?.status === 'update_available') {
-            setTimeout(() => { for (const fn of [...listeners]) fn(); }, 0);
-          }
-          return value;
-        });
+          setTimeout(() => { for (const fn of [...listeners]) fn(); }, 0);
+        }
         return result;
-      },
+      }),
       onUpdateAvailable: {
         addListener: (fn) => listeners.push(fn),
         removeListener: (fn) => {
@@ -181,7 +178,12 @@ test('an update that is already running stops another one, and the dialog says w
 
 test('the private build asks the worker to install the release, and shows the progress', async () => {
   const asked = [];
-  const { elements, ui } = setup({ request: async (type, payload) => { asked.push({ type, payload }); return {}; } });
+  let release;
+  const { elements, ui } = setup({ request: async (type, payload) => {
+    asked.push({ type, payload });
+    if (type === 'update-install') return new Promise((resolve) => { release = resolve; });
+    return {};
+  } });
   ui.applyInfo({ version: '1.1.0' });
   await ui.open();
   elements.confirm.dispatch('click');
@@ -189,6 +191,9 @@ test('the private build asks the worker to install the release, and shows the pr
   assert.deepEqual(asked.filter((entry) => entry.type === 'update-install'), [{ type: 'update-install', payload: { version: '1.1.0' } }]);
   assert.equal(elements.status.hidden, false, 'the work of the host is shown');
   assert.equal(elements.confirm.disabled, true, 'the button cannot be pressed twice');
+  release({});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.confirm.disabled, false, 'the dialog is ready again');
 });
 
 test('a failure is shown with the words of its own code', async () => {
@@ -238,8 +243,17 @@ test('the cancel button closes the dialog', async () => {
 
 // ---------- the store build ----------
 
+test('the check of the browser is asked with a promise and with a callback', async () => {
+  const promised = await requestUpdateCheck({ requestUpdateCheck: () => Promise.resolve({ status: 'no_update', details: null }) });
+  assert.deepEqual(promised, { status: 'no_update', details: null });
+  // The callback of the older browsers answers with a status and a detail.
+  const called = await requestUpdateCheck({ requestUpdateCheck: (callback) => { callback('update_available', { version: '1.1.0' }); } });
+  assert.deepEqual(called, { status: 'update_available', details: { version: '1.1.0' } });
+  await assert.rejects(requestUpdateCheck({}), /no-update-check/);
+});
+
 test('the store build asks the browser for an update, and reloads when there is one', async () => {
-  const runtime = fakeRuntime({ check: async () => ({ status: 'update_available' }) });
+  const runtime = fakeRuntime({ check: async () => ({ status: 'update_available', details: { version: '1.1.0' } }) });
   const { elements, ui } = setup({ runtime, storeBuild: true });
   ui.applyInfo({ version: '1.1.0' });
   await ui.open();
@@ -250,7 +264,7 @@ test('the store build asks the browser for an update, and reloads when there is 
 
 test('the store build opens the release page when the browser has no update', async () => {
   const opened = [];
-  const runtime = fakeRuntime({ check: async () => ({ status: 'no_update' }) });
+  const runtime = fakeRuntime({ check: async () => ({ status: 'no_update', details: null }) });
   const { elements, ui } = setup({ runtime, storeBuild: true, tabs: { create: (options) => opened.push(options) } });
   ui.applyInfo({ version: '1.1.0', htmlUrl: 'https://github.com/lolotam/Postora_Browser_Agent/releases/tag/v1.1.0' });
   await ui.open();
@@ -260,12 +274,64 @@ test('the store build opens the release page when the browser has no update', as
   assert.deepEqual(runtime.reloaded, [], 'nothing was reloaded');
 });
 
-test('the check of the browser is asked with a promise and with a callback', async () => {
-  const promised = await requestUpdateCheck({ requestUpdateCheck: () => Promise.resolve({ status: 'no_update' }) });
-  assert.equal(promised.status, 'no_update');
-  const called = await requestUpdateCheck({ requestUpdateCheck: (callback) => { callback({ status: 'update_available' }); } });
-  assert.equal(called.status, 'update_available');
-  await assert.rejects(requestUpdateCheck({}), /no-update-check/);
+test('the store build opens the release page when the browser throttles the check', async () => {
+  const opened = [];
+  const runtime = fakeRuntime({ check: async () => ({ status: 'throttled', details: null }) });
+  const { elements, ui } = setup({ runtime, storeBuild: true, tabs: { create: (options) => opened.push(options) } });
+  ui.applyInfo({ version: '1.1.0', htmlUrl: 'https://github.com/lolotam/Postora_Browser_Agent/releases/tag/v1.1.0' });
+  await ui.open();
+  elements.confirm.dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(opened.length, 1, 'the release page is opened');
+});
+
+test('the dialog is ready again after the store build opened the release page', async () => {
+  const runtime = fakeRuntime({ check: async () => ({ status: 'no_update', details: null }) });
+  const { elements, ui } = setup({ runtime, storeBuild: true, tabs: { create: () => {} } });
+  ui.applyInfo({ version: '1.1.0' });
+  await ui.open();
+  elements.confirm.dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(elements.confirm.disabled, false, 'the button is not stuck');
+  assert.equal(elements.cancel.disabled, false, 'the cancel button is not stuck');
+  assert.equal(elements.status.hidden, true, 'the progress is gone');
+  assert.equal(elements.dialog.closeCount, 1, 'the dialog is closed: the release page is open');
+  // And the dialog may be opened again.
+  await ui.open();
+  assert.equal(elements.dialog.showModalCount, 2);
+});
+
+test('the confirmation installs the version the user read, and not one that arrived later', async () => {
+  const asked = [];
+  const { elements, ui } = setup({ request: async (type, payload) => { asked.push({ type, payload }); return {}; } });
+  ui.applyInfo({ version: '1.1.0' });
+  await ui.open();
+  // A check lands while the dialog is open and names another release.
+  ui.applyInfo({ version: '1.2.0' });
+  assert.equal(elements.dialog.closeCount, 1, 'the dialog of the old release is closed');
+  elements.confirm.dispatch('click');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(asked.filter((entry) => entry.type === 'update-install'), [], 'nothing is installed');
+});
+
+test('a release that changes while the dialog opens is refused, and the dialog says so', async () => {
+  const asked = [];
+  let uiRef = null;
+  const { elements, ui } = setup({
+    request: async (type, payload) => {
+      asked.push({ type, payload });
+      // The release changes while the worker is asked.
+      if (type === 'update-state') uiRef.applyInfo({ version: '1.2.0' });
+      return {};
+    },
+  });
+  uiRef = ui;
+  ui.applyInfo({ version: '1.1.0' });
+  await ui.open();
+  assert.equal(elements.error.textContent, translate('update.error.changed'));
+  elements.confirm.dispatch('click');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(asked.filter((entry) => entry.type === 'update-install'), [], 'nothing is installed');
 });
 
 // ---------- the words ----------
@@ -275,7 +341,7 @@ test('every word of the update exists in both languages', () => {
     'update.available', 'update.availableShort', 'update.title', 'update.current', 'update.newVersion',
     'update.explain', 'update.source', 'update.confirm', 'update.busy', 'update.done',
     'update.stage.downloading', 'update.stage.verifying', 'update.stage.installing',
-    'update.error.unknown', 'update.error.version-invalid', 'update.error.version-not-newer', 'update.error.busy',
+    'update.error.unknown', 'update.error.changed', 'update.error.version-invalid', 'update.error.version-not-newer', 'update.error.busy',
     'update.error.update-busy', 'update.error.host-missing', 'update.error.host-too-old', 'update.error.download-failed',
     'update.error.digest-missing', 'update.error.digest-mismatch', 'update.error.zip-unsafe',
     'update.error.zip-too-many', 'update.error.zip-too-large', 'update.error.zip-bomb',
