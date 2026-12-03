@@ -268,9 +268,13 @@ safe way is to extract the zip of the version that was running (the release
 page of that version has it) over the extension folder, so every file of that
 version is back, then run `node native/install.mjs` from it (with the same
 `POSTORA_ALLOWED_ROOTS` you used the first time, if you set one) and reload the
-extension. If the backup folder looks complete (it holds `manifest.json`,
-`src` and `native`), you may copy it over the extension folder instead, and
-copy the host files back into `%LOCALAPPDATA%\Postora\native`. A backup of an
+extension. The update moves **every** top-level entry of the extension folder
+into the backup, including files you added yourself that are not in the
+release zip: take those from the backup folder by hand. A file or folder that
+is in the backup is not proof that it is complete (a move across drives copies
+first and deletes after), so keep the backup folder until the extension works.
+Copying the whole backup back is the last resort, and the host files are then
+copied back into `%LOCALAPPDATA%\Postora\native` by hand. A backup of an
 interrupted update is not deleted by the next update; it goes after an update
 that worked. This is documented and not
 automated on purpose: a recovery step that runs by itself is another place

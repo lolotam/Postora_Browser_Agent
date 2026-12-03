@@ -57,6 +57,10 @@ function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtim
     port.onMessage.addListener((reply) => {
       if (reply?.type === 'progress') {
         if (UPDATE_STAGES.includes(reply.stage)) onProgress?.(reply.stage);
+        // From the moment the host puts the files in place the request is not
+        // given up on a timer: ending it then would open the gate of the tasks
+        // in the middle of the swap. The host ending the connection still ends it.
+        if (reply.stage === 'installing') clearTimeout(deadline);
         return;
       }
       if (reply?.type === 'update-installed') {

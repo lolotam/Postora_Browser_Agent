@@ -129,3 +129,19 @@ test('a host that never answers ends the request after the deadline', async (t) 
   await assert.rejects(promise, (error) => error.code === 'install-failed');
   assert.deepEqual(host.reloaded, [], 'nothing was reloaded');
 });
+
+test('once the host puts the files in place the request is not given up on a timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const host = fakeRuntime([]);
+  const promise = installUpdate('1.1.0', { runtime: host.runtime, storage: { set: async () => {} } });
+  await Promise.resolve();
+  host.reply({ type: 'progress', stage: 'installing' });
+  t.mock.timers.tick(UPDATE_DEADLINE_MS * 3);
+  let settled = false;
+  promise.then(() => { settled = true; }, () => { settled = true; });
+  await Promise.resolve();
+  assert.equal(settled, false, 'the request is still waiting for the host');
+  host.reply({ type: 'update-installed', version: '1.1.0' });
+  await promise;
+  assert.deepEqual(host.reloaded, [true]);
+});
