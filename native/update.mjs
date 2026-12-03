@@ -615,6 +615,21 @@ export function hostFilesToReplace({ sourceNative, sourceRoot }) {
   return [...new Set(files)];
 }
 
+/** Puts the files of the host of the new version in place. */
+function defaultCopyHost({ sourceNative, sourceRoot, nativeDirectory }) {
+  copyHostModules(sourceNative, nativeDirectory);
+  copyRuntimeFiles(sourceRoot, nativeDirectory);
+}
+
+/** Writes the config of the host, with the folder of the extension in it. */
+function defaultWriteConfig({ nativeDirectory, config, extensionRoot }) {
+  writeHostConfig(nativeDirectory, {
+    origin: config.origin,
+    allowedRoots: config.allowedRoots,
+    extensionRoot,
+  });
+}
+
 /**
  * Installs a release over the extension that is running.
  *
@@ -633,6 +648,10 @@ export async function installUpdate({
   onProgress = () => {},
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
+  // The two steps that put the host of the new version in place. They are
+  // parameters so that a test can make one of them fail on every computer.
+  copyHost = defaultCopyHost,
+  writeConfig = defaultWriteConfig,
 } = {}) {
   const normalized = normalizeVersion(version);
   if (!normalized) throw fail('version-invalid', 'That is not a version number.');
@@ -682,13 +701,8 @@ export async function installUpdate({
       moved = swapExtension({ target, staging, backup });
       hostFiles = hostFilesToReplace({ sourceNative: path.join(staging, 'native'), sourceRoot: staging });
       backupHostFiles({ nativeDirectory, backupDirectory: hostBackup, files: hostFiles });
-      copyHostModules(path.join(staging, 'native'), nativeDirectory);
-      copyRuntimeFiles(staging, nativeDirectory);
-      writeHostConfig(nativeDirectory, {
-        origin: config.origin,
-        allowedRoots: config.allowedRoots,
-        extensionRoot: target,
-      });
+      copyHost({ sourceNative: path.join(staging, 'native'), sourceRoot: staging, nativeDirectory });
+      writeConfig({ nativeDirectory, config, extensionRoot: target });
     } catch (error) {
       // The extension and the host both go back to what they were.
       restore(target, backup, moved, { clearTarget: true });

@@ -856,9 +856,6 @@ test('a failure while the host is replaced puts the old extension and the old ho
     fs.mkdirSync(nativeDirectory, { recursive: true });
     fs.writeFileSync(path.join(nativeDirectory, 'host.mjs'), '// the old host');
     fs.writeFileSync(path.join(nativeDirectory, 'config.json'), JSON.stringify({ origin: 'chrome-extension://a/' }));
-    // The config of the host cannot be written: Windows does not replace a
-    // read-only file.
-    fs.chmodSync(path.join(nativeDirectory, 'config.json'), 0o444);
 
     const archive = buildZip([
       { name: 'manifest.json', data: JSON.stringify({ ...MANIFEST, version: '1.1.0' }) },
@@ -871,16 +868,19 @@ test('a failure while the host is replaced puts the old extension and the old ho
       answer({ status: 200, body: Buffer.from(JSON.stringify({ assets: [{ name: assetName('1.1.0'), digest: `sha256:${digest}` }] })) }),
     ]);
 
+    // The config of the host cannot be written. The failure is made here and
+    // not with the rights of a file: it is the same on every computer.
     await assert.rejects(installUpdate({
       version: '1.1.0',
       config: { origin: 'chrome-extension://a/', extensionRoot: target },
       nativeDirectory,
       fetchImpl: impl,
+      writeConfig: () => { throw new Error('the config cannot be written'); },
     }), (error) => error.code === 'install-failed');
 
     assert.equal(fs.readFileSync(path.join(target, 'manifest.json'), 'utf8'), JSON.stringify(MANIFEST), 'the old extension is back');
     assert.equal(fs.readFileSync(path.join(nativeDirectory, 'host.mjs'), 'utf8'), '// the old host', 'the old host is back');
-    fs.chmodSync(path.join(nativeDirectory, 'config.json'), 0o644);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(nativeDirectory, 'config.json'), 'utf8')).origin, 'chrome-extension://a/', 'the old config is back');
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
