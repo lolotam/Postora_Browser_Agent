@@ -235,10 +235,16 @@ the release, and the host does everything:
    `%LOCALAPPDATA%\Postora\update\backup-<old version>`, the new ones are
    copied in, and the host of the new version replaces the old one. If
    anything fails, the files that were moved aside are put back and the
-   update fails. Only the last backup is kept.
+   update fails. Only the last backup is kept. A journal of the swap is
+   written before the first file moves, so an update that a host died in the
+   middle of is put back when the host starts again.
 9. **One update at a time.** A lock file keeps two updates from writing the
-   same folder at once. A lock left behind by a host that died is taken over
+   same folder at once. The lock holds a token, so only the host that took it
+   may give it back. A lock left behind by a host that died is taken over
    after ten minutes.
+10. **No task runs during the update.** The worker refuses every task while
+    the extension updates itself: the reload would end a task in the middle
+    of it.
 
 After that the extension reloads. The account, the settings and the sessions
 live in the storage of the extension, and that storage survives a reload; the
@@ -252,11 +258,42 @@ against a corrupted download, a truncated file and a download that was
 changed on the way. It does **not** protect against an account of the
 repository that was taken over, or against someone who can change the
 release itself: in that case the release and its checksum change together.
-Only the owner of the repository can publish a release, and the extension
-only ever installs a release of this repository.
+The SHA-256 of a release is **not an independent signature**: it says that the
+file is the file the release published, and it says nothing about who
+published it.
+
+**The trust boundary is bigger than the owner of the repository.** The
+release is not published by hand: the workflow of the repository
+(`.github/workflows/ci.yml`) builds the packages on every push to `main` and
+publishes them as a release with a token that may write the contents of the
+repository (`contents: write`). The workflow, the token and the account that
+owns the repository are therefore inside the same trust boundary as the
+release itself. Anyone who can push to `main`, or who can use that token, can
+publish a release that the extension will install.
+
+The extension only ever installs a release of this repository, and the host
+checks the archive and the files it holds before it replaces anything. That
+narrows what a hostile release can do; it does not make the release
+trustworthy.
 
 The update runs with the rights of your Windows user, like the installer. It
 writes only in the extension folder and in `%LOCALAPPDATA%\Postora`.
+
+### Planned: a signature that is independent of the release
+
+The follow-up is a signature that does not come with the release: an
+**ED25519 detached signature of the zip**, made **offline by the owner** on a
+machine that holds the private key, and verified by the host against a
+**public key that is pinned in the installed host** (written by the
+installer, not read from the network). The host would then refuse a release
+whose signature does not match, even when the release and its checksum were
+changed together.
+
+This is **not implemented in this change**. The workflow that publishes the
+releases would need an owner approval step, and the private key would have to
+live outside the repository and outside the CI. Until that exists, the
+checksum of a release is a check against corruption, not a proof of who
+published it.
 
 ### The store build
 
