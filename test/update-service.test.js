@@ -182,6 +182,59 @@ test('a release that is not newer removes the button again', async () => {
   assert.equal(storage.records[UPDATE_INFO_KEY], null, 'there is no update to show');
 });
 
+test('a cached release that is already installed is dropped, and its ETag with it', async () => {
+  // The release of 1.1.0 was installed: the cache still holds it.
+  const storage = fakeStorage({
+    [UPDATE_INFO_KEY]: { version: '1.1.0', htmlUrl: 'x', publishedAt: null, checkedAt: 1 },
+    [UPDATE_ETAG_KEY]: 'W/"abc"',
+    [UPDATE_CHECKED_KEY]: 1000,
+  });
+  const service = createUpdateService({
+    storage,
+    runtime: { getManifest: () => ({ version: '1.1.0' }) },
+    fetchImpl: async () => { throw new Error('the network is down'); },
+    now: () => 2000,
+  });
+
+  // The read of the state drops it.
+  assert.equal(await service.info(), null, 'the installed version is not offered again');
+  assert.equal(storage.records[UPDATE_INFO_KEY], null);
+  assert.equal(storage.records[UPDATE_ETAG_KEY], undefined, 'the ETag of a dropped release goes with it');
+
+  // And the throttled check drops it too.
+  const second = fakeStorage({
+    [UPDATE_INFO_KEY]: { version: '1.1.0' },
+    [UPDATE_ETAG_KEY]: 'W/"abc"',
+    [UPDATE_CHECKED_KEY]: 1000,
+  });
+  const throttled = createUpdateService({
+    storage: second,
+    runtime: { getManifest: () => ({ version: '1.1.0' }) },
+    fetchImpl: async () => { throw new Error('the network is down'); },
+    now: () => 1500,
+  });
+  const answer = await throttled.check();
+  assert.equal(answer.updateInfo, null);
+  assert.equal(second.records[UPDATE_INFO_KEY], null);
+  assert.equal(second.records[UPDATE_ETAG_KEY], undefined);
+});
+
+test('a release that is still newer is kept when the answer of GitHub is 304', async () => {
+  const storage = fakeStorage({
+    [UPDATE_INFO_KEY]: { version: '1.1.0', htmlUrl: 'x', publishedAt: null, checkedAt: 1 },
+    [UPDATE_ETAG_KEY]: 'W/"abc"',
+  });
+  const service = createUpdateService({
+    storage,
+    runtime: { getManifest: () => ({ version: '1.0.0' }) },
+    fetchImpl: async () => answer({ status: 304, headers: { etag: 'W/"abc"' } }),
+    now: () => 2000,
+  });
+  const result = await service.check({ force: true });
+  assert.equal(result.updateInfo.version, '1.1.0', 'the release that waits is still there');
+  assert.equal(storage.records[UPDATE_ETAG_KEY], 'W/"abc"');
+});
+
 test('the alarm of the worker is every six hours', () => {
   assert.equal(UPDATE_ALARM_MINUTES, 360);
   assert.equal(UPDATE_INTERVAL_MS, 30 * 60 * 1000);

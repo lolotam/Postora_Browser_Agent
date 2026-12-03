@@ -8,7 +8,7 @@
 // A network that fails changes nothing: the answer that is already known stays
 // known, and the panel is not told about a failure it cannot do anything with.
 
-import { fetchLatestRelease, readReleaseInfo } from '../lib/update-check.js';
+import { fetchLatestRelease, isNewerVersion, readReleaseInfo } from '../lib/update-check.js';
 
 export const UPDATE_INFO_KEY = 'updateInfo';
 export const UPDATE_ETAG_KEY = 'updateEtag';
@@ -59,15 +59,33 @@ export function createUpdateService({
   }
 
   /**
+   * The release that is known, when it is still worth installing.
+   *
+   * A release that is not newer than the running extension is the version
+   * that is already installed: it is dropped, so the panel never offers it
+   * again and the answer of GitHub is asked for fresh.
+   */
+  function usable(info, version) {
+    if (!info || typeof info.version !== 'string') return null;
+    return isNewerVersion(info.version, version) ? info : null;
+  }
+
+  /**
    * Asks GitHub, unless the last check is recent enough. The answer is
    * written to the storage and handed to the panels.
    */
   async function check({ force = false } = {}) {
     const clock = now();
     const state = await read([UPDATE_CHECKED_KEY, UPDATE_ETAG_KEY, UPDATE_INFO_KEY]);
-    const known = state[UPDATE_INFO_KEY] ?? null;
+    const stored = state[UPDATE_INFO_KEY] ?? null;
+    const running = currentVersion();
+    const known = usable(stored, running);
+    // The cached release is the installed one: it goes, and the answer of
+    // GitHub is asked for again.
+    const stale = Boolean(stored) && !known;
     const checkedAt = Number(state[UPDATE_CHECKED_KEY] ?? 0);
     if (!force && checkedAt && clock - checkedAt < UPDATE_INTERVAL_MS) {
+      if (stale) await write(null, state[UPDATE_ETAG_KEY] ?? null, clock);
       return { updateInfo: known, checked: false };
     }
     // One check at a time: a second one would ask GitHub twice for the same
@@ -75,12 +93,12 @@ export function createUpdateService({
     if (inFlight) return inFlight;
     inFlight = (async () => {
       let info = known;
-      let etag = state[UPDATE_ETAG_KEY] ?? null;
+      let etag = stale ? null : (state[UPDATE_ETAG_KEY] ?? null);
       try {
         const answer = await fetchLatestRelease({ fetchImpl, etag });
         etag = answer.etag ?? etag;
         if (!answer.notModified) {
-          info = readReleaseInfo(answer.payload, { currentVersion: currentVersion(), now: clock });
+          info = readReleaseInfo(answer.payload, { currentVersion: running, now: clock });
         }
       } catch {
         // The network failed: the answer that is known stays known.
@@ -96,14 +114,20 @@ export function createUpdateService({
   async function write(info, etag, checkedAt) {
     if (!storage?.set) return;
     const changes = { [UPDATE_CHECKED_KEY]: checkedAt, [UPDATE_INFO_KEY]: info ?? null };
-    if (etag) changes[UPDATE_ETAG_KEY] = etag;
+    if (info && etag) changes[UPDATE_ETAG_KEY] = etag;
     await storage.set(changes);
+    // A release that is dropped takes its ETag with it: the next check asks
+    // GitHub for the answer itself.
+    if (!info && etag) await storage.remove?.(UPDATE_ETAG_KEY);
   }
 
   /** What the panels show: the release that is waiting, if there is one. */
   async function info() {
-    const state = await read([UPDATE_INFO_KEY]);
-    return state[UPDATE_INFO_KEY] ?? null;
+    const state = await read([UPDATE_INFO_KEY, UPDATE_ETAG_KEY]);
+    const stored = state[UPDATE_INFO_KEY] ?? null;
+    const known = usable(stored, currentVersion());
+    if (stored && !known) await write(null, state[UPDATE_ETAG_KEY] ?? null, Number(state[UPDATE_CHECKED_KEY] ?? 0));
+    return known;
   }
 
   return { check, info };

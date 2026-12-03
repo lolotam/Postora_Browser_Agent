@@ -8,6 +8,8 @@
 // The store build never downloads code here: it asks the browser whether the
 // store has a newer version, and opens the release page when it does not.
 
+import { isNewerVersion } from '../lib/update-check.js';
+
 export const UPDATE_STAGES = ['downloading', 'verifying', 'installing'];
 // How long the browser may take to have a store update ready.
 const STORE_WAIT_MS = 30000;
@@ -75,11 +77,17 @@ export function createUpdateUi({
     elements.button.setAttribute?.('aria-label', label);
   }
 
-  /** The button is there only while a newer release waits. */
+  /**
+   * The button is there only while a newer release waits.
+   *
+   * A release that is not newer than the running extension is the version
+   * that is already installed: it is not shown, whatever the worker cached.
+   */
   function applyInfo(info) {
-    state.info = info && typeof info.version === 'string' ? info : null;
-    elements.button.hidden = !state.info;
-    elements.dot.hidden = !state.info;
+    const usable = info && typeof info.version === 'string' && isNewerVersion(info.version, currentVersion) ? info : null;
+    state.info = usable;
+    elements.button.hidden = !usable;
+    elements.dot.hidden = !usable;
     applyTitle();
   }
 

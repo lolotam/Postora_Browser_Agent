@@ -137,6 +137,16 @@ test('a release the panel cannot read is not shown', () => {
   assert.equal(elements.button.hidden, true);
 });
 
+test('a release that is already installed is never shown', () => {
+  const { elements, ui } = setup();
+  ui.applyInfo({ version: '1.0.0' });
+  assert.equal(elements.button.hidden, true, 'the running version is not an update');
+  ui.applyInfo({ version: '0.9.0' });
+  assert.equal(elements.button.hidden, true, 'an older version is not an update');
+  ui.applyInfo({ version: '1.1.0' });
+  assert.equal(elements.button.hidden, false, 'a newer version is');
+});
+
 // ---------- the dialog ----------
 
 test('the dialog says what is installed, what is coming, where it comes from, and what it costs', async () => {
