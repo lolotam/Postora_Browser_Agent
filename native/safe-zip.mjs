@@ -68,7 +68,6 @@ function safeName(name) {
   if (!name) throw fail('zip-unsafe', 'A file of the archive has no name.');
   if (name.includes('\\')) throw fail('zip-unsafe', 'A file of the archive has a backslash in its name.');
   if (name.includes(':')) throw fail('zip-unsafe', 'A file of the archive has a colon in its name.');
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f]/.test(name)) throw fail('zip-unsafe', 'A file of the archive has a control character in its name.');
   const directory = name.endsWith('/');
   const relative = directory ? name.slice(0, -1) : name;
