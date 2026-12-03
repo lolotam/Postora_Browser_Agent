@@ -33,6 +33,24 @@ test('native messaging stays private and the store build has no native command t
   assert.doesNotMatch(runner, /project-set|async setProject|nativeRequest/);
 });
 
+test('the store build has no update install code and no native messaging', async () => {
+  const { packageEntries } = await import('../scripts/package.mjs');
+  const entries = packageEntries();
+  const worker = entries.find((entry) => entry.name === 'src/background/service-worker.js').data.toString();
+  const install = entries.find((entry) => entry.name === 'src/background/update-install.js').data.toString();
+  const panel = entries.find((entry) => entry.name === 'src/sidepanel/update-ui.js').data.toString();
+  const manifest = entries.find((entry) => entry.name === 'manifest.json').data.toString();
+  // The private build installs the release through the native host. The store
+  // build never downloads code, so none of that code is in it.
+  assert.equal(install.trim(), '', 'the file of the private build is empty in the store build');
+  assert.doesNotMatch(worker, /update-install|installUpdate/);
+  assert.doesNotMatch(panel, /update-install|connectNative/);
+  assert.doesNotMatch(manifest, /nativeMessaging/);
+  // The release check itself is in both builds: the button comes from it.
+  const check = entries.find((entry) => entry.name === 'src/lib/update-check.js').data.toString();
+  assert.match(check, /releases\/latest/);
+});
+
 test('every locale description fits the store limit', () => {
   assert.deepEqual(overlongDescriptions(), []);
 });

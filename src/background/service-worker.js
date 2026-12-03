@@ -49,6 +49,9 @@ import { createUpdateService, UPDATE_ALARM_MINUTES, UPDATE_ALARM_NAME } from './
 // @store-strip-start
 import { nativeRequest, runNativeCommand } from '../native/client.js';
 // @store-strip-end
+// @store-strip-start
+import { installUpdate } from './update-install.js';
+// @store-strip-end
 
 const GROUP_COLORS = ['cyan', 'blue', 'green', 'yellow', 'purple', 'pink', 'orange', 'red'];
 const runners = new Map(); // sessionId → SessionRunner
@@ -612,6 +615,29 @@ async function handleRequest(msg, sender) {
         agentRunning: [...runners.values()].some((runner) => runner.running),
         updating: updateInProgress,
       };
+    // @store-strip-start
+    case 'update-install': {
+      // The update is started by the user, in the panel of this extension, and
+      // by nobody else: the agent has no way to send this.
+      if (!isSidePanelSender(sender)) throw new Error('Installing an update requires the extension panel.');
+      if (updateInProgress) {
+        const busy = new Error('An update is already running.');
+        busy.code = 'busy';
+        throw busy;
+      }
+      updateInProgress = true;
+      try {
+        // The download of a release takes longer than the worker may be idle:
+        // it is kept awake until the host answers.
+        return await withKeepAlive(() => installUpdate(msg.version, {
+          isBusy: () => [...runners.values()].some((runner) => runner.running),
+          onProgress: (stage) => postToPanels({ type: 'update-progress', stage }),
+        }));
+      } finally {
+        updateInProgress = false;
+      }
+    }
+    // @store-strip-end
     default:
       throw new Error(`Unknown request ${msg.type}`);
   }

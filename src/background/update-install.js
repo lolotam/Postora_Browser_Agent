@@ -1,0 +1,116 @@
+// @store-strip-start
+// The private build installs an update through the native host.
+//
+// The host does the work: it downloads the release from GitHub, checks its
+// hash, unpacks it safely, and puts it in place of the running extension. The
+// extension only says which version it wants and shows what the host says.
+//
+// None of this is in the store build. The store build never downloads code:
+// its update button asks the browser whether the store has a newer version,
+// and opens the release page otherwise.
+
+import { HOST_NAME } from '../native/client.js';
+import { isNewerVersion, parseSemver } from '../lib/update-check.js';
+
+export const LAST_UPDATE_KEY = 'lastUpdate';
+
+// The stages the host reports while it works.
+export const UPDATE_STAGES = ['downloading', 'verifying', 'installing'];
+
+/**
+ * One native request, with the progress of the host on the way.
+ *
+ * A reply without a code comes from a host that was installed before this
+ * feature: it does not know the request and answers with the error of its own
+ * command check. The panel says so instead of showing a failure nobody can
+ * act on.
+ */
+function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtime }) {
+  return new Promise((resolve, reject) => {
+    let port;
+    try {
+      port = runtime.connectNative(HOST_NAME);
+    } catch (error) {
+      const failure = new Error('The native host could not be reached.');
+      failure.code = 'host-missing';
+      reject(failure);
+      return;
+    }
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      try { port.disconnect(); } catch { /* Already disconnected. */ }
+      if (error) reject(error);
+      else resolve(value);
+    };
+    port.onMessage.addListener((reply) => {
+      if (reply?.type === 'progress') {
+        if (UPDATE_STAGES.includes(reply.stage)) onProgress?.(reply.stage);
+        return;
+      }
+      if (reply?.type === 'update-installed') {
+        finish(null, { version: reply.version });
+        return;
+      }
+      if (reply?.error) {
+        const failure = new Error(reply.error);
+        failure.code = typeof reply.code === 'string' && reply.code ? reply.code : 'host-too-old';
+        finish(failure);
+        return;
+      }
+      finish(new Error('The native host sent an answer the extension does not know.'));
+    });
+    port.onDisconnect.addListener(() => {
+      const failure = new Error('The native host closed the connection.');
+      failure.code = 'host-missing';
+      finish(failure);
+    });
+    try {
+      port.postMessage({ type: 'update-install', version });
+    } catch (error) {
+      const failure = new Error('The update request could not be sent.');
+      failure.code = 'host-missing';
+      finish(failure);
+    }
+  });
+}
+
+/**
+ * Installs a release, and reloads the extension when it is in place.
+ *
+ * The version has to be a strict version and a newer one than the running
+ * extension. A task that works right now is not interrupted: the update is
+ * refused, and the panel says why.
+ */
+export async function installUpdate(version, {
+  runtime = globalThis.chrome?.runtime,
+  storage = globalThis.chrome?.storage?.local,
+  isBusy = () => false,
+  onProgress = () => {},
+  onInstalled = () => {},
+} = {}) {
+  const parsed = parseSemver(version);
+  if (!parsed) {
+    const failure = new Error('That is not a version number.');
+    failure.code = 'version-invalid';
+    throw failure;
+  }
+  const current = runtime?.getManifest?.()?.version ?? '0.0.0';
+  if (!isNewerVersion(version, current)) {
+    const failure = new Error('That version is not newer than the running one.');
+    failure.code = 'version-not-newer';
+    throw failure;
+  }
+  if (isBusy()) {
+    const failure = new Error('A task is running.');
+    failure.code = 'busy';
+    throw failure;
+  }
+  const result = await nativeUpdate({ version, onProgress, runtime });
+  await storage?.set?.({ [LAST_UPDATE_KEY]: { from: current, to: result.version, at: Date.now() } });
+  onInstalled(result);
+  runtime?.reload?.();
+  return result;
+}
+// @store-strip-end
