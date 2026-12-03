@@ -107,7 +107,13 @@ export async function addConnector(draft) {
   return serial(async () => {
     const record = await readRaw();
     const item = buildItem(draft, record);
-    record.items = [...record.items, item];
+    // The email of the account is written with the connector itself, so a
+    // connector never exists for a moment without the one the user typed.
+    const accountEmail = typeof draft?.accountEmail === 'string'
+      ? draft.accountEmail.replace(/[\r\n\u0000\u0008]/g, ' ').trim().slice(0, 160)
+      : undefined;
+    const raw = accountEmail !== undefined && accountEmail !== '' ? { ...item, accountEmail } : item;
+    record.items = [...record.items, raw];
     const saved = await writeRaw(record);
     return { revision: saved.revision, item };
   });
@@ -251,6 +257,9 @@ async function updateItem(id, patch, revision, guard) {
       || shown.auth.type !== after.auth.type);
   if (destinationChanged) {
     next.pinned = {};
+    // The modes of the tools belonged to the tools of the old destination:
+    // a tool of the new one is not the tool the user chose a mode for.
+    delete next.toolModes;
     // New credentials in the same change are the user's own and stay; only
     // the old ones are blanked.
   }

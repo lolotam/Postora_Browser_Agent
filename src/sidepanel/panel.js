@@ -1351,9 +1351,39 @@ function renderPending() {
   }));
 }
 
+/**
+ * One option of a question answers it the way the composer does, without
+ * touching what the user wrote or the files they attached.
+ */
+function answerWithOption(option, questionId) {
+  if (!ui.question || ui.questionId !== questionId || ui.answering === questionId) return;
+  ui.answering = questionId;
+  disableAskOptionButtons();
+  // The connectors the user attached to this chat travel with the answer, as
+  // they do with a task.
+  const attached = connectorsMenu.attachedIds();
+  const payload = {
+    type: 'answer',
+    text: option,
+    display: option,
+    images: [],
+    ...(attached.length ? { attachedConnectors: attached } : {}),
+  };
+  send(payload).then(() => {
+    clearAnsweredQuestion(questionId);
+    releaseAnswer(questionId);
+  }, () => {
+    // The answer did not go out: the question stays, and it may be answered
+    // again from the composer.
+    releaseAnswer(questionId);
+  });
+}
+
 function setQuestion(question, options = []) {
+  disableAskOptionButtons();
   ui.question = question;
   ui.questionId += 1;
+  const questionId = ui.questionId;
   const node = add('msg ask', question);
   const list = Array.isArray(options)
     ? options.map((one) => String(one ?? '').trim()).filter(Boolean)
@@ -1366,19 +1396,7 @@ function setQuestion(question, options = []) {
       btn.type = 'button';
       btn.className = 'ghost sm ask-option-btn';
       btn.textContent = option;
-      btn.addEventListener('click', () => {
-        if (!ui.question) return;
-        for (const child of box.children) child.disabled = true;
-        void submitComposer(option).then((ok) => {
-          if (!ok && ui.question) {
-            for (const child of box.children) child.disabled = false;
-          }
-        }, () => {
-          if (ui.question) {
-            for (const child of box.children) child.disabled = false;
-          }
-        });
-      });
+      btn.addEventListener('click', () => { answerWithOption(option, questionId); });
       box.append(btn);
     }
     node.append(box);
@@ -1406,6 +1424,14 @@ function showPendingQuestion(question) {
 }
 
 /**
+ * Every option of a question is spent once the question is answered or a new
+ * one is asked: no button of an old question may answer a new one.
+ */
+function disableAskOptionButtons() {
+  for (const button of $('messages').querySelectorAll('.ask-option-btn')) button.disabled = true;
+}
+
+/**
  * The question that was answered is gone: the card is hidden, the panel waits
  * for the task again and the send button stays available for steering or
  * follow-up. A question that arrived while the answer was on its way is a
@@ -1414,6 +1440,7 @@ function showPendingQuestion(question) {
 function clearAnsweredQuestion(questionId) {
   if (ui.questionId !== questionId) return false;
   ui.question = null;
+  disableAskOptionButtons();
   showPendingQuestion(null);
   $('hint').textContent = t('status.running');
   $('sendBtn').hidden = false;

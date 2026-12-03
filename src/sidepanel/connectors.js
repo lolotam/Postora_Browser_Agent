@@ -275,6 +275,12 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   let confirmPort = null;
   // The button the question was asked from, so the focus goes back to it.
   let confirmOpener = null;
+  // One save of the choices of the tools at a time, and whether another one
+  // waits for it.
+  let savingChoices = false;
+  let saveChoicesQueued = false;
+  // The timer that puts the label of the copy button back.
+  let copyUrlTimer = null;
 
   /** The "saved" line of every key field, so the key is never shown again. */
   const savedLines = new Map();
@@ -376,14 +382,21 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** Takes what the worker answered: the revision and the list. */
   function take(answer, { keepReview = false } = {}) {
+    // An answer that was made for an older list than the one the page holds
+    // says nothing about it any more: the page keeps what it has.
+    if (Number.isSafeInteger(answer?.revision) && answer.revision < state.revision) return;
     if (Number.isSafeInteger(answer?.revision)) state.revision = answer.revision;
     if (Array.isArray(answer?.connectors)) state.connectors = answer.connectors;
     const found = answer?.connector ?? null;
     // A review that is open is the one the user is looking at: an answer that
     // comes in meanwhile does not replace it.
     if (found && found.id && !(keepReview && reviewing)) {
+      // Choices the user made for the list that is on the screen stay on top
+      // of what the worker says now; the choices of another connector go.
+      const sameList = state.review?.id === found.id;
+      const made = state.choices;
       state.review = { id: found.id, reviewId: answer.reviewId ?? found.reviewId ?? '', tools: found.tools ?? [] };
-      state.choices = choicesOf(found.tools ?? []);
+      state.choices = sameList ? { ...choicesOf(found.tools ?? []), ...made } : choicesOf(found.tools ?? []);
     }
   }
 
@@ -428,6 +441,31 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   /** True when a connector is active and belongs in the green Connected tab. */
   function isConnectedConnector(connector) {
     return connector?.enabled === true;
+  }
+
+  /**
+   * True when a connector is switched on, signed in and answering with a list
+   * the user approved. A connector that is only switched on is not connected.
+   */
+  function isReadyConnected(connector) {
+    return connector?.enabled === true
+      && connector?.status !== 'error'
+      && connector?.auth?.needsSignIn !== true
+      && connector?.auth?.signedOut !== true
+      && (connector?.approved === true || connector?.status === 'ready');
+  }
+
+  /**
+   * True when a connector is an account of a catalog entry.
+   *
+   * The worker says which entry a connector is, so an address that carries a
+   * query — another resource of the same server — is never taken for the entry
+   * of the catalog.
+   */
+  function matchesPreset(connector, preset, target) {
+    if (connector?.kind === 'local' || connector?.addressSecret === true) return false;
+    if (typeof connector?.presetId === 'string') return connector.presetId === preset.id;
+    return canonicalPresetUrl(connector?.address) === target;
   }
 
   /** Draws the Business Manager Connected and Unconnected 3-column grids. */
@@ -578,8 +616,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   /** One cloud service card in the Unconnected tab; shows ✓ N badge when accounts are connected. */
   function remotePresetCard(preset, connected, unconnected) {
     const target = canonicalPresetUrl(preset.url);
-    const activeCount = connected.filter((one) => one.kind !== 'local' && canonicalPresetUrl(one.address) === target).length;
-    const offExisting = unconnected.find((one) => one.kind !== 'local' && canonicalPresetUrl(one.address) === target) ?? null;
+    const activeCount = connected.filter((one) => isReadyConnected(one) && matchesPreset(one, preset, target)).length;
+    const offExisting = unconnected.find((one) => matchesPreset(one, preset, target)) ?? null;
 
     const card = doc.createElement('div');
     card.className = `connector-row ${activeCount > 0 ? 'connected' : 'unconnected'}`;
@@ -705,7 +743,13 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
   }
 
-  /** Enables a newly configured connector and approves its tools with Claude defaults. */
+  /**
+   * Enables a newly configured connector and shows its tools.
+   *
+   * Nothing is approved here and no tool is marked from the hint of the
+   * server: the list waits in the review, where the user sees the whole list
+   * and says what every tool may do.
+   */
   async function enableAndApproveDefaults(id) {
     const enabledAnswer = await ask('connectors-update', { id, revision: state.revision, patch: { enabled: true } });
     take(enabledAnswer);
@@ -713,21 +757,13 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     take(tested, { keepReview: true });
     const reviewed = await ask('connectors-review', { id });
     take(reviewed);
+    const connector = state.connectors.find((one) => one.id === id);
+    if (connector?.approved === true) return;
     const tools = state.review?.tools ?? [];
     if (tools.length && state.review?.reviewId) {
-      const choices = {};
-      for (const tool of tools) {
-        const key = keyOf(tool);
-        if (!key) continue;
-        // Claude defaults: read-only hinted tools default to Always allow; writes default to Needs approval.
-        choices[key] = tool.hint === true
-          ? { enabled: true, access: 'read', permission: 'always-allow' }
-          : { enabled: true, access: 'write', permission: 'needs-approval' };
-      }
-      const approved = await ask('connectors-approve', { id, reviewId: state.review.reviewId, choices });
-      take(approved);
+      state.current = id;
+      openReview();
     }
-    state.choices = {};
   }
 
   /** Completes OAuth sign-in, enables the connector, and approves tools with Claude defaults. */
@@ -806,14 +842,19 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   /** Normalizes the 4-mode permission string for a tool. */
   function normalizePerm(permission, enabled, access) {
     if (!enabled || permission === 'blocked') return 'blocked';
-    if (permission === 'always-ask') return 'always-ask';
+    if (permission === 'needs-approval') return 'needs-approval';
     if (permission === 'always-allow' || (!permission && access === 'read')) return 'always-allow';
-    return 'needs-approval';
+    return 'always-ask';
   }
 
-  /** Groups a tool under Read-only or Write/delete based on hint and access mark. */
-  function toolGroupOf(tool, choice) {
-    return (tool?.hint === true || choice?.access === 'read') ? 'read' : 'write';
+  /**
+   * The group a tool is shown under.
+   *
+   * The group follows the hint of the server alone, so changing what a tool
+   * may do never moves it from one group to the other while the user looks.
+   */
+  function toolGroupOf(tool) {
+    return tool?.hint === true ? 'read' : 'write';
   }
 
   /** Switches between Overview and Permissions sub-tabs inside #page-connector. */
@@ -931,7 +972,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       el.emailSub.textContent = email;
       el.emailSub.hidden = !email;
     }
-    if (el.connectedBadge) el.connectedBadge.hidden = !active;
+    if (el.connectedBadge) el.connectedBadge.hidden = !isReadyConnected(connector);
     if (el.disconnect) el.disconnect.hidden = !active;
     if (el.address) {
       el.address.textContent = connector.address;
@@ -953,8 +994,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const readTools = [];
     const writeTools = [];
     for (const one of tools) {
-      const choice = choiceOf(one);
-      if (toolGroupOf(one, choice) === 'read') readTools.push(one);
+      if (toolGroupOf(one) === 'read') readTools.push(one);
       else writeTools.push(one);
     }
     fillOverview(connector, preset, readTools, writeTools);
@@ -1170,7 +1210,14 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     return { enabled: true, access: 'write' };
   }
 
-  /** Computes the updated tool choice while keeping enabled/access/permission in sync. */
+  /**
+   * The choice of one tool after a change of one of its controls.
+   *
+   * A tool that carries a permission keeps one: the two boxes move it between
+   * the modes a box can reach — never to "needs approval", which only the
+   * menu of the modes sets. A tool of an older list that carries neither a
+   * permission nor a read mark keeps the plain shape it had.
+   */
   function nextChoice(current, field, value) {
     if (field === 'permission') {
       const mode = normalizePerm(value, value !== 'blocked', value === 'always-allow' ? 'read' : 'write');
@@ -1184,12 +1231,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       enabled: field === 'enabled' ? value === true : current.enabled === true,
       access: field === 'access' ? (value ? 'read' : 'write') : (current.access === 'read' ? 'read' : 'write'),
     };
-    if (current.permission) {
-      if (!next.enabled) next.permission = 'blocked';
-      else if (field === 'access') next.permission = next.access === 'read' ? 'always-allow' : 'needs-approval';
-      else if (current.permission === 'blocked') next.permission = next.access === 'read' ? 'always-allow' : 'needs-approval';
-      else next.permission = current.permission;
-    }
+    if (!current.permission && current.access !== 'read') return next;
+    if (field === 'access') next.permission = next.access === 'read' ? 'always-allow' : 'always-ask';
+    else if (!next.enabled) next.permission = 'blocked';
+    else if (current.permission === 'blocked') next.permission = next.access === 'read' ? 'always-allow' : 'always-ask';
+    else next.permission = current.permission;
     return next;
   }
 
@@ -1202,7 +1248,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    */
   function choose(tool, field, value) {
     const key = keyOf(tool);
-    state.choices[key] = nextChoice(choiceOf(tool), field, value);
+    // A new map every time, so a save that is on its way can tell the choices
+    // it sent from the ones the user made after it.
+    state.choices = { ...state.choices, [key]: nextChoice(choiceOf(tool), field, value) };
     if (reviewing) return;
     // A list that was not approved is approved only in the review, where the
     // user sees the whole list: one switch never approves the others.
@@ -1218,14 +1266,15 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   function bulkSetGroupPermission(group, mode) {
     if (!mode || mode === 'mixed') return;
     const tools = state.review?.tools ?? [];
+    const next = { ...state.choices };
     let touched = 0;
     for (const tool of tools) {
-      const choice = choiceOf(tool);
-      if (toolGroupOf(tool, choice) !== group) continue;
-      state.choices[keyOf(tool)] = nextChoice(choice, 'permission', mode);
+      if (toolGroupOf(tool) !== group) continue;
+      next[keyOf(tool)] = nextChoice(choiceOf(tool), 'permission', mode);
       touched += 1;
     }
     if (!touched) return;
+    state.choices = next;
     const connector = state.connectors.find((one) => one.id === state.current);
     if (!connector?.approved) {
       openReview();
@@ -1234,18 +1283,44 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     saveChoices();
   }
 
-  /** Saves the choices of the tools, with the review id of the list. */
+  /**
+   * Saves the choices of the tools, with the review id of the list.
+   *
+   * One save at a time: a choice made while a save is on its way waits for it
+   * to end, and goes out after it with the review id the list has then.
+   */
   async function saveChoices() {
     if (!state.current) return;
+    if (savingChoices) {
+      saveChoicesQueued = true;
+      return;
+    }
+    savingChoices = true;
     hide(el.detailError);
+    try {
+      do {
+        saveChoicesQueued = false;
+        await sendChoices();
+      } while (saveChoicesQueued);
+    } finally {
+      savingChoices = false;
+    }
+  }
+
+  /** Sends the choices that are not saved yet, and reads the list again. */
+  async function sendChoices() {
+    const sent = state.choices;
     try {
       const answer = await ask('connectors-approve', {
         id: state.current,
         reviewId: state.review?.reviewId ?? '',
-        choices: state.choices,
+        choices: sent,
       });
+      // Choices the user made while the answer was on its way stay for the
+      // next round; the ones that were sent are saved.
+      const pending = state.choices !== sent;
       take(answer);
-      state.choices = {};
+      if (!pending) state.choices = {};
       renderList();
       renderDetail();
       // The list is asked for again, so the page holds a review id of its own
@@ -2554,7 +2629,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     void globalThis.navigator?.clipboard?.writeText?.(text)?.then?.(() => {
       if (!el.copyUrl) return;
       el.copyUrl.textContent = t('connector.copied');
-      setTimeout(() => { if (el.copyUrl) el.copyUrl.textContent = t('connector.copyUrl'); }, 1500)?.unref?.();
+      if (copyUrlTimer) clearTimeout(copyUrlTimer);
+      copyUrlTimer = setTimeout(() => { if (el.copyUrl) el.copyUrl.textContent = t('connector.copyUrl'); }, 1500);
+      copyUrlTimer?.unref?.();
     })?.catch?.(() => {});
   });
   el.readGroupToggle?.addEventListener('click', () => {

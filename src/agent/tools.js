@@ -872,7 +872,7 @@ export function createToolExecutor(rawBrowser, {
     ask_user: async ({ question, options }, ctx) => {
       ctx.pauseTimer();
       const cleanOptions = Array.isArray(options)
-        ? options.map((one) => String(one ?? '').trim()).filter(Boolean).slice(0, 6)
+        ? options.map((one) => String(one ?? '').trim()).filter(Boolean)
         : [];
       return `User answered: ${await askUser(question, cleanOptions)}`;
     },

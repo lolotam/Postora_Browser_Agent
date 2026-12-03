@@ -28,7 +28,7 @@ function panel({ postMessage = () => {}, picking = null, attached = [] } = {}) {
     voiceViewToken: 0, voiceController: null, voiceApproval: null,
     syncHeaderContext() {}, placeApprovals() {},
     $: (id) => {
-      if (!elements.has(id)) elements.set(id, { hidden: false, textContent: '', value: '' });
+      if (!elements.has(id)) elements.set(id, { hidden: false, textContent: '', value: '', querySelectorAll: () => [] });
       return elements.get(id);
     },
     t: (key) => key, renderFiles() {}, resizeComposer() {}, connect() {}, showTabSession: async () => {},
@@ -148,7 +148,7 @@ function voicePanel({ question = null, engine = 'postora', running = false } = {
     runFastVoiceCommand: async () => {},
     send: (message) => { posted.push(message); return Promise.resolve(); },
     $: (id) => {
-      if (!elements.has(id)) elements.set(id, { hidden: false, textContent: '', value: '' });
+      if (!elements.has(id)) elements.set(id, { hidden: false, textContent: '', value: '', querySelectorAll: () => [] });
       return elements.get(id);
     },
   });

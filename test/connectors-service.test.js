@@ -334,3 +334,45 @@ test('accountEmail persists across add/update and disconnect disables and signs 
   assert.equal(disconnected.connectors[0].auth.signedIn, false);
   assert.equal(disconnected.connectors[0].auth.signedOut, true);
 });
+
+test('the email of an OAuth sign-in is shown until the user types or clears one', async () => {
+  const authProvider = {
+    state: async () => ({
+      method: 'oauth',
+      signedIn: true,
+      needsSignIn: false,
+      signedOut: false,
+      issuer: 'https://auth.acme.test',
+      clientId: 'client-1',
+      expiresAt: 0,
+      email: 'token@acme.test',
+    }),
+    secretsFor: async () => [],
+    signOut: async () => {},
+  };
+  const registry = newRegistry({ authProvider });
+  const service = createConnectorService({ registry, authProvider });
+  const { connectors, revision } = await service.add({
+    name: 'Acme',
+    address: 'https://acme.test/mcp',
+    authType: 'oauth',
+  });
+  const id = connectors[0].id;
+
+  // Nothing was typed: the registry and the page show the email of the sign-in.
+  await registry.refresh({});
+  assert.equal(registry.sessionState().connectors[0].accountEmail, 'token@acme.test');
+  assert.equal((await service.list()).connectors[0].accountEmail, 'token@acme.test');
+
+  // An email the user typed wins over the one of the sign-in.
+  const typed = await service.update(id, { revision, accountEmail: 'typed@acme.test' });
+  assert.equal(typed.connectors[0].accountEmail, 'typed@acme.test');
+  await registry.refresh({});
+  assert.equal(registry.sessionState().connectors[0].accountEmail, 'typed@acme.test');
+
+  // An empty one says that the user cleared it: the sign-in no longer shows.
+  const cleared = await service.update(id, { revision: typed.revision, accountEmail: '' });
+  assert.equal(cleared.connectors[0].accountEmail, '');
+  await registry.refresh({});
+  assert.equal(registry.sessionState().connectors[0].accountEmail, '');
+});

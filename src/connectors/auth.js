@@ -326,6 +326,9 @@ export function createAuthProvider({
         fetch: fetchImpl,
         confirm: confirmFromRecord(record),
         now,
+        // A server that answers a refresh without saying who signed in keeps
+        // the account the sign-in already had.
+        previousEmail: record.tokens?.email ?? '',
       });
       if (invalidationOf(item.id) !== generation) {
         // A sign-out or a removal happened while the refresh was running.

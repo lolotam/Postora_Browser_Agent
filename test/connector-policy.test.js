@@ -707,6 +707,26 @@ test('a connector_call card names the connector from its own arguments when none
   assert.equal(detail.tool, 'search');
 });
 
+test('a tool set to needs-approval runs in Full access however big its arguments are', async () => {
+  let permission = 'needs-approval';
+  const { authority, asked } = authorityFor({
+    connectorLookup: () => ({ access: 'write', permission, pinned: true, userMarked: false, askEveryCall: false }),
+  });
+  authority.setMode(FULL_ACCESS, { trusted: true, acknowledged: true, expectedRevision: authority.revision });
+  // Four kilobytes of arguments: twice what a card-less read may carry.
+  const operation = { action: 'mcp__acme_1a2b__create', args: { body: 'x'.repeat(4096) }, connector: CONNECTOR };
+  const answer = await authority.authorize(operation);
+  assert.ok(answer.permit, 'the call ran without a card');
+  assert.equal(answer.source, 'full-access');
+  assert.equal(asked.length, 0, 'no card was asked for');
+  assert.equal(authority.grantValid(answer.permit, operation), true);
+
+  // The user moves the tool to "always ask": the permit that Full access
+  // issued before is no longer one.
+  permission = 'always-ask';
+  assert.equal(authority.grantValid(answer.permit, operation), false, 'the permit survived the change of the tool');
+});
+
 test('Claude permission modes: needs-approval auto-runs in Full access while always-ask still asks', async () => {
   let permission = 'needs-approval';
   const lookup = () => ({ access: 'write', permission, pinned: true, userMarked: false, askEveryCall: false });

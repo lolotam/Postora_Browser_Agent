@@ -24,6 +24,7 @@ import { createConnectorRegistry } from '../connectors/registry.js';
 import { validateConnectorUrl, addressNeedsConfirmation } from '../connectors/http-transport.js';
 import { freeName, parseImport } from '../connectors/import.js';
 import { nameKey } from '../connectors/model.js';
+import { REMOTE_PRESETS, canonicalPresetUrl } from '../connectors/remote-presets.js';
 
 /** The sign-in methods a connector can use. */
 const AUTH_TYPES = new Set(['none', 'bearer', 'headers', 'oauth']);
@@ -59,7 +60,14 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const state = registry.state();
     const connectors = [];
     for (const item of items) {
-      connectors.push(view(item, state, flags, await authStateOf(item), emails[item.id] ?? ''));
+      connectors.push(view(
+        item,
+        state,
+        flags,
+        await authStateOf(item),
+        Object.hasOwn(emails, item.id),
+        emails[item.id] ?? '',
+      ));
     }
     return {
       revision,
@@ -73,12 +81,16 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    * The status and the error come from the registry: they are what the last
    * test found. A list that changed since the approval is named as such, so
    * the page can ask for a new review.
+   *
+   * The email of the account is the one the user typed when there is one — an
+   * empty one says that the user cleared it — and the one of the sign-in
+   * otherwise.
    */
-  function view(item, state, flags, auth = null, rawEmail = '') {
+  function view(item, state, flags, auth = null, hasExplicitEmail = false, rawEmail = '') {
     const entry = (state?.connectors ?? []).find((one) => one.id === item.id) ?? null;
     const pinned = typeof item.pinned?.fingerprint === 'string' && item.pinned.fingerprint !== '';
     const fingerprint = entry?.fingerprint ?? '';
-    const accountEmail = String(rawEmail || auth?.email || '').trim();
+    const accountEmail = String(hasExplicitEmail ? rawEmail : (auth?.email || '')).trim();
     return {
       id: item.id,
       name: item.name,
@@ -87,6 +99,10 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       address: addressOf(item),
       addressSecret: item.remote?.secretAddress === true,
       accountEmail,
+      // The entry of the catalog this connector is, or '' when it is not one
+      // of them: an address that carries a query is never the address of a
+      // catalog entry.
+      presetId: presetIdOf(item),
       authType: item.auth?.type ?? 'none',
       // The fact that a key is stored, never the key itself.
       hasKey: hasKeyOf(item),
@@ -205,15 +221,13 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       throw error;
     }
     const accountEmail = String(draft?.accountEmail ?? '').replace(/[\r\n\u0000\u0008]/g, ' ').trim().slice(0, 160);
-    const { revision, item } = await addConnector({
+    const { item } = await addConnector({
       name,
       kind: 'remote',
       remote: { url, secretAddress: draft?.secretAddress === true },
       auth: authOf(draft),
+      accountEmail,
     });
-    if (accountEmail) {
-      await updateConnector(item.id, { accountEmail }, { revision });
-    }
     const answer = await list();
     return { ...answer, id: item.id };
   }
@@ -233,10 +247,13 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       const item = items.find((one) => one.id === wanted);
       if (!item) throw new Error('This connector is gone.');
       await setConnectorEnabled(wanted, false, { revision: patch.revision });
-      if ((item.auth?.type ?? 'none') === 'oauth') {
-        await auth.signOut(item).catch(() => {});
-      }
+      // The connector is off, so the registry lets go of what it held: no
+      // session stays open for a connector the user disconnected.
+      await registry.refreshOne(wanted, { force: false, connect: false });
       await registry.closeClient(wanted);
+      if ((item.auth?.type ?? 'none') === 'oauth') {
+        await auth.signOut(item);
+      }
       return list();
     }
     if (patch.enabled !== undefined) {
@@ -286,7 +303,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const next = {};
     if (typeof patch.name === 'string' && patch.name.trim()) next.name = patch.name.trim();
     if (patch.accountEmail !== undefined) {
-      next.accountEmail = String(patch.accountEmail ?? '').replace(/[\r\n\u0000]/g, ' ').trim().slice(0, 160);
+      next.accountEmail = String(patch.accountEmail ?? '').replace(/[\r\n\u0000\u0008]/g, ' ').trim().slice(0, 160);
     }
     if (typeof patch.address === 'string' && patch.address.trim()) {
       const url = patch.address.trim();
@@ -643,6 +660,29 @@ function hostOf(value) {
   } catch {
     return '';
   }
+}
+
+/**
+ * The entry of the catalog a connector is, or '' when it is not one of them.
+ *
+ * A connector is an entry of the catalog only when its whole address is the
+ * address of that entry: an address that carries a query points at another
+ * resource of the same server, and an address the user called a secret shows
+ * its origin only.
+ */
+function presetIdOf(item) {
+  if (item?.kind === 'local' || item?.remote?.secretAddress === true) return '';
+  let parsed = null;
+  try {
+    parsed = new URL(String(item?.remote?.url ?? ''));
+  } catch {
+    return '';
+  }
+  if (!parsed || parsed.search) return '';
+  const target = canonicalPresetUrl(item.remote.url);
+  if (!target) return '';
+  const preset = REMOTE_PRESETS.find((one) => canonicalPresetUrl(one.url) === target);
+  return preset?.id ?? '';
 }
 
 /** The state of a sign-in the page knows nothing about. */

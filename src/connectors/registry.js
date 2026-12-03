@@ -238,7 +238,20 @@ export class ConnectorRegistry {
     entry.slug = item.slug;
     entry.enabled = item.enabled === true;
     entry.askEveryCall = flags[item.id] === true;
-    entry.accountEmail = typeof emails[item.id] === 'string' ? emails[item.id] : '';
+    // The email the user typed wins, an empty one included: it says that the
+    // user cleared it. A connector that signs in and has none shows the email
+    // of its sign-in.
+    let resolvedEmail = Object.hasOwn(emails, item.id) ? emails[item.id] : null;
+    if (resolvedEmail === null && (item.auth?.type ?? 'none') === 'oauth' && typeof this.authProvider?.state === 'function') {
+      try {
+        const authState = await this.authProvider.state(item);
+        resolvedEmail = typeof authState?.email === 'string' ? authState.email.trim() : '';
+      } catch {
+        // A sign-in that cannot be read says nothing about the account.
+        resolvedEmail = '';
+      }
+    }
+    entry.accountEmail = resolvedEmail ?? '';
     entry.toolModes = allModes[item.id] ?? {};
     entry.endpointHash = await endpointHash(item);
     entry.pinRevision = await pinRevisionOf(item.pinned);
@@ -607,9 +620,9 @@ export class ConnectorRegistry {
    * What the model sees of the connectors: the tools of the table, the block
    * of the prompt, and the key the model session is bound to.
    *
-   * The key covers the ids of the connectors, their names, their pins and the
-   * choices of the user for their tools, so a change of any of them builds a
-   * new session at the next turn.
+   * The key covers the ids of the connectors, their names, their pins, the
+   * choices of the user for their tools and the email of the account, so a
+   * change of any of them builds a new session at the next turn.
    */
   sessionState() {
     const connectors = this.built;
@@ -621,7 +634,8 @@ export class ConnectorRegistry {
         connector.endpointHash,
         connector.active === true,
         connector.approved === true,
-        connector.tools.map((tool) => [tool.alias, tool.access, tool.enabled === true, tool.inTable === true]),
+        connector.accountEmail ?? '',
+        connector.tools.map((tool) => [tool.alias, tool.access, tool.enabled === true, tool.inTable === true, tool.permission ?? '']),
       ]),
       this.attached,
     ]);
@@ -1109,7 +1123,10 @@ export class ConnectorRegistry {
       for (const item of items) {
         if (!item || typeof item.id !== 'string') continue;
         if (item[ASK_EVERY_CALL] === true) flags[item.id] = true;
-        if (typeof item.accountEmail === 'string' && item.accountEmail.trim()) {
+        // An email the user typed is kept as it is, an empty one included: an
+        // empty one says that the user cleared it, which is not the same as
+        // never having typed one.
+        if (typeof item.accountEmail === 'string') {
           emails[item.id] = item.accountEmail.trim();
         }
         if (item.toolModes && typeof item.toolModes === 'object' && !Array.isArray(item.toolModes)) {

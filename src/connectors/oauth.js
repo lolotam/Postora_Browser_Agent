@@ -495,6 +495,23 @@ export function parseAuthorizationCallback(raw, { expectedState = '', redirectUr
   return { code };
 }
 
+/** Characters that do not show, or that reorder the text around them. */
+const HIDDEN_CLAIM_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * The email of a claim, or '' when the claim is not one.
+ *
+ * The claim comes from a server, so it is cleaned of the characters that hide
+ * or reorder text, bounded, and has to look like an address before the page
+ * shows it as the account of the user.
+ */
+function cleanEmailClaim(value) {
+  if (typeof value !== 'string') return '';
+  const clean = value.replace(HIDDEN_CLAIM_CHARS, '').trim();
+  if (clean.length > 160) return '';
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) ? clean : '';
+}
+
 /** Extracts an email or username claim from an OAuth JWT payload when present. */
 function extractJwtEmail(token) {
   if (typeof token !== 'string') return '';
@@ -506,8 +523,8 @@ function extractJwtEmail(token) {
     const bytes = Uint8Array.from(atob(padded), (ch) => ch.charCodeAt(0));
     const claims = JSON.parse(new TextDecoder().decode(bytes));
     for (const key of ['email', 'preferred_username', 'upn']) {
-      const value = typeof claims?.[key] === 'string' ? claims[key].trim() : '';
-      if (value && value.length <= 160) return value;
+      const value = cleanEmailClaim(claims?.[key]);
+      if (value) return value;
     }
     return '';
   } catch {
@@ -525,12 +542,13 @@ function tokensFrom(document, { previous = null, now = () => Date.now() } = {}) 
   const refresh = typeof document?.refresh_token === 'string' && document.refresh_token
     ? document.refresh_token
     : (previous?.refresh ?? '');
-  const docEmail = typeof document?.email === 'string' ? document.email.trim()
-    : (typeof document?.user?.email === 'string' ? document.user.email.trim() : '');
+  // The identity of the sign-in comes from the id token, from the answer of
+  // the server, or from the sign-in that was refreshed. The access token is
+  // never read as one: its claims are not verified by anyone here.
   const email = extractJwtEmail(document?.id_token)
-    || extractJwtEmail(access)
-    || (docEmail.length <= 160 ? docEmail : '')
-    || (typeof previous?.email === 'string' ? previous.email : '');
+    || cleanEmailClaim(document?.email)
+    || cleanEmailClaim(document?.user?.email)
+    || cleanEmailClaim(previous?.email);
   return {
     access,
     refresh,
@@ -559,7 +577,7 @@ export async function exchangeCode({ tokenEndpoint, code, codeVerifier, clientId
 }
 
 /** The tokens of a refresh. */
-export async function refreshAccessToken({ tokenEndpoint, refreshToken, clientId, resource, fetch: fetchImpl, confirm = null, now = () => Date.now() }) {
+export async function refreshAccessToken({ tokenEndpoint, refreshToken, clientId, resource, fetch: fetchImpl, confirm = null, now = () => Date.now(), previousEmail = '' }) {
   const url = await checkDiscoveredAddress(tokenEndpoint, { confirm, reason: 'the token endpoint' });
   const body = new URLSearchParams({
     grant_type: 'refresh_token',
@@ -567,9 +585,12 @@ export async function refreshAccessToken({ tokenEndpoint, refreshToken, clientId
     client_id: String(clientId ?? ''),
     resource: String(resource ?? ''),
   });
-  // A server may answer a refresh without a new refresh token: the old one
-  // stays valid then.
-  return tokensFrom(await postForm(url, body, { fetch: fetchImpl }), { now, previous: { refresh: String(refreshToken ?? '') } });
+  // A server may answer a refresh without a new refresh token, and without
+  // saying who the sign-in belongs to: the old ones stay valid then.
+  return tokensFrom(await postForm(url, body, { fetch: fetchImpl }), {
+    now,
+    previous: { refresh: String(refreshToken ?? ''), email: String(previousEmail ?? '') },
+  });
 }
 
 /**

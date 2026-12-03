@@ -1086,7 +1086,7 @@ test('Business Manager catalog shows preset account count badge and switches tab
   assert.equal(document.getElementById('connectorsConnectedPanel').hidden, true);
 });
 
-test('clicking an OAuth catalog preset runs One-Click OAuth and approves Claude defaults', async () => {
+test('clicking an OAuth catalog preset signs in, enables, and opens the review without approving anything', async () => {
   const worker = fakeWorker();
   worker.state.tools = [
     tool({ name: 'list_posts', protocolName: 'list_posts', hint: true }),
@@ -1108,13 +1108,127 @@ test('clicking an OAuth catalog preset runs One-Click OAuth and approves Claude 
   assert.ok(addCall);
   assert.equal(addCall.payload.connector.address, 'https://api.postora.cloud/functions/v1/mcp');
   assert.equal(addCall.payload.connector.authType, 'oauth');
+  // The connector is added, signed in, switched on, tested and reviewed.
+  const flow = worker.calls.map((one) => one.type);
+  assert.deepEqual(
+    flow.slice(flow.indexOf('connectors-add')),
+    ['connectors-add', 'connectors-signin', 'connectors-update', 'connectors-test', 'connectors-review'],
+  );
+  const updateCall = worker.calls.find((one) => one.type === 'connectors-update');
+  assert.equal(updateCall.payload.patch.enabled, true);
+  // The hint of the server marks nothing and approves nothing: the user sees
+  // the whole list and says what every tool may do.
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-approve'), false, 'nothing was approved without the user');
+  assert.equal(document.getElementById('connectorReviewDialog').open, true, 'the review waits for the user');
+  const reviewRows = document.getElementById('connectorReviewTools').children;
+  assert.deepEqual(reviewRows.map((row) => row.dataset.tool), ['list_posts', 'publish_post']);
+  assert.deepEqual(
+    reviewRows.map((row) => row.inputs().find((box) => box.dataset.field === 'access').checked),
+    [false, false],
+    'the hint alone never marks a tool as reading',
+  );
+
+  document.getElementById('connectorReviewApprove').dispatch('click');
+  await tick();
+  await tick();
+
   const approveCall = worker.calls.find((one) => one.type === 'connectors-approve');
-  assert.ok(approveCall);
-  assert.deepEqual(approveCall.payload.choices, {
-    list_posts: { enabled: true, access: 'read', permission: 'always-allow' },
-    publish_post: { enabled: true, access: 'write', permission: 'needs-approval' },
-  });
+  assert.ok(approveCall, 'the click of the user approves the list');
+  assert.equal(approveCall.payload.reviewId, 'rv_first');
   assert.equal(document.getElementById('connectorsConnectedPanel').hidden, false, 'switches to green Connected tab');
+});
+
+test('signing in again a connector that is approved keeps the permissions the user saved', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_1',
+      name: 'Postora',
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      authType: 'oauth',
+      enabled: false,
+      approved: true,
+      pinned: true,
+      status: 'off',
+    }),
+  ];
+  worker.state.tools = [
+    tool({ name: 'list_posts', protocolName: 'list_posts', hint: true, chosen: true, enabled: true, access: 'read', permission: 'always-allow' }),
+    tool({ name: 'publish_post', protocolName: 'publish_post', hint: false, chosen: true, enabled: false, access: 'write', permission: 'blocked' }),
+  ];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+  await tick();
+
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-add'), false, 'the connector that is there is signed in again');
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-approve'), false, 'the saved permissions are not written over');
+  assert.equal(document.getElementById('connectorReviewDialog').open, false, 'a list that is approved asks for no review');
+  assert.deepEqual(ui.state.choices, {
+    list_posts: { enabled: true, access: 'read', permission: 'always-allow' },
+    publish_post: { enabled: false, access: 'write', permission: 'blocked' },
+  });
+});
+
+test('unchecking "Reads only" asks before every call instead of needing approval', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, approved: true })];
+  worker.state.tools = [
+    tool({ name: 'get_feed', protocolName: 'get_feed', hint: true, chosen: true, enabled: true, access: 'read', permission: 'always-allow' }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  const row = document.getElementById('connectorTools').children.find((one) => one.dataset.tool === 'get_feed');
+  const mark = row.inputs().find((box) => box.dataset.field === 'access');
+  mark.checked = false;
+  mark.dispatch('change');
+  await tick();
+  await tick();
+
+  const call = worker.calls.find((one) => one.type === 'connectors-approve');
+  assert.ok(call);
+  assert.deepEqual(call.payload.choices.get_feed, { enabled: true, access: 'write', permission: 'always-ask' });
+  // The tool stays in the group the hint of the server put it in.
+  assert.equal(document.getElementById('connectorTools').children[0].dataset.group, 'read');
+});
+
+test('the catalog counts an account only when the worker says it is that entry', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_clean',
+      name: 'Postora',
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      presetId: 'postora',
+      enabled: true,
+      approved: true,
+      status: 'ready',
+    }),
+    connector({
+      id: 'c_query',
+      name: 'Postora Private',
+      // The page never shows the query of an address, so the address alone
+      // cannot tell the two apart.
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      presetId: '',
+      enabled: true,
+      approved: true,
+      status: 'ready',
+    }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  assert.match(postoraCard.textContent, /✓ 1/, 'only the connector of the entry is counted');
 });
 
 test('inline card rename saves updated name and accountEmail', async () => {

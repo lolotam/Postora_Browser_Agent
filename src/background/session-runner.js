@@ -1507,7 +1507,7 @@ export class SessionRunner {
 
   askUser(question, signal, options = []) {
     const cleanOptions = Array.isArray(options)
-      ? options.map((one) => String(one ?? '').trim()).filter(Boolean).slice(0, 6)
+      ? options.map((one) => String(one ?? '').trim()).filter(Boolean)
       : [];
     return new Promise((resolve, reject) => {
       let settled = false;
