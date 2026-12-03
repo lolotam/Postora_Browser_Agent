@@ -30,6 +30,7 @@ function answer({ status = 200, headers = {}, body = {} } = {}) {
     ok: status >= 200 && status < 300,
     headers: { get: (name) => map.get(String(name).toLowerCase()) ?? null },
     json: async () => JSON.parse(text),
+    text: async () => text,
   };
 }
 
@@ -120,6 +121,21 @@ test('an answer of 304 means the release did not change', async () => {
   assert.equal(result.notModified, true);
   assert.equal(result.payload, null);
   assert.equal(result.etag, 'W/"abc"');
+});
+
+test('the release API may not redirect the request, and its answer may not be big', async () => {
+  // The address of the API is pinned: an answer from anywhere else is not the
+  // answer of the release.
+  const redirected = async () => answer({ status: 302, headers: { location: 'https://evil.test/releases' } });
+  await assert.rejects(fetchLatestRelease({ fetchImpl: redirected }), /release-redirect/);
+
+  // The answer is small. A bigger one is not read.
+  const big = async () => answer({ status: 200, body: { padding: 'x'.repeat(2 * 1024 * 1024) } });
+  await assert.rejects(fetchLatestRelease({ fetchImpl: big, maxBytes: 1024 }), /release-too-big/);
+
+  // And an answer that is not JSON is not an answer.
+  const broken = async () => ({ status: 200, ok: true, headers: { get: () => null }, text: async () => 'not json' });
+  await assert.rejects(fetchLatestRelease({ fetchImpl: broken }), /release-not-json/);
 });
 
 // ---------- the service of the worker ----------

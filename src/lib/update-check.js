@@ -11,6 +11,8 @@
 export const RELEASE_REPO = 'lolotam/Postora_Browser_Agent';
 export const RELEASE_API = 'https://api.github.com';
 export const LATEST_RELEASE_URL = `${RELEASE_API}/repos/${RELEASE_REPO}/releases/latest`;
+// The answer of the release API is small. A bigger one is not the answer.
+export const MAX_METADATA_BYTES = 1024 * 1024;
 // The tag of a release is "v" and three numbers, and nothing else.
 const RELEASE_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
 // A strict version: no leading zeros, no prerelease, no build metadata.
@@ -101,14 +103,52 @@ export function readReleaseInfo(payload, { currentVersion, now = Date.now() } = 
 }
 
 /**
+ * The text of an answer, never more than the limit.
+ *
+ * The body of a release answer is small. A bigger one is refused before it
+ * is read, and the answer is never read into a buffer without a limit.
+ */
+async function readLimited(response, maxBytes) {
+  const declared = Number(response.headers?.get?.('content-length') ?? 0);
+  if (declared && declared > maxBytes) throw new Error('release-too-big');
+  if (!response.body?.getReader) {
+    const text = await response.text();
+    if (text.length > maxBytes) throw new Error('release-too-big');
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error('release-too-big');
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+/**
  * Asks GitHub for the latest release. No token is sent and no cookie is
  * carried: the answer is public, and a signed-in request would say more than
  * the check needs to say.
  *
+ * The request is not allowed to be redirected: the address of the API is
+ * pinned, and an answer from anywhere else is not the answer of the release.
  * A 304 means the release did not change since the last check, so the caller
  * keeps what it already knows.
  */
-export async function fetchLatestRelease({ fetchImpl = globalThis.fetch, etag = null, timeoutMs = 20000 } = {}) {
+export async function fetchLatestRelease({ fetchImpl = globalThis.fetch, etag = null, timeoutMs = 20000, maxBytes = MAX_METADATA_BYTES } = {}) {
   if (typeof fetchImpl !== 'function') throw new Error('no-fetch');
   const headers = { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' };
   if (etag) headers['if-none-match'] = etag;
@@ -120,11 +160,19 @@ export async function fetchLatestRelease({ fetchImpl = globalThis.fetch, etag = 
       signal: controller.signal,
       credentials: 'omit',
       cache: 'no-cache',
+      redirect: 'manual',
     });
     const nextEtag = typeof response.headers?.get === 'function' ? response.headers.get('etag') : null;
     if (response.status === 304) return { notModified: true, etag: nextEtag ?? etag ?? null, payload: null };
+    if (response.status >= 300 && response.status < 400) throw new Error('release-redirect');
     if (!response.ok) throw new Error(`release-http-${response.status}`);
-    const payload = await response.json();
+    const text = await readLimited(response, maxBytes);
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new Error('release-not-json');
+    }
     return { notModified: false, etag: nextEtag ?? null, payload };
   } finally {
     clearTimeout(timer);
