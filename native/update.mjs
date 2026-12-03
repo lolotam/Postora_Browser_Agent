@@ -350,7 +350,15 @@ function entriesOf(directory) {
 /** Takes every entry of a folder away. */
 function clearEntries(directory) {
   const left = [];
-  for (const name of entriesOf(directory)) {
+  let names;
+  try {
+    names = fs.readdirSync(directory);
+  } catch {
+    // A folder that cannot be listed is not an empty folder: the rollback is
+    // not known to have worked.
+    return ['(unreadable)'];
+  }
+  for (const name of names) {
     try {
       fs.rmSync(path.join(directory, name), { recursive: true, force: true });
     } catch {
