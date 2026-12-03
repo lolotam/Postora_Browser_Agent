@@ -39,6 +39,8 @@ function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtim
       return;
     }
     let settled = false;
+    // True from the moment the host puts the files in place.
+    let installing = false;
     // A host that is connected and never answers must not hold the gate of the
     // tasks for ever: the request ends after a deadline.
     const deadline = setTimeout(() => {
@@ -60,7 +62,10 @@ function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtim
         // From the moment the host puts the files in place the request is not
         // given up on a timer: ending it then would open the gate of the tasks
         // in the middle of the swap. The host ending the connection still ends it.
-        if (reply.stage === 'installing') clearTimeout(deadline);
+        if (reply.stage === 'installing') {
+          installing = true;
+          clearTimeout(deadline);
+        }
         return;
       }
       if (reply?.type === 'update-installed') {
@@ -76,8 +81,10 @@ function nativeUpdate({ version, onProgress, runtime = globalThis.chrome?.runtim
       finish(new Error('The native host sent an answer the extension does not know.'));
     });
     port.onDisconnect.addListener(() => {
+      // A host that goes away while it installs is not a host that was never
+      // there: the files may be half replaced, and the user is told to look.
       const failure = new Error('The native host closed the connection.');
-      failure.code = 'host-missing';
+      failure.code = installing ? 'install-interrupted' : 'host-missing';
       finish(failure);
     });
     try {

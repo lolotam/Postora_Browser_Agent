@@ -30,6 +30,19 @@ export const DIGEST_TIMEOUT_MS = 30000;
 export const MAX_METADATA_BYTES = 1024 * 1024;
 // A lock left behind by a host that died is taken over after this long.
 export const LOCK_STALE_MS = 10 * 60 * 1000;
+// A lock whose host still runs is kept for this long at the most.
+export const LOCK_ALIVE_MAX_MS = 60 * 60 * 1000;
+
+/** True when a process with that id is running (and is not this one). */
+function processIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
 
 
 // The files an extension folder has to hold, so a folder of something else is
@@ -447,6 +460,9 @@ export function acquireLock(lockPath, { staleMs = LOCK_STALE_MS, now = () => Dat
     age = 0;
   }
   if (age <= staleMs) throw fail('update-busy', 'Another update is running.');
+  // A lock whose host is still running is not stale just because it is old: a
+  // slow install keeps its lock, up to an hour.
+  if (age <= LOCK_ALIVE_MAX_MS && processIsAlive(holder?.pid)) throw fail('update-busy', 'Another update is running.');
   // The lock is old: it is moved aside first, so only one host can take it.
   const stale = `${lockPath}.stale-${token}`;
   try {

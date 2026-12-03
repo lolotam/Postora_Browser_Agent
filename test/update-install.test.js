@@ -145,3 +145,23 @@ test('once the host puts the files in place the request is not given up on a tim
   await promise;
   assert.deepEqual(host.reloaded, [true]);
 });
+
+test('a host that goes away while it installs is an interrupted install, not a missing host', async () => {
+  const listeners = [];
+  const disconnects = [];
+  const runtime = {
+    connectNative: () => ({
+      postMessage() {},
+      disconnect() {},
+      onMessage: { addListener: (fn) => listeners.push(fn) },
+      onDisconnect: { addListener: (fn) => disconnects.push(fn) },
+    }),
+    getManifest: () => ({ version: '1.0.0' }),
+    reload() {},
+  };
+  const promise = installUpdate('1.1.0', { runtime, storage: { set: async () => {} } });
+  await Promise.resolve();
+  for (const fn of listeners) fn({ type: 'progress', stage: 'installing' });
+  for (const fn of disconnects) fn();
+  await assert.rejects(promise, (error) => error.code === 'install-interrupted');
+});
