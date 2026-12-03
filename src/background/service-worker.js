@@ -218,6 +218,9 @@ async function runnerFor(sessionId) {
         initialAccessMode,
         onAccessModeChange: changeAccessMode,
         getProfileAccess: () => accessPref.snapshot(),
+        // No task starts while the extension updates itself: the reload would
+        // end it in the middle.
+        canStartTask: () => !updateInProgress,
       });
       runners.set(sessionId, runner);
       return runner;

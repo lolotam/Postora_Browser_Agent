@@ -17,6 +17,31 @@ globalThis.chrome = {
 const { SessionRunner } = await import('../src/background/session-runner.js');
 const sessions = await import('../src/sessions/store.js');
 
+test('a task is refused while the extension updates itself', async () => {
+  const meta = await sessions.createStoredSession('Updating');
+  const runner = new SessionRunner({
+    meta,
+    body: await sessions.loadSession(meta.id),
+    color: 'cyan',
+    isTakenByOther: () => null,
+    onSessionsChanged: () => {},
+    canStartTask: () => false,
+  });
+  const events = [];
+  runner.emit = (event) => events.push(event);
+
+  // The message that waits for the session to load takes the same path.
+  runner.receive({ type: 'run', text: 'a task while the extension updates' });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(events.some((event) => event.type === 'error' && /updating/i.test(event.message)), 'the task was refused');
+  assert.equal(runner.running, false, 'nothing runs');
+  assert.equal(events.some((event) => event.type === 'user'), false, 'the task never began');
+
+  runner.dispose();
+  await new Promise((r) => setTimeout(r, 700)); // past the save debounce
+  await sessions.deleteSession(meta.id);
+});
+
 test('a deleted session is not written back by its last events', async () => {
   const meta = await sessions.createStoredSession('Doomed');
   const runner = new SessionRunner({ meta, body: await sessions.loadSession(meta.id), color: 'cyan', isTakenByOther: () => null, onSessionsChanged: () => {} });

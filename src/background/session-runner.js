@@ -348,7 +348,7 @@ export class SessionRunner {
    * is the standalone one: it starts at Ask first, changes its mode by itself
    * and says nothing about a profile.
    */
-  constructor({ meta, body, color, isTakenByOther, onSessionsChanged, initialAccessMode = ASK_FIRST, onAccessModeChange = null, getProfileAccess = null, askUserTimeoutMs = ASK_USER_TIMEOUT_MS }) {
+  constructor({ meta, body, color, isTakenByOther, onSessionsChanged, initialAccessMode = ASK_FIRST, onAccessModeChange = null, getProfileAccess = null, canStartTask = null, askUserTimeoutMs = ASK_USER_TIMEOUT_MS }) {
     this.id = meta.id;
     this.askUserTimeoutMs = askUserTimeoutMs;
     this.lastActiveAt = Date.now();
@@ -375,6 +375,9 @@ export class SessionRunner {
     // remembers. Both are the worker's; null means the standalone runner.
     this.onAccessModeChange = typeof onAccessModeChange === 'function' ? onAccessModeChange : null;
     this.getProfileAccess = typeof getProfileAccess === 'function' ? getProfileAccess : null;
+    // Whether a task may start at all. The worker refuses a task while it
+    // updates the extension: the reload would end the task in the middle.
+    this.canStartTask = typeof canStartTask === 'function' ? canStartTask : null;
     this.ports = new Set();
     // The live panels that may ask for the access mode, and the listeners
     // this runner left on each port, so a port that goes away takes its
@@ -1211,6 +1214,14 @@ export class SessionRunner {
   async start(text, { display, images, tabId, voiceLanguage, attached: attachedIds, resumed = false } = {}) {
     if (this.running) {
       this.emit({ type: 'error', message: 'A task is already running in this session. Stop it first.' });
+      return;
+    }
+    // The extension may be updating itself. A task that starts now would be
+    // ended by the reload in the middle of it, so it is refused here: this is
+    // the path every task takes, and a message that waited for the session to
+    // load comes through it as well.
+    if (this.canStartTask && !this.canStartTask()) {
+      this.emit({ type: 'error', message: 'The extension is updating right now. Wait for the update to finish, then try again.' });
       return;
     }
     const shown = display || text;
