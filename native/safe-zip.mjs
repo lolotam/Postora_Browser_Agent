@@ -44,7 +44,8 @@ export function crc32(data) {
 
 /** The name of an entry, as the archive wrote it. */
 function decodeName(bytes, flags) {
-  return (flags & 0x0800 ? bytes.toString('utf8') : bytes.toString('latin1')).trim();
+  const text = flags & 0x0800 ? bytes.toString('utf8') : bytes.toString('latin1');
+  return text.replace(/\0+$/, '');
 }
 
 /**
@@ -64,6 +65,9 @@ function safeName(name) {
   for (const part of relative.split('/')) {
     if (!part) throw fail('zip-unsafe', 'A file of the archive has an empty part in its name.');
     if (part === '.' || part === '..') throw fail('zip-unsafe', 'A file of the archive points outside the folder.');
+    // Windows cannot write a name that ends in a space or a dot, and two
+    // names that differ only there would be one file there.
+    if (/[ .]$/.test(part)) throw fail('zip-unsafe', 'A file of the archive has a name Windows cannot write.');
   }
   return { name: relative, directory };
 }
@@ -151,6 +155,7 @@ export function readEntries(buffer, { maxEntries = MAX_ENTRIES, maxTotalBytes = 
       compressed,
       uncompressed,
       localOffset,
+      flags,
     });
   }
   if (totalBytes / Math.max(totalCompressed, 1) > maxRatio) {
@@ -168,7 +173,10 @@ function readEntryData(buffer, entry) {
   const nameLength = buffer.readUInt16LE(start + 26);
   const extraLength = buffer.readUInt16LE(start + 28);
   const name = buffer.subarray(start + 30, start + 30 + nameLength);
-  if (name.toString('latin1').replace(/\0+$/, '') !== entry.name) {
+  // The name of the file itself has to be the name of the list: an archive
+  // that names a file twice is not one this reader opens.
+  const localName = (entry.flags & 0x0800) ? name.toString('utf8') : name.toString('latin1');
+  if (localName.replace(/\0+$/, '') !== entry.name) {
     throw fail('zip-unsafe', 'A file of the archive has two names.');
   }
   const from = start + 30 + nameLength + extraLength;

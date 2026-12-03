@@ -251,10 +251,25 @@ test('a name that points outside the folder is refused', () => {
     ['a\\b.txt'],
     ['a/./b.txt'],
     ['a//b.txt'],
+    ['name with a space '],
+    ['name with a dot.'],
   ];
   for (const [name] of cases) {
     const archive = buildZip([{ name, data: 'x' }]);
     assert.throws(() => readEntries(archive), (error) => error.code === 'zip-unsafe', `the name ${name} was accepted`);
+  }
+});
+
+test('a name with letters of other languages is read as it was written', () => {
+  const archive = buildZip([{ name: 'ملف-الإعدادات.txt', data: 'x' }]);
+  const entries = readEntries(archive);
+  assert.equal(entries[0].name, 'ملف-الإعدادات.txt');
+  const directory = temporary('postora-zip-');
+  try {
+    extractZip(archive, path.join(directory, 'out'));
+    assert.equal(fs.readFileSync(path.join(directory, 'out', 'ملف-الإعدادات.txt'), 'utf8'), 'x');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
