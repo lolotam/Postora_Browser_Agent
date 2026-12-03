@@ -9,6 +9,9 @@ import { runNativeCommand } from '../src/native/client.js';
 import { AccessAuthority, FULL_ACCESS } from '../src/permissions/policy.js';
 import { createToolExecutor } from '../src/agent/tools.js';
 
+// The host and everything it starts: the update lives in its own module.
+const HOST_FILES = ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs', 'update.mjs', 'safe-zip.mjs', 'install-files.mjs', 'runtime-files.mjs'];
+
 function mockRuntime() {
   const messages = [], replies = [], disconnects = [];
   let closed = 0;
@@ -101,7 +104,7 @@ test('native command validation rejects invalid limits, directories and empty co
 test('Windows native host executes framed commands, reports failures, and times out', { skip: process.platform !== 'win32' }, async () => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'postora-host-test-'));
   const origin = `chrome-extension://${'a'.repeat(32)}/`;
-  for (const name of ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs']) {
+  for (const name of HOST_FILES) {
     fs.copyFileSync(new URL(`../native/${name}`, import.meta.url), path.join(temporary, name));
   }
   fs.writeFileSync(path.join(temporary, 'config.json'), JSON.stringify({ origin }));
@@ -152,7 +155,7 @@ test('Windows native host executes framed commands, reports failures, and times 
     assert.throws(() => process.kill(pid, 0), /ESRCH/, 'Closing the native port left PowerShell running');
   } finally {
     // Only known files from this test; never recursively delete a computed path.
-    for (const name of ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs']) {
+    for (const name of HOST_FILES) {
       fs.unlinkSync(path.join(temporary, name));
     }
     fs.unlinkSync(path.join(temporary, 'config.json'));
@@ -165,7 +168,7 @@ test('Windows native host executes framed commands, reports failures, and times 
 test('Windows native host handles coalesced stream frames and refuses an oversized one', { skip: process.platform !== 'win32' }, async () => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'postora-host-stream-'));
   const origin = `chrome-extension://${'a'.repeat(32)}/`;
-  const copied = ['host.mjs', 'connector.mjs', 'project.mjs', 'speech.mjs', 'nemotron.mjs', 'speech-stream.mjs'];
+  const copied = [...HOST_FILES, 'nemotron.mjs', 'speech-stream.mjs'];
   for (const name of copied) fs.copyFileSync(new URL(`../native/${name}`, import.meta.url), path.join(temporary, name));
   fs.writeFileSync(path.join(temporary, 'config.json'), JSON.stringify({ origin }));
   const child = spawn(process.execPath, [path.join(temporary, 'host.mjs'), origin], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });

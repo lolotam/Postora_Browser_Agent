@@ -45,8 +45,12 @@ import { installTabPanels } from './tab-panels.js';
 import { isSidePanelSender } from '../permissions/panel-sender.js';
 import { createAccessPreferenceStore } from '../permissions/access-preference.js';
 import { ASK_FIRST, FULL_ACCESS } from '../permissions/policy.js';
+import { createUpdateService, ensureAlarm, UPDATE_ALARM_NAME } from './update-service.js';
 // @store-strip-start
 import { nativeRequest, runNativeCommand } from '../native/client.js';
+// @store-strip-end
+// @store-strip-start
+import { installUpdate } from './update-install.js';
 // @store-strip-end
 
 const GROUP_COLORS = ['cyan', 'blue', 'green', 'yellow', 'purple', 'pink', 'orange', 'red'];
@@ -78,6 +82,12 @@ const DRIVE_BACKUP_DELAY_MS = 3000; // one upload for a burst of changes (a save
 export const IDLE_RUNNER_TTL_MS = 5 * 60_000;
 let driveBackupTimer = null;
 let idleEvictTimer = null;
+// The gate of the tasks while the extension updates itself: the panel that
+// holds it owns it, and it is given back when that panel goes or after a
+// quarter of an hour.
+let updateGate = null;
+const UPDATE_GATE_MS = 15 * 60 * 1000;
+const updateInProgress = () => Boolean(updateGate && updateGate.until > Date.now());
 
 export function evictIdleRunners({ now = Date.now(), maxIdleMs = IDLE_RUNNER_TTL_MS } = {}) {
   let evicted = 0;
@@ -134,6 +144,19 @@ chrome.runtime.onStartup.addListener(installHeaderRules);
 // A worker that wakes after this file changes still has to install the rules.
 // onInstalled does not run for that wake.
 installHeaderRules();
+// The release check: an alarm every six hours, and a check when a panel
+// opens. The service itself keeps it to one check per half hour, so an alarm
+// and a panel opening together are one request.
+const updateService = createUpdateService({
+  onChange: (updateInfo) => postToPanels({ type: 'update-info', updateInfo }),
+});
+// The alarm is made once and not again: a worker that wakes often must not
+// start the six hours over every time.
+void ensureAlarm();
+// A browser without the alarms API has no listener and no crash.
+chrome.alarms?.onAlarm?.addListener?.((alarm) => {
+  if (alarm.name === UPDATE_ALARM_NAME) void updateService.check({ force: true });
+});
 chrome.tabs.onRemoved.addListener((tabId) => tabSessions.unbindTab(tabId));
 // chrome.notifications exists only once the optional permission is granted, so the
 // listeners are added at start-up when it is, and again when it is granted later.
@@ -199,6 +222,9 @@ async function runnerFor(sessionId) {
         initialAccessMode,
         onAccessModeChange: changeAccessMode,
         getProfileAccess: () => accessPref.snapshot(),
+        // No task starts while the extension updates itself: the reload would
+        // end it in the middle.
+        canStartTask: () => !updateInProgress(),
       });
       runners.set(sessionId, runner);
       return runner;
@@ -589,6 +615,69 @@ async function handleRequest(msg, sender) {
       return null;
     case 'voice-action':
       return voiceAccess.handleAction(msg, sender);
+    // The release the panel shows and the state it needs before it offers the
+    // update. The check itself is the worker's: the panel only asks.
+    case 'update-check':
+      return updateService.check({ force: msg.force === true });
+    case 'update-state':
+      return {
+        updateInfo: await updateService.info(),
+        agentRunning: [...runners.values()].some((runner) => runner.running),
+        updating: updateInProgress(),
+      };
+    case 'update-begin': {
+      // The gate of the tasks: while the extension updates itself, no task
+      // starts, and the reload does not end one in the middle. Only the panel
+      // of this extension may ask for it, and only one panel holds it.
+      if (!isSidePanelSender(sender)) throw new Error('The update gate requires the extension panel.');
+      if (updateGate && updateGate.until > Date.now()) {
+        const busy = new Error('Another update is already running.');
+        busy.code = 'busy';
+        throw busy;
+      }
+      if ([...runners.values()].some((runner) => runner.running)) {
+        const busy = new Error('A task is running.');
+        busy.code = 'busy';
+        throw busy;
+      }
+      const token = crypto.randomUUID();
+      updateGate = { token, until: Date.now() + UPDATE_GATE_MS };
+      return { token };
+    }
+    case 'update-end': {
+      // Only the panel that holds the gate may give it back.
+      if (!isSidePanelSender(sender)) throw new Error('The update gate requires the extension panel.');
+      if (!updateGate || msg.token !== updateGate.token) throw new Error('The update gate belongs to another panel.');
+      updateGate = null;
+      return null;
+    }
+    // @store-strip-start
+    case 'update-install': {
+      // The update is started by the user, in the panel of this extension, and
+      // by nobody else: the agent has no way to send this.
+      if (!isSidePanelSender(sender)) throw new Error('Installing an update requires the extension panel.');
+      if (updateInProgress()) {
+        const busy = new Error('An update is already running.');
+        busy.code = 'busy';
+        throw busy;
+      }
+      // The gate is taken for the time of the update: no task starts while
+      // the release is put in place.
+      const token = crypto.randomUUID();
+      // It does not expire: it is given back when the host has answered.
+      updateGate = { token, until: Number.POSITIVE_INFINITY };
+      try {
+        // The download of a release takes longer than the worker may be idle:
+        // it is kept awake until the host answers.
+        return await withKeepAlive(() => installUpdate(msg.version, {
+          isBusy: () => [...runners.values()].some((runner) => runner.running),
+          onProgress: (stage) => postToPanels({ type: 'update-progress', stage }),
+        }));
+      } finally {
+        if (updateGate?.token === token) updateGate = null;
+      }
+    }
+    // @store-strip-end
     default:
       throw new Error(`Unknown request ${msg.type}`);
   }

@@ -15,6 +15,7 @@ import { createSettingsNav } from './settings-nav.js';
 import { createConnectorsUi } from './connectors.js';
 import { createConnectorsMenu } from './connectors-menu.js';
 import { createSettingsSaver, settingsEdits, settingsFieldEdit } from './settings-save.js';
+import { createUpdateUi } from './update-ui.js';
 import { authMessage, authView, changedProviders, withLoginEvent } from './auth-ui.js';
 import { createKeyStore } from './key-store.js';
 import { createProviderForm } from './provider-form.js';
@@ -102,6 +103,27 @@ const composerAutocomplete = createComposerAutocomplete({
   request,
   t,
   resize: resizeComposer,
+});
+// The update of the extension: the button of the header and the dialog that
+// asks before it happens. The worker owns the release; the panel only shows
+// it and asks the user.
+const updateUi = createUpdateUi({
+  elements: {
+    button: $('updateBtn'),
+    dot: $('updateDot'),
+    dialog: $('updateDialog'),
+    current: $('updateCurrent'),
+    next: $('updateNew'),
+    explain: $('updateExplain'),
+    source: $('updateSource'),
+    status: $('updateStatus'),
+    error: $('updateError'),
+    cancel: $('updateCancel'),
+    confirm: $('updateConfirm'),
+  },
+  t,
+  request,
+  storeBuild: STORE_BUILD,
 });
 $('projectBtn').hidden = STORE_BUILD;
 let sessionList = [];
@@ -500,6 +522,13 @@ function onEvent(event) {
       // `+` menu show the same state now, in every open panel.
       connectorsMenu.applyState({ revision: event.revision, connectors: event.connectors });
       connectorsUi.refresh();
+      break;
+    case 'update-info':
+      // The worker knows of a newer release: the button of the header says so.
+      updateUi.applyInfo(event.updateInfo ?? null);
+      break;
+    case 'update-progress':
+      updateUi.setStage(event.stage);
       break;
     case 'access-mode-note':
       add('msg mode-note', `${t('access.changed')}: ${t(event.mode === FULL_ACCESS ? 'access.full' : 'access.askFirst')}`);
@@ -3152,6 +3181,8 @@ function applyLanguage(language) {
   connectorsMenu.render();
   connectorsMenu.renderChips();
   projectUi.render();
+  // The tooltip of the update button names the version that waits.
+  updateUi.updateLanguage();
   if (!settings) return;
   for (const provider of ACCOUNT_PROVIDERS) if (authState[provider]) showAuth(provider, authState[provider]);
   syncAuthFrames();
@@ -3605,6 +3636,39 @@ async function init() {
   // The list of the connectors is read once, so the `@` of the composer has
   // the names of the connectors that are on even before the menu is opened.
   connectorsMenu.refresh();
+  // The release that waits, if there is one. The worker asks GitHub at most
+  // once every half hour, so opening a panel is cheap.
+  void updateUi.refresh();
+  await showLastUpdateNotice();
+}
+
+/**
+ * The update that was installed before this panel opened is said once, in one
+ * line. The record is removed as it is shown, so the next panel does not say
+ * it again.
+ */
+async function showLastUpdateNotice() {
+  let stored = null;
+  try {
+    stored = await chrome.storage.local.get('lastUpdate');
+  } catch {
+    return;
+  }
+  const last = stored?.lastUpdate;
+  if (!last?.to) return;
+  ui.notices.push({
+    id: 'last-update',
+    kind: 'update',
+    level: 'info',
+    message: t('update.done', { version: last.to }),
+    local: true,
+  });
+  renderNotices();
+  try {
+    await chrome.storage.local.remove('lastUpdate');
+  } catch {
+    // The notice is shown either way; it may be said again, and that is all.
+  }
 }
 
 $('emptyState')?.addEventListener?.('click', (event) => {

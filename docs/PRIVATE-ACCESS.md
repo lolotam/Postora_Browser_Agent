@@ -163,6 +163,183 @@ package, and each version was checked against the registry of its package
 when the entry was added. The host never runs an unpinned name. A custom
 command is accepted under the rules above.
 
+## Update (private build)
+
+### What the button does
+
+The extension asks GitHub whether a newer release of itself exists. The check
+runs in the background worker: an alarm every six hours, and once when a
+panel opens. The answer is used for half an hour at most, so opening ten
+panels asks GitHub once. The request goes to
+`api.github.com/repos/lolotam/Postora_Browser_Agent/releases/latest`, without
+a token and without a cookie.
+
+Only a release that is newer than the running version counts. A draft, a
+prerelease, the same version, an older version and a tag that is not a plain
+`v1.2.3` are all ignored. What is kept is the version, the address of the
+release page and the date; the address is rebuilt from the version and is
+never taken from the answer.
+
+While a newer release waits, the header shows a small button next to the
+session button, and its tooltip names the version. Pressing it opens a
+dialog: the installed version, the new version, where the release comes from
+(`github.com/lolotam/Postora_Browser_Agent`), and what the update costs — the
+extension reloads, a task that works stops, and the account, the settings and
+the sessions stay. Nothing is downloaded before you press Update. A task that
+works right now stops the update, and the dialog says so.
+
+The update is started by that button and by nothing else. The agent has no
+tool for it, no connector reaches it, and a page cannot ask for it: the worker
+accepts the request only from the panel of this extension.
+
+### What the private build does when you press Update
+
+The extension never downloads code itself. It asks the native host to install
+the release, and the host does everything:
+
+1. **The version is checked.** It has to be a plain version and a newer one
+   than the extension that is running. The host reads the manifest of the
+   running extension itself.
+2. **The address is built by the host.** The extension says which version it
+   wants; the host builds
+   `https://github.com/lolotam/Postora_Browser_Agent/releases/download/v<version>/postora-private-v<version>.zip`
+   itself. No other address can be asked for.
+3. **The download is followed by hand.** The redirects are followed by the
+   host and not by the network stack: at most three of them, only over HTTPS,
+   and only to `github.com`, `objects.githubusercontent.com` or
+   `release-assets.githubusercontent.com`. A redirect to another host, or one
+   that leaves the release of this repository, is refused. No cookie is sent.
+   The download stops at 60 MB, and at 120 seconds.
+4. **The checksum is read from GitHub too.** The host reads the `sha256`
+   digest of the asset from the release itself and compares it with the bytes
+   it downloaded. A release without a digest is refused, and so is a download
+   that does not match.
+5. **The archive is opened by the host's own reader.** Absolute names, `..`,
+   drive letters, backslashes, links, special files, unusual attributes, two
+   files with the same name, more than 2000 files, more than 200 MB, and a
+   file that expands more than a hundred times over its size are all
+   refused. The files are unpacked into
+   `%LOCALAPPDATA%\Postora\update\staging-<version>`.
+6. **The unpacked files are checked against the running extension.** The
+   manifest has to be the version that was asked for, it has to carry the
+   **same `key`** (the key decides the ID of the extension: a different key
+   would be a different extension), the same name, and the native host has to
+   be in it.
+7. **The folder is checked.** The extension folder comes from the config of
+   the host (`%LOCALAPPDATA%\Postora\native\config.json`), which the
+   installer now writes. It has to be an absolute normal path, it must not
+   contain a `.git` folder (a checkout of the sources is changed with
+   `git pull`, not with an update), and it has to hold a manifest with the
+   same key.
+8. **The swap can be undone.** The current files are moved to
+   `%LOCALAPPDATA%\Postora\update\backup-<old version>`, the new ones are
+   copied in, and the host of the new version replaces the old one. If
+   anything fails, the files that were moved aside are put back and the
+   update fails. Only the last backup is kept, and it is kept until the next
+   successful update. There is no automatic recovery from a crash or a power
+   loss in the middle of the swap: see *Recovery* below.
+9. **One update at a time.** A lock file keeps two updates from writing the
+   same folder at once. The lock holds a token, so only the host that took it
+   may give it back. A lock left behind by a host that died is taken over
+   after ten minutes.
+10. **No task runs during the update.** The worker refuses every task while
+    the extension updates itself: the reload would end a task in the middle
+    of it.
+
+After that the extension reloads. The account, the settings and the sessions
+live in the storage of the extension, and that storage survives a reload; the
+private build keeps its `key`, so the ID of the extension does not change.
+The panel says once that it was updated.
+
+### Recovery
+
+If the computer stopped in the middle of an update (power loss, the host was
+killed), the extension folder or the host may be half replaced. The old files
+are not lost:
+
+- `%LOCALAPPDATA%\Postora\update\backup-<old version>-<time>` holds the
+  previous extension folder.
+- `%LOCALAPPDATA%\Postora\update\backup-host-<old version>-<time>` holds
+  the previous host files, when that backup exists.
+
+A backup can be partial (the computer stopped while the files were being
+moved), so **do not delete anything from the extension folder first**. The
+safe way is to extract the zip of the version that was running (the release
+page of that version has it) over the extension folder, so every file of that
+version is back, then run `node native/install.mjs` from it (with the same
+`POSTORA_ALLOWED_ROOTS` you used the first time, if you set one) and reload the
+extension. The update moves **every** top-level entry of the extension folder
+into the backup, including files you added yourself that are not in the
+release zip: take those from the backup folder by hand. A file or folder that
+is in the backup is not proof that it is complete (a move across drives copies
+first and deletes after), so keep the backup folder until the extension works.
+Copying the whole backup back is the last resort, and the host files are then
+copied back into `%LOCALAPPDATA%\Postora\native` by hand. A backup of an
+interrupted update is not deleted by the next update; it goes after an update
+that worked. This is documented and not
+automated on purpose: a recovery step that runs by itself is another place
+where files can be lost.
+
+### What the checksum does and does not promise
+
+The checksum is read from GitHub, and the file comes from GitHub. It protects
+against a corrupted download, a truncated file and a download that was
+changed on the way. It does **not** protect against an account of the
+repository that was taken over, or against someone who can change the
+release itself: in that case the release and its checksum change together.
+The SHA-256 of a release is **not an independent signature**: it says that the
+file is the file the release published, and it says nothing about who
+published it.
+
+**The trust boundary is bigger than the owner of the repository.** The
+release is not published by hand: the workflow of the repository
+(`.github/workflows/ci.yml`) builds the packages on every push to `main` and
+publishes them as a release with a token that may write the contents of the
+repository (`contents: write`). The workflow, the token and the account that
+owns the repository are therefore inside the same trust boundary as the
+release itself. Anyone who can push to `main`, or who can use that token, can
+publish a release that the extension will install.
+
+The extension only ever installs a release of this repository, and the host
+checks the archive and the files it holds before it replaces anything. That
+narrows what a hostile release can do; it does not make the release
+trustworthy.
+
+The update runs with the rights of your Windows user, like the installer. It
+writes only in the extension folder and in `%LOCALAPPDATA%\Postora`.
+
+### Planned: a signature that is independent of the release
+
+The follow-up is a signature that does not come with the release: an
+**ED25519 detached signature of the zip**, made **offline by the owner** on a
+machine that holds the private key, and verified by the host against a
+**public key that is pinned in the installed host** (written by the
+installer, not read from the network). The host would then refuse a release
+whose signature does not match, even when the release and its checksum were
+changed together.
+
+This is **not implemented in this change**. The workflow that publishes the
+releases would need an owner approval step, and the private key would have to
+live outside the repository and outside the CI. Until that exists, the
+checksum of a release is a check against corruption, not a proof of who
+published it.
+
+### The store build
+
+The store build shows the same button, from the same check, but it never
+downloads code: it asks the browser whether the store has a newer version of
+the extension, reloads when it does, and opens the release page on GitHub
+when it does not. None of the install code is in the store package.
+
+### An old native host
+
+A host that was installed before this feature does not know the update
+request. The panel then says: run the native installer once
+(`npm run native:install`, or `node native/install.mjs` from the new
+extension folder), reload the extension, and update again. The installer
+copies the new host and writes the folder of the extension into the config of
+the host, which is what the update needs.
+
 ## Mode changes
 
 Enabling Full access keeps the task running. A pending browser action obtains a

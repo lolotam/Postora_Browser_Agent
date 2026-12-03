@@ -61,6 +61,7 @@ Feedback is sent only when you submit it. It contains your message, the rating, 
 
 ## Other network requests
 
+- To find out whether a newer release exists, the extension asks `api.github.com` for the latest release of its own repository. The request carries no token and no cookie, and it happens at most once every half hour (an alarm every six hours, and when a panel opens). Only the version, the address of the release page and the date of the release are kept, in the extension's own storage on your computer. The **private build** then downloads the release itself from `github.com` (through GitHub's own download hosts) when you press Update; the **store build** never downloads code.
 - To use an account sign-in (ChatGPT, Claude or Grok), the extension contacts the respective provider's sign-in and session services: OpenAI's Codex device-code and token endpoints, Anthropic's authorize page at `claude.ai` and its token endpoint at `platform.claude.com`, and xAI's device-code endpoints at `auth.x.ai`. It also reads the public version number of OpenAI's Codex CLI from the npm registry; no user data is sent in that request.
 - The agent's "web search" step opens a Google search results page in the tab it controls, the same as you searching yourself.
 

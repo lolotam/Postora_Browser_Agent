@@ -348,7 +348,7 @@ export class SessionRunner {
    * is the standalone one: it starts at Ask first, changes its mode by itself
    * and says nothing about a profile.
    */
-  constructor({ meta, body, color, isTakenByOther, onSessionsChanged, initialAccessMode = ASK_FIRST, onAccessModeChange = null, getProfileAccess = null, askUserTimeoutMs = ASK_USER_TIMEOUT_MS }) {
+  constructor({ meta, body, color, isTakenByOther, onSessionsChanged, initialAccessMode = ASK_FIRST, onAccessModeChange = null, getProfileAccess = null, canStartTask = null, askUserTimeoutMs = ASK_USER_TIMEOUT_MS }) {
     this.id = meta.id;
     this.askUserTimeoutMs = askUserTimeoutMs;
     this.lastActiveAt = Date.now();
@@ -375,6 +375,11 @@ export class SessionRunner {
     // remembers. Both are the worker's; null means the standalone runner.
     this.onAccessModeChange = typeof onAccessModeChange === 'function' ? onAccessModeChange : null;
     this.getProfileAccess = typeof getProfileAccess === 'function' ? getProfileAccess : null;
+    // Whether a task may start at all. The worker refuses a task while it
+    // updates the extension: the reload would end the task in the middle.
+    this.canStartTask = typeof canStartTask === 'function' ? canStartTask : null;
+    // The refusal while the extension updates itself is said once.
+    this.updateRefusalSaid = false;
     this.ports = new Set();
     // The live panels that may ask for the access mode, and the listeners
     // this runner left on each port, so a port that goes away takes its
@@ -537,6 +542,25 @@ export class SessionRunner {
     this.broadcast({ type: 'project-state', project });
   }
   // @store-strip-end
+
+  /**
+   * Whether a task may start at all. The worker refuses a task while it
+   * updates the extension: the reload would end the task in the middle.
+   */
+  taskAllowed() {
+    return !this.canStartTask || this.canStartTask();
+  }
+
+  /**
+   * The words of a refusal while the extension updates itself. They are said
+   * once: a queue of waiting messages must not produce a line for each of
+   * them.
+   */
+  refuseForUpdate(message) {
+    if (this.updateRefusalSaid) return;
+    this.updateRefusalSaid = true;
+    this.emit({ type: 'error', message });
+  }
 
   /**
    * The access mode of this session.
@@ -955,6 +979,12 @@ export class SessionRunner {
     const item = this.inbox.find((m) => m.id === id);
     if (!item) return;
     if (!this.running) {
+      if (!this.taskAllowed()) {
+        // The message stays queued: it is not lost, and the user is told
+        // once why it did not start.
+        this.refuseForUpdate('The extension is updating right now. Your message waits for the update to finish.');
+        return;
+      }
       this.dropMessage(id);
       if (item.compact) this.compactAndSettle({ focus: item.compact.focus });
       else this.start(item.model || item.text, { display: item.text, images: item.images, attached: item.attached });
@@ -1198,6 +1228,12 @@ export class SessionRunner {
   drainInbox(keep = new Set()) {
     const texts = this.inbox.filter((m) => !m.compact && !keep.has(m.id));
     if (!texts.length || this.disposed || this.running) return;
+    if (!this.taskAllowed()) {
+      // The messages stay queued: they are not lost, and the user is told
+      // once why they did not start.
+      this.refuseForUpdate('The extension is updating right now. Your messages wait for the update to finish.');
+      return;
+    }
     const next = texts.map((m) => m.model || m.text).join('\n\n');
     const nextImages = texts.flatMap((m) => m.images ?? []);
     const nextShown = texts.map((m) => m.text).join('\n\n');
@@ -1213,6 +1249,15 @@ export class SessionRunner {
       this.emit({ type: 'error', message: 'A task is already running in this session. Stop it first.' });
       return;
     }
+    // The extension may be updating itself. A task that starts now would be
+    // ended by the reload in the middle of it, so it is refused here: this is
+    // the path every task takes, and a message that waited for the session to
+    // load comes through it as well.
+    if (!this.taskAllowed()) {
+      this.refuseForUpdate('The extension is updating right now. Wait for the update to finish, then try again.');
+      return;
+    }
+    this.updateRefusalSaid = false;
     const shown = display || text;
     const attachedImages = Array.isArray(images) ? images : [];
     // The connectors the user attached to this chat came with the task. They
