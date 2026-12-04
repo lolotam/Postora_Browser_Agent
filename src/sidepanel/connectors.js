@@ -286,7 +286,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   // True only while the open form's own submit is awaiting the worker; it is
   // released when that form closes, while dialogSigningIn (the panel-wide
   // OAuth lock) lasts until onboarding finishes.
-  let dialogSubmitting = false;
+  let dialogSubmitting = null;
   let listLoadFailed = false;
   // Connector card id whose inline name/email editor is open inside Connected.
   let editingCardId = '';
@@ -1063,7 +1063,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    * is approving, are never taken over.
    */
   function canTakeFocus(id) {
-    return !approvingReview && !reviewing && (!state.current || state.current === id);
+    // An open setup form keeps the page: async onboarding never retargets it.
+    return !approvingReview && !reviewing && !el.dialog?.open && (!state.current || state.current === id);
   }
 
   /** Whether an async OAuth failure may open the setup dialog without overwriting another form. */
@@ -2195,19 +2196,26 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const presetSetup = activePreset;
     const stageDraft = Boolean(!editing && signInAfter && authType === 'oauth' && presetDraftMode);
     hide(el.dialogError);
+    // A submit already in flight owns the dialog: no second submit, of any kind.
+    if (dialogSubmitting) return;
+    const submitOwner = Symbol('dialog-submit');
+    const releaseSubmit = () => { if (dialogSubmitting === submitOwner) dialogSubmitting = null; };
     // @store-strip-start
     // A local connector is saved with its program: it is saved off, and with
     // no approval. The program starts later, from its own page.
     if (dialogTab === 'local') {
-      await saveLocalDialog();
+      dialogSubmitting = submitOwner;
+      try {
+        await saveLocalDialog();
+      } finally {
+        releaseSubmit();
+      }
       return;
     }
     // @store-strip-end
     const willSignInOAuth = Boolean(!editing && signInAfter && authType === 'oauth');
-    // A submit already in flight owns the dialog: no second submit, of any kind.
-    if (dialogSubmitting) return;
     if (willSignInOAuth && isOAuthBusy()) return;
-    dialogSubmitting = true;
+    dialogSubmitting = submitOwner;
     if (willSignInOAuth) {
       dialogSigningIn = true;
       renderList();
@@ -2256,7 +2264,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       presetDraftMode = false;
       resetPresetDialogLocks();
       closeDialog(el.dialog);
-      dialogSubmitting = false;
+      releaseSubmit();
       // Nothing the user typed stays in the page: not the key, and not an
       // address that may hold a secret.
       if (el.tokenInput) el.tokenInput.value = '';
@@ -2351,7 +2359,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     } catch (error) {
       show(el.dialogError, messageOf(error));
     } finally {
-      dialogSubmitting = false;
+      releaseSubmit();
       if (willSignInOAuth) {
         dialogSigningIn = false;
         renderList();
