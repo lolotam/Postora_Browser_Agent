@@ -944,17 +944,16 @@ async function runVoiceScenario(context, extensionId) {
       },
     }), base);
     await panel.reload();
+    // The first session lookup lands shortly after the reload; it owns the
+    // screens (a session change closes the voice screen), so wait for it while
+    // the panel is still foregrounded before opening the target page.
+    await panel.waitForFunction(() => (document.getElementById('sessionTitle')?.textContent ?? '') !== '', null, { timeout: 15000 });
 
     target = await context.newPage();
     await target.goto(`${base}/voice`);
     await target.bringToFront();
 
     const failures = [];
-
-    // The first session lookup lands shortly after the reload; it owns the
-    // screens (a session change closes the voice screen), so the layout below
-    // is only driven once it has settled.
-    await panel.waitForFunction(() => (document.getElementById('sessionTitle')?.textContent ?? '') !== '', { timeout: 15000 });
 
     // The composer microphone opens the voice screen.
     await panel.click('#voiceToggle');
@@ -1934,7 +1933,15 @@ async function main() {
     executablePath: process.env.CHROMIUM_PATH || undefined,
     // The default headless shell cannot load extensions; full Chromium in new headless mode can.
     channel: process.env.CHROMIUM_PATH ? undefined : 'chromium',
-    args: [`--disable-extensions-except=${EXTENSION_DIR}`, `--load-extension=${EXTENSION_DIR}`],
+    args: [
+      `--disable-extensions-except=${EXTENSION_DIR}`,
+      `--load-extension=${EXTENSION_DIR}`,
+      // A window that is in the background is throttled on Windows, and a
+      // throttled panel stalls the checks that wait for a page to settle.
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-features=CalculateNativeWinOcclusion',
+    ],
   });
   try {
     // Wake the extension from a real surface instead of requiring an unsolicited

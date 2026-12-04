@@ -34,8 +34,10 @@
 //
 // A connector call is an operation like any other, with two kinds of its own.
 // A tool of a connector is a write until the registry says it is a read the
-// user marked by hand, and a write always asks: Full access covers the
-// browser, never a server the user added.
+// user marked by hand, and a write asks: Full access covers the browser, never
+// a server the user added. The one write Full access runs without a card is a
+// tool the user set to "needs approval" — the mode they chose for a session
+// that is unattended, and nothing else.
 
 export const ASK_FIRST = 'ask-first';
 export const FULL_ACCESS = 'full-access';
@@ -820,9 +822,11 @@ export class AccessAuthority {
    * A connector is a world of its own here. A read the user marked "reads
    * only" runs without a card in every mode. A write asks in every mode,
    * Full access included: Full access covers the browser, never a server the
-   * user added. A call with more arguments than a card can show is refused
-   * before anything is asked, so the user never approves a value they cannot
-   * see.
+   * user added. The one exception is a tool the user set to "needs approval",
+   * which Full access runs without a card as long as its arguments fit in
+   * CONNECTOR_ARGS_MAX_BYTES. A call with more arguments than that is refused
+   * before any mode is looked at, so the user never approves a value they
+   * cannot see.
    *
    * The command's signal is honoured in every mode: a command that was
    * aborted gets no permit, and a permit that was already issued is
@@ -849,7 +853,7 @@ export class AccessAuthority {
       // small: it runs without a card in every mode.
       return { permit: this.#issuePermit(op, 'connector-read', signal), reason: null, source: 'connector-read' };
     }
-    if (this.#mode === FULL_ACCESS && op.kind !== CONNECTOR_WRITE && !op.localConnector) {
+    if (this.#mode === FULL_ACCESS && !op.localConnector && (op.kind !== CONNECTOR_WRITE || this.#connectorAllowsFullAuto(op))) {
       return { permit: this.#issuePermit(op, 'full-access', signal), reason: null, source: 'full-access' };
     }
     const { promise } = this.requestApproval({
@@ -1039,12 +1043,40 @@ export class AccessAuthority {
       return CONNECTOR_WRITE;
     }
     if (!facts || typeof facts !== 'object') return CONNECTOR_WRITE;
-    if (facts.access !== 'read') return CONNECTOR_WRITE;
     if (facts.pinned !== true) return CONNECTOR_WRITE;
-    if (facts.userMarked !== true) return CONNECTOR_WRITE;
     if (facts.askEveryCall !== false) return CONNECTOR_WRITE;
+    if (facts.access !== 'read' || facts.userMarked !== true) return CONNECTOR_WRITE;
     if (jsonSize(toolArgs) > CONNECTOR_READ_ARGS_MAX_BYTES) return CONNECTOR_WRITE;
     return CONNECTOR_READ;
+  }
+
+  /**
+   * Whether Full access may run a connector write without a card.
+   *
+   * Only a tool the user set to "needs approval" does: that mode says the
+   * user wants to be asked while they are there, and not while the session
+   * runs unattended. Every other mode of a tool asks, however big the
+   * arguments are, and a lookup that fails knows nothing.
+   *
+   * The lookup is asked about the tool as it is now, so a tool that was moved
+   * to "always ask" since a permit was issued takes that permit back.
+   */
+  #connectorAllowsFullAuto(op) {
+    if (op.localConnector || typeof this.#connectorLookup !== 'function') return false;
+    let facts = null;
+    try {
+      facts = this.#connectorLookup({
+        action: op.action,
+        args: toolArguments(op.action, op.args),
+        connector: op.connector,
+        tool: namedTool(op.action, op.args, op.connector),
+        connectorRef: namedConnector(op.action, op.args),
+      });
+    } catch {
+      // A lookup that fails knows nothing about the tool.
+      return false;
+    }
+    return Boolean(facts && facts.pinned === true && facts.askEveryCall === false && facts.permission === 'needs-approval');
   }
 
   /** Whether an operation is the one a permit was issued for. */
@@ -1056,6 +1088,9 @@ export class AccessAuthority {
     if (!sameValue(op.args, record.args)) return false;
     if (!sameValue(op.connector, record.connector)) return false;
     if (op.argsHash !== record.argsHash) return false;
+    // A write that Full access ran is only still allowed while the tool is
+    // the one that mode covers: moving it to "always ask" takes the permit.
+    if (record.source === 'full-access' && op.kind === CONNECTOR_WRITE && !this.#connectorAllowsFullAuto(op)) return false;
     return true;
   }
 

@@ -82,6 +82,12 @@ export function toolAlias(slug, tool) {
 /** The longest display name a connector can have. */
 const NAME_MAX = 64;
 
+/** The longest account email a connector keeps. */
+const ACCOUNT_EMAIL_MAX = 160;
+
+/** The permission modes a tool of a connector can hold. */
+const TOOL_MODES = ['always-allow', 'needs-approval', 'always-ask', 'blocked'];
+
 /** Characters that do not show, or that reorder the text around them. */
 const HIDDEN_NAME_CHARS = /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060-\u206F\uFEFF]/g;
 
@@ -96,6 +102,36 @@ export function cleanName(name) {
 /** The form of a name that is compared. */
 export function nameKey(name) {
   return cleanName(name).toLowerCase();
+}
+
+/**
+ * The email of the account of a connector, as it is kept: hidden and control
+ * characters taken out, the ends trimmed, and no more than 160 characters.
+ *
+ * A value that is not a string is no email at all, so the caller can tell an
+ * email the user typed — an empty one included, which says that the user
+ * cleared it — from a connector that never had one.
+ */
+export function cleanAccountEmail(value) {
+  if (typeof value !== 'string') return undefined;
+  return value.replace(HIDDEN_NAME_CHARS, ' ').trim().slice(0, ACCOUNT_EMAIL_MAX);
+}
+
+/**
+ * The permission mode of every tool of a connector, as it is kept: a plain
+ * object whose keys are the names the server gave the tools and whose values
+ * are one of the four modes. A name that cannot be a key of a plain map, and
+ * a value that is not a mode, are left out.
+ */
+export function normalizeToolModes(raw) {
+  if (!isObject(raw)) return {};
+  const modes = {};
+  for (const [tool, value] of Object.entries(raw)) {
+    if (!safeKey(tool)) continue;
+    if (!TOOL_MODES.includes(value)) continue;
+    modes[tool] = value;
+  }
+  return modes;
 }
 
 /** True for a key that can be stored in a map without touching the prototype. */
@@ -218,6 +254,15 @@ export function normalizeConnector(raw) {
       ...(raw.local.argsOmitted === true ? { argsOmitted: true } : {}),
     };
   }
+  // The email the user typed is kept as it is, an empty one included: an
+  // empty one says that the user cleared it, which is not the same as never
+  // having typed one. A connector that has none keeps no key at all.
+  if (typeof raw.accountEmail === 'string') item.accountEmail = cleanAccountEmail(raw.accountEmail);
+  // The modes of the tools travel with the connector, so a backup and a
+  // restore keep what the user chose. They are only written when there is
+  // one, so an item that never had a mode stays the shape it was.
+  const toolModes = normalizeToolModes(raw.toolModes);
+  if (Object.keys(toolModes).length) item.toolModes = toolModes;
   // A slug that is there but unusable makes the item malformed: it would
   // change the names of its tools. A missing one is derived.
   if (raw.slug !== undefined && !validSlug(raw.slug)) return null;
@@ -246,7 +291,7 @@ function normalizeAuth(raw) {
  * when it was approved, and the tools it covered. An empty fingerprint means
  * the connector is not approved.
  */
-function normalizePinned(raw) {
+export function normalizePinned(raw) {
   return {
     fingerprint: typeof raw?.fingerprint === 'string' ? raw.fingerprint : '',
     approvedAt: Number.isFinite(raw?.approvedAt) ? raw.approvedAt : 0,
@@ -267,24 +312,38 @@ function normalizeToolList(raw) {
 
 /**
  * The user's own choices per tool: whether the tool is on, whether it only
- * reads, and the name it is called by. The alias is derived again from the
- * slug and the tool name, so an alias that came from a file is never trusted.
- * The reference is the fingerprint of the tool list the choice came from, so
- * a tool that changed its meaning does not inherit the mark.
+ * reads, the name it is called by and the permission mode it was given. The
+ * alias is derived again from the slug and the tool name, so an alias that
+ * came from a file is never trusted. The reference is the fingerprint of the
+ * tool list the choice came from, so a tool that changed its meaning does not
+ * inherit the mark — and the mode is bound to that same list.
  */
 export function normalizeToolPrefs(raw, slug, previous = {}) {
   if (!isObject(raw)) return {};
   const prefs = {};
   for (const [tool, value] of Object.entries(raw)) {
     if (!safeKey(tool)) continue;
+    const mode = modeOf(value, previous[tool]);
     prefs[tool] = {
       enabled: value?.enabled === true,
       access: value?.access === 'read' ? 'read' : 'write',
       alias: toolAlias(slug, tool),
       reference: referenceOf(value, previous[tool]),
+      ...(mode ? { mode } : {}),
     };
   }
   return prefs;
+}
+
+/**
+ * The permission mode a preference carries. A change that names no mode of
+ * its own keeps the one the connector already had for that list, so moving a
+ * switch never drops the mode the user chose. A mode the design does not know
+ * is no mode at all.
+ */
+function modeOf(value, previous) {
+  if (TOOL_MODES.includes(value?.mode)) return value.mode;
+  return TOOL_MODES.includes(previous?.mode) ? previous.mode : '';
 }
 
 /**

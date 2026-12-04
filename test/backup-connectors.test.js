@@ -29,7 +29,7 @@ const {
   restoreFromDrive,
 } = await import('../src/lib/drive-backup.js');
 const { mergeSettings } = await import('../src/lib/settings.js');
-const { addConnector, readConnectors } = await import('../src/connectors/store.js');
+const { addConnector, readConnectors, updateConnector } = await import('../src/connectors/store.js');
 const { endpointHash, prefsForTools } = await import('../src/connectors/model.js');
 
 // A second copy of the store, the way a second panel has its own copy.
@@ -393,6 +393,37 @@ test('an address the file left out keeps its secret mark and the local address, 
   assert.equal(item.remote.secretAddress, true);
   assert.equal(item.auth.token, 'tok-local1', 'the file credential is not paired with a reconstructed address');
   assert.equal(local[`connectorAuth.${id}`], undefined, 'the file sign-in record is not written');
+});
+
+test('a backup carries the account email and the modes of the tools, an email the user cleared included', async () => {
+  const typed = await addConnector({ ...draft({ name: 'Typed' }), accountEmail: 'ops@postora.cloud' });
+  const cleared = await addConnector(draft({ name: 'Cleared' }));
+  // The user approved a list and gave a mode to one of its tools, and
+  // cleared the email of the other connector.
+  await updateConnector(typed.item.id, {
+    pinned: { fingerprint: 'sha256:list', approvedAt: 1, tools: { list_repos: { enabled: true, access: 'write' } } },
+    toolPrefs: { list_repos: { enabled: true, access: 'write', reference: 'sha256:list', mode: 'needs-approval' } },
+    toolModes: { list_repos: 'needs-approval' },
+  }, { revision: cleared.revision });
+  await updateConnector(cleared.item.id, { accountEmail: '' }, { revision: cleared.revision + 1 });
+
+  const produced = await exportBackup();
+  assert.equal(produced.connectors[typed.item.id].accountEmail, 'ops@postora.cloud', 'the email the user typed is in the file');
+  assert.equal(produced.connectors[cleared.item.id].accountEmail, '', 'an email the user cleared is in the file as empty');
+  assert.deepEqual(produced.connectors[typed.item.id].toolModes, { list_repos: 'needs-approval' }, 'the modes of the tools are in the file');
+  assert.equal(produced.connectors[typed.item.id].toolPrefs.list_repos.mode, 'needs-approval', 'the mode of the preference is in the file');
+
+  for (const key of Object.keys(local)) delete local[key];
+  await importBackup(produced);
+
+  const read = await readConnectors();
+  const back = read.items.find((one) => one.name === 'Typed');
+  const empty = read.items.find((one) => one.name === 'Cleared');
+  assert.equal(back.accountEmail, 'ops@postora.cloud', 'the email comes back with its connector');
+  assert.equal(empty.accountEmail, '', 'an email the user cleared stays cleared');
+  assert.deepEqual(back.toolModes, { list_repos: 'needs-approval' }, 'the modes of the tools come back');
+  assert.equal(back.toolPrefs.list_repos.mode, 'needs-approval', 'the mode of the preference comes back');
+  assert.equal(back.pinned.fingerprint, '', 'and the connector still comes back un-approved');
 });
 
 test('a kept key never changes the sign-in method of the file', async () => {

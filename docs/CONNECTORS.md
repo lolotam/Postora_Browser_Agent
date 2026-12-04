@@ -119,6 +119,19 @@ by a simple one, and the tool is marked.
 
 ### How the agent asks permission
 
+Every tool of an approved list has one of four permissions, and you set it per
+tool on the page of the connector. The bulk menu of a group sets only the
+three that still ask; the cardless one is never offered there, because a group
+follows the `readOnlyHint` of the server and that hint alone never lets a tool
+run without a card.
+
+| Permission | Supervised | Auto | Full access |
+|---|---|---|---|
+| **Always allow (reads only)** — a remote tool you marked Reads only, from an approved list, with 2 KB of arguments or less, and **Ask before every call** off | No card | No card | No card |
+| **Needs approval** | Card | Card | No card, up to 64 KB of arguments, when **Ask before every call** is off |
+| **Always ask** | Card | Card | Card |
+| **Blocked** | Not offered | Not offered | Not offered |
+
 | What the agent calls | Card? |
 |---|---|
 | A remote tool you marked **Reads only**, from an approved list, with small arguments (2 KB or less), when **Ask before every call** is off | No card |
@@ -129,11 +142,16 @@ by a simple one, and the tool is marked.
   the destination, the tool and the arguments in full. Press **Allow once** or
   **Deny**. An answer covers one call. A different connector, address, tool,
   list or arguments needs a new card.
-- **Full access does not change this for connectors.** Writes and every local
-  call still ask in Full access. (Full access still skips the card for the
-  existing local tools of the private build, such as PowerShell. That is a
-  separate decision of the owner.)
-- Arguments over 64 KB are refused, because a card never cuts what you approve.
+- **Full access never skips the card for a tool set to Always ask, or for any
+  local connector.** On a remote server you added, it skips the card only for
+  **Always allow (reads only)** (2 KB of arguments or less, **Ask before every
+  call** off) and for **Needs approval** (64 KB of arguments or less, **Ask
+  before every call** off). (Full access still skips the card for the existing
+  local tools of the private build, such as PowerShell. That is a separate
+  decision of the owner.)
+- Arguments over 64 KB (`CONNECTOR_ARGS_MAX_BYTES`) are refused before any
+  permission is looked at, because a card never cuts what you approve. That
+  holds for **Needs approval** in Full access as well.
 - If you change the connector in Settings while a card is open, the call fails
   with "This connector changed…" and needs a new card.
 - The fast layer never reaches connectors, and that includes fast-only voice
@@ -404,6 +422,18 @@ These limits are known and open (see issue #99 on GitHub):
 
 ### الوكيل بيطلب الإذن إزاي
 
+كل أداة في قائمة معتمدة ليها واحد من أربع صلاحيات، وإنت اللي بتحددها لكل أداة
+من صفحة الموصّل. القايمة الجماعية للمجموعة بتحدد بس التلاتة اللي لسه بيسألوا؛
+الصلاحية اللي من غير بطاقة مش متاحة فيها، لأن المجموعة بتمشي على تلميح
+`readOnlyHint` من الخادم، والتلميح لوحده عمره ما خلّى أداة تشتغل من غير بطاقة.
+
+| الصلاحية | إشراف | تلقائي | وصول كامل |
+|---|---|---|---|
+| **سماح دائماً (بيقرأ بس)** — أداة بعيدة علّمتها «بيقرأ بس»، من قائمة معتمدة، ووسائطها 2 كيلوبايت أو أقل، و«اسأل قبل كل نداء» مقفول | من غير بطاقة | من غير بطاقة | من غير بطاقة |
+| **يحتاج موافقة** | بطاقة | بطاقة | من غير بطاقة، لحد 64 كيلوبايت وسائط، و«اسأل قبل كل نداء» مقفول |
+| **اسأل دائماً** | بطاقة | بطاقة | بطاقة |
+| **محظور** | مش متاحة | مش متاحة | مش متاحة |
+
 | الوكيل بينادي على إيه | بطاقة؟ |
 |---|---|
 | أداة بعيدة علّمتها **بيقرأ بس**، من قائمة معتمدة، ومدخلاتها صغيرة (2 كيلوبايت أو أقل)، و**اسأل قبل كل نداء** مقفول | من غير بطاقة |
@@ -413,10 +443,15 @@ These limits are known and open (see issue #99 on GitHub):
 - البطاقة بتقول **اسمح بهذا الإجراء؟** وبتعرض اسم الموصّل ونوعه، والوجهة،
   والأداة، والوسائط كاملة. اضغط **اسمح مرة واحدة** أو **ارفض**. الإجابة بتخص
   نداء واحد. موصّل أو عنوان أو أداة أو قائمة أو وسائط مختلفة محتاجة بطاقة جديدة.
-- **الوصول الكامل ما بيغيّرش ده للموصّلات.** الكتابة وكل نداء محلي بيسألوا
-  حتى في الوصول الكامل. (الوصول الكامل لسه بيعدّي أدوات النسخة الخاصة
-  الموجودة من قبل، زي PowerShell، من غير بطاقة. دا قرار منفصل من المالك.)
-- الوسائط اللي فوق 64 كيلوبايت بتترفض، لأن البطاقة ما بتقصّش اللي بتوافق عليه.
+- **الوصول الكامل عمره ما بيعدّي البطاقة لأداة متضبططة على «اسأل دائماً»، ولا
+  لأي نداء لموصّل محلي.** على خادم بعيد إنت ضفته، بيعدّي البطاقة بس لـ
+  **سماح دائماً (بيقرأ بس)** (2 كيلوبايت وسائط أو أقل، و«اسأل قبل كل نداء»
+  مقفول) ولـ **يحتاج موافقة** (64 كيلوبايت وسائط أو أقل، و«اسأل قبل كل نداء»
+  مقفول). (الوصول الكامل لسه بيعدّي أدوات النسخة الخاصة الموجودة من قبل، زي
+  PowerShell، من غير بطاقة. دا قرار منفصل من المالك.)
+- الوسائط اللي فوق 64 كيلوبايت (`CONNECTOR_ARGS_MAX_BYTES`) بتترفض قبل ما
+  أي صلاحية تتراجع، لأن البطاقة ما بتقصّش اللي بتوافق عليه. ده بيسري كمان على
+  **يحتاج موافقة** في الوصول الكامل.
 - لو غيّرت الموصّل في الإعدادات والبطاقة مفتوحة، النداء بيفشل بـ «This
   connector changed…» ومحتاج بطاقة جديدة.
 - الطبقة السريعة ما بتوصلش للموصّلات أبدًا، وده يشمل وضع الصوت «سريع بس».

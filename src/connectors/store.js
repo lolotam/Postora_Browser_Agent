@@ -22,6 +22,7 @@
 // therefore always the list that is stored.
 
 import {
+  cleanAccountEmail,
   cleanName,
   endpointHash,
   secretIdentityHash,
@@ -31,6 +32,8 @@ import {
   newConnectorId,
   normalizeConnectors,
   normalizeConnector,
+  normalizePinned,
+  normalizeToolModes,
   normalizeToolPrefs,
   slugFor,
   blankValues,
@@ -107,7 +110,11 @@ export async function addConnector(draft) {
   return serial(async () => {
     const record = await readRaw();
     const item = buildItem(draft, record);
-    record.items = [...record.items, item];
+    // The email of the account is written with the connector itself, so a
+    // connector never exists for a moment without the one the user typed.
+    const accountEmail = cleanAccountEmail(draft?.accountEmail);
+    const raw = accountEmail !== undefined && accountEmail !== '' ? { ...item, accountEmail } : item;
+    record.items = [...record.items, raw];
     const saved = await writeRaw(record);
     return { revision: saved.revision, item };
   });
@@ -223,6 +230,19 @@ async function updateItem(id, patch, revision, guard) {
   // turns a remote connector into a local one.
   const shown = normalizeConnector(current);
   const next = { ...current, ...patch, id: current.id, kind: current.kind, slug: shown.slug };
+  // The email of the account is kept as it is: an empty one says that the
+  // user cleared it, and a change that names none leaves the stored one
+  // alone. A value that is not a string takes the email away.
+  if (Object.hasOwn(patch, 'accountEmail')) {
+    const email = cleanAccountEmail(patch.accountEmail);
+    if (email === undefined) delete next.accountEmail;
+    else next.accountEmail = email;
+  }
+  // The modes of the tools are written as they come, with anything that is
+  // not one of the four modes taken out.
+  if (Object.hasOwn(patch, 'toolModes')) next.toolModes = normalizeToolModes(patch.toolModes);
+  // A pin that comes with a change is written in the shape the model reads.
+  if (Object.hasOwn(patch, 'pinned')) next.pinned = normalizePinned(patch.pinned);
   if (patch.remote !== undefined && current.kind !== 'remote') {
     throw new ConnectorStoreError('This connector is not remote.', { code: 'invalid' });
   }
@@ -251,6 +271,12 @@ async function updateItem(id, patch, revision, guard) {
       || shown.auth.type !== after.auth.type);
   if (destinationChanged) {
     next.pinned = {};
+    // The modes of the tools belonged to the tools of the old destination:
+    // a tool of the new one is not the tool the user chose a mode for.
+    delete next.toolModes;
+    // And so do the preferences: a choice that was made for the tools of
+    // the old destination is no choice for the tools of the new one.
+    next.toolPrefs = {};
     // New credentials in the same change are the user's own and stay; only
     // the old ones are blanked.
   }
@@ -273,8 +299,9 @@ async function updateItem(id, patch, revision, guard) {
   }
   // The alias of a tool is derived again, so one that came from a file is
   // never trusted. The list a preference came from is kept, so a change of
-  // one tool does not drop the mark of the others.
-  if (patch.toolPrefs !== undefined) next.toolPrefs = normalizeToolPrefs(patch.toolPrefs, current.slug, current.toolPrefs);
+  // one tool does not drop the mark of the others. A new destination is no
+  // change of one tool: nothing of the old destination is kept.
+  if (patch.toolPrefs !== undefined) next.toolPrefs = normalizeToolPrefs(patch.toolPrefs, current.slug, destinationChanged ? {} : current.toolPrefs);
   // A change that leaves the connector incomplete is refused, so a broken
   // item never reaches the list.
   const clean = normalizeConnector(next);

@@ -23,7 +23,8 @@ import { sharedAuthProvider } from '../connectors/auth.js';
 import { createConnectorRegistry } from '../connectors/registry.js';
 import { validateConnectorUrl, addressNeedsConfirmation } from '../connectors/http-transport.js';
 import { freeName, parseImport } from '../connectors/import.js';
-import { nameKey } from '../connectors/model.js';
+import { nameKey, secretIdentityHash } from '../connectors/model.js';
+import { REMOTE_PRESETS, canonicalPresetUrl } from '../connectors/remote-presets.js';
 
 /** The sign-in methods a connector can use. */
 const AUTH_TYPES = new Set(['none', 'bearer', 'headers', 'oauth']);
@@ -51,11 +52,22 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    */
   async function list() {
     const { revision, items } = await readConnectors();
-    const flags = await registry.readFlags();
+    const meta = typeof registry.readMeta === 'function'
+      ? await registry.readMeta()
+      : { flags: await registry.readFlags(), emails: {}, toolModes: {} };
+    const flags = meta.flags ?? {};
+    const emails = meta.emails ?? {};
     const state = registry.state();
     const connectors = [];
     for (const item of items) {
-      connectors.push(view(item, state, flags, await authStateOf(item)));
+      connectors.push(await view(
+        item,
+        state,
+        flags,
+        await authStateOf(item),
+        Object.hasOwn(emails, item.id),
+        emails[item.id] ?? '',
+      ));
     }
     return {
       revision,
@@ -69,11 +81,22 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    * The status and the error come from the registry: they are what the last
    * test found. A list that changed since the approval is named as such, so
    * the page can ask for a new review.
+   *
+   * The email of the account is the one the user typed when there is one — an
+   * empty one says that the user cleared it — and the one of the sign-in
+   * otherwise.
+   *
+   * The page is also given the hash of the whole destination, query included,
+   * and the fingerprint of the list the server shows now. Neither holds a
+   * secret — the hash is one way, and the fingerprint is taken over the tools
+   * — and together they let the page tell that the list it is showing is the
+   * list it was shown.
    */
-  function view(item, state, flags, auth = null) {
+  async function view(item, state, flags, auth = null, hasExplicitEmail = false, rawEmail = '') {
     const entry = (state?.connectors ?? []).find((one) => one.id === item.id) ?? null;
     const pinned = typeof item.pinned?.fingerprint === 'string' && item.pinned.fingerprint !== '';
     const fingerprint = entry?.fingerprint ?? '';
+    const accountEmail = String(hasExplicitEmail ? rawEmail : (auth?.email || '')).trim();
     return {
       id: item.id,
       name: item.name,
@@ -81,6 +104,11 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       enabled: item.enabled === true,
       address: addressOf(item),
       addressSecret: item.remote?.secretAddress === true,
+      accountEmail,
+      // The entry of the catalog this connector is, or '' when it is not one
+      // of them: an address that carries a query is never the address of a
+      // catalog entry.
+      presetId: presetIdOf(item),
       authType: item.auth?.type ?? 'none',
       // The fact that a key is stored, never the key itself.
       hasKey: hasKeyOf(item),
@@ -96,6 +124,12 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       // The id of the review of the list of the tools: it is used once, and
       // the approval has to come back with it.
       reviewId: entry?.reviewId ?? '',
+      // The fingerprint of the list the server shows now, and the hash of the
+      // whole destination: an address whose query changed on the same path is
+      // another destination, and the page may not keep the choices it made
+      // for the old one.
+      listFingerprint: fingerprint,
+      destinationHash: await secretIdentityHash(item),
       // The state of the sign-in: what the page shows. Never a token.
       auth: auth ?? emptyAuthState(),
       // @store-strip-start
@@ -144,6 +178,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
         issuerHost: hostOf(state?.issuer),
         clientId: String(state?.clientId ?? ''),
         expiresAt: Number.isFinite(state?.expiresAt) ? state.expiresAt : 0,
+        email: typeof state?.email === 'string' ? state.email : '',
       };
     } catch {
       // A sign-in that cannot be read is a sign-in the page says nothing
@@ -197,11 +232,13 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       error.code = 'confirm-address';
       throw error;
     }
+    const accountEmail = String(draft?.accountEmail ?? '').replace(/[\r\n\u0000\u0008]/g, ' ').trim().slice(0, 160);
     const { item } = await addConnector({
       name,
       kind: 'remote',
       remote: { url, secretAddress: draft?.secretAddress === true },
       auth: authOf(draft),
+      accountEmail,
     });
     const answer = await list();
     return { ...answer, id: item.id };
@@ -217,6 +254,49 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    */
   async function update(id, patch = {}) {
     const wanted = connectorId(id);
+    if (patch.disconnect === true) {
+      const { items } = await readConnectors();
+      const item = items.find((one) => one.id === wanted);
+      if (!item) throw new Error('This connector is gone.');
+      const oauth = (item.auth?.type ?? 'none') === 'oauth';
+      if (oauth) {
+        // A sign-in that is gone is not the sign-in the approval was given
+        // to: the next sign-in may be another account of the same server, and
+        // it may answer with the very same list. The approval, the modes and
+        // the preferences of the tools go with the sign-in, so that account
+        // is reviewed from the start.
+        await updateConnector(wanted, {
+          enabled: false,
+          pinned: {},
+          toolModes: {},
+          toolPrefs: {},
+          // An email the user typed belonged to the account that is gone:
+          // the next account shows its own.
+          accountEmail: undefined,
+        }, { revision: patch.revision });
+      } else {
+        // A connector that signs in with nothing keeps what the user chose:
+        // disconnecting it is only switching it off.
+        await setConnectorEnabled(wanted, false, { revision: patch.revision });
+      }
+      // The connector is off, so the registry lets go of what it held: no
+      // session stays open for a connector the user disconnected. A
+      // registry that cannot let go must never keep the credential of the
+      // user: the sign-out goes through all the same, and the failure is
+      // reported afterwards.
+      let cleanupError = null;
+      try {
+        await registry.refreshOne(wanted, { force: false, connect: false });
+        await registry.closeClient(wanted);
+      } catch (err) {
+        cleanupError = err;
+      }
+      if (oauth) {
+        await auth.signOut(item);
+      }
+      if (cleanupError) throw cleanupError;
+      return list();
+    }
     if (patch.enabled !== undefined) {
       await setConnectorEnabled(wanted, patch.enabled === true, { revision: patch.revision });
       // A connector that was switched on is connected right away, so the page
@@ -263,6 +343,9 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     // @store-strip-end
     const next = {};
     if (typeof patch.name === 'string' && patch.name.trim()) next.name = patch.name.trim();
+    if (patch.accountEmail !== undefined) {
+      next.accountEmail = String(patch.accountEmail ?? '').replace(/[\r\n\u0000\u0008]/g, ' ').trim().slice(0, 160);
+    }
     if (typeof patch.address === 'string' && patch.address.trim()) {
       const url = patch.address.trim();
       validateConnectorUrl(url);
@@ -273,14 +356,19 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       }
       next.remote = { url, secretAddress: patch.secretAddress === true };
     }
-    const auth = authAfter(item, patch);
-    if (auth) next.auth = auth;
+    const nextAuth = authAfter(item, patch);
+    if (nextAuth) next.auth = nextAuth;
     if (!Object.keys(next).length) return list();
     if (next.auth || next.remote) {
       // A new destination or a new sign-in is a new server to the user: the
       // approval of the old tool list does not carry over, and the sign-in
-      // that belonged to it is gone.
+      // that belonged to it is gone. The modes and the preferences of the
+      // tools were chosen for the tools of the old one, so they go as well —
+      // a new key on the same address must not bring back a tool that ran
+      // without a card.
       next.pinned = {};
+      next.toolModes = {};
+      next.toolPrefs = {};
     }
     await updateConnector(wanted, next, { revision: patch.revision });
     // The old sign-in goes only once the change was really written: a page
@@ -381,15 +469,64 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       error.code = 'client-id-too-long';
       throw error;
     }
+    // An authorization that replaces another one may be another account of
+    // the same server, and it may answer with the very same list: the
+    // approval, the modes and the preferences of the tools of the account
+    // that was signed in before never carry over to it, and neither does an
+    // email the user typed for that account. An email typed before the very
+    // first sign-in stays: there was no account to replace.
+    const priorAuth = await auth.state(item).catch(() => null);
+    const replacingAccount = Boolean(priorAuth?.signedIn || priorAuth?.signedOut || item.pinned?.fingerprint);
+    const resetPatch = { pinned: {}, toolModes: {}, toolPrefs: {}, ...(replacingAccount ? { accountEmail: undefined } : {}) };
+    // Nothing of the old account may still be there while the sign-in runs:
+    // a token of another account must never meet an approval of this one.
+    await resetConnectorState(wanted, resetPatch);
     const result = await auth.signIn(item, { clientId: client });
+    // The same reset once more, now that the new sign-in is there. A token
+    // that stays usable without the state of the connector is never left
+    // behind: when the reset fails, the sign-in goes again.
+    try {
+      await resetConnectorState(wanted, resetPatch);
+    } catch (err) {
+      await auth.signOut(item).catch(() => {});
+      throw err;
+    }
     return { ...(await withConnector(wanted)), signIn: result };
   }
 
-  /** Signs a connector out: the token goes, and the page says so. */
+  /**
+   * Signs a connector out: the token goes, and the page says so.
+   *
+   * The sign-in that is gone is not the sign-in the approval was given
+   * to: the next sign-in may be another account of the same server, and it
+   * may answer with the very same list. The approval, the modes and the
+   * preferences of the tools go with the sign-in, and so does an email the
+   * user typed for that account — the next account shows its own.
+   */
   async function signOut(id) {
     const wanted = connectorId(id);
     const item = await connectorOf(wanted);
+    await resetConnectorState(wanted, {
+      enabled: false,
+      pinned: {},
+      toolModes: {},
+      toolPrefs: {},
+      accountEmail: undefined,
+    });
+    // The connector is off, so the registry lets go of what it held: no
+    // session stays open for a connector that is signed out. A registry
+    // that cannot let go must never keep the credential of the user: the
+    // sign-out goes through all the same, and the failure is reported
+    // afterwards.
+    let cleanupError = null;
+    try {
+      await registry.refreshOne(wanted, { force: false, connect: false });
+      await registry.closeClient(wanted);
+    } catch (err) {
+      cleanupError = err;
+    }
     await auth.signOut(item);
+    if (cleanupError) throw cleanupError;
     return withConnector(wanted);
   }
 
@@ -399,6 +536,28 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const item = items.find((one) => one.id === id);
     if (!item) throw new Error('This connector is gone.');
     return item;
+  }
+
+  /**
+   * Writes a change that has to land, whatever another panel wrote in the
+   * meantime.
+   *
+   * The revision is read again before every attempt, so a change another
+   * panel made in between is never undone; only a write that lost the race
+   * is tried again.
+   */
+  async function resetConnectorState(id, patch) {
+    let lastError = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const { revision } = await readConnectors();
+      try {
+        return await updateConnector(id, patch, { revision });
+      } catch (error) {
+        if (error?.code !== 'conflict') throw error;
+        lastError = error;
+      }
+    }
+    throw lastError ?? new Error('This connector changed too often to be reset.');
   }
 
   /**
@@ -464,6 +623,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       hint: tool.hint === true,
       access: tool.access,
       enabled: tool.enabled,
+      permission: tool.permission ?? (tool.enabled ? (tool.access === 'read' ? 'always-allow' : 'always-ask') : 'blocked'),
       // Whether the user chose anything for this tool. A tool of a list that
       // was never approved has no choice yet.
       chosen: tool.chosen === true,
@@ -619,6 +779,24 @@ function hostOf(value) {
   }
 }
 
+/**
+ * The entry of the catalog a connector is, or '' when it is not one of them.
+ *
+ * A connector is an entry of the catalog only when its whole address is the
+ * address of that entry: an address that carries a query points at another
+ * resource of the same server, and an address the user called a secret shows
+ * its origin only.
+ */
+function presetIdOf(item) {
+  if (item?.kind === 'local' || item?.remote?.secretAddress === true) return '';
+  const raw = String(item?.remote?.url ?? '').trim();
+  if (!raw || /[?#]/.test(raw)) return '';
+  const target = canonicalPresetUrl(raw);
+  if (!target) return '';
+  const preset = REMOTE_PRESETS.find((one) => canonicalPresetUrl(one.url) === target);
+  return preset?.id ?? '';
+}
+
 /** The state of a sign-in the page knows nothing about. */
 function emptyAuthState() {
   return {
@@ -629,6 +807,7 @@ function emptyAuthState() {
     issuerHost: '',
     clientId: '',
     expiresAt: 0,
+    email: '',
   };
 }
 

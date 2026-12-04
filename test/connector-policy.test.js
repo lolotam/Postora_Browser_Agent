@@ -706,3 +706,50 @@ test('a connector_call card names the connector from its own arguments when none
   assert.equal(detail.connectorName, 'Acme');
   assert.equal(detail.tool, 'search');
 });
+
+test('a tool set to needs-approval runs in Full access however big its arguments are', async () => {
+  let permission = 'needs-approval';
+  const { authority, asked } = authorityFor({
+    connectorLookup: () => ({ access: 'write', permission, pinned: true, userMarked: false, askEveryCall: false }),
+  });
+  authority.setMode(FULL_ACCESS, { trusted: true, acknowledged: true, expectedRevision: authority.revision });
+  // Four kilobytes of arguments: twice what a card-less read may carry.
+  const operation = { action: 'mcp__acme_1a2b__create', args: { body: 'x'.repeat(4096) }, connector: CONNECTOR };
+  const answer = await authority.authorize(operation);
+  assert.ok(answer.permit, 'the call ran without a card');
+  assert.equal(answer.source, 'full-access');
+  assert.equal(asked.length, 0, 'no card was asked for');
+  assert.equal(authority.grantValid(answer.permit, operation), true);
+
+  // The user moves the tool to "always ask": the permit that Full access
+  // issued before is no longer one.
+  permission = 'always-ask';
+  assert.equal(authority.grantValid(answer.permit, operation), false, 'the permit survived the change of the tool');
+});
+
+test('Claude permission modes: needs-approval auto-runs in Full access while always-ask still asks', async () => {
+  let permission = 'needs-approval';
+  const lookup = () => ({ access: 'write', permission, pinned: true, userMarked: false, askEveryCall: false });
+  const { authority, asked } = authorityFor({ connectorLookup: lookup });
+  const op = { action: 'mcp__acme_1a2b__create', args: { name: 'doc' }, connector: CONNECTOR };
+
+  // In Ask first, needs-approval prompts the user.
+  const first = authority.authorize(op);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(asked.length, 1);
+  allow(asked[0], authority);
+  assert.ok((await first).permit);
+
+  // Switch to Full access: needs-approval runs without a card, while always-ask still prompts.
+  authority.setMode(FULL_ACCESS, { trusted: true, acknowledged: true, expectedRevision: authority.revision });
+  const auto = await authority.authorize(op);
+  assert.ok(auto.permit);
+  assert.equal(asked.length, 1, 'needs-approval does not prompt in Full access');
+
+  permission = 'always-ask';
+  const pinnedAsk = authority.authorize(op);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(asked.length, 2, 'always-ask still prompts in Full access');
+  authority.cancelPending('test');
+  assert.equal((await pinnedAsk).permit, null);
+});

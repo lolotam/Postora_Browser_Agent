@@ -98,7 +98,7 @@ export async function runConnectorsMenuScenario(context, extensionId) {
     await panel.waitForSelector('#page-connectors:not([hidden])');
     await panel.waitForSelector('#connectorsList .connector-row');
     await panel.click('#connectorsList .connector-row input[role="switch"]');
-    await panel.waitForFunction(() => (document.querySelector('#connectorsList .connector-row small')?.textContent ?? '').includes('Off'));
+    await panel.waitForFunction(() => !document.querySelector('#connectorsList .connector-row') && (document.querySelector('#connectorsUnconnectedList .connector-row[data-connector] small')?.textContent ?? '').includes('Off'));
     await backToChat(panel);
     await panel.click('#attachBtn');
     await panel.click('#connectorsMenuBtn');

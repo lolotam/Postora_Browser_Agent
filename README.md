@@ -55,7 +55,13 @@ Connectors let the agent call outside tool servers (MCP) next to its browser too
 - **Website connectors** reach a server on the internet. Sign in with a key, custom headers or OAuth.
 - **Local connectors** run a program on your computer. They exist **only in the private Windows build**, never in the store build.
 - You review a server's tools before any of them can be called, and the extension switches them all off if the server's list changes.
-- A tool you mark **Reads only** runs without a card. Every other remote tool, and every local call, asks each time, **Full access included**.
+- Every tool has one of four permissions, and you set it per tool (the bulk menu of a group never sets the cardless one):
+  - **Always allow (reads only)** — runs without a card in every mode when it is a remote tool you marked Reads only, from an approved list, with 2 KB or less of arguments, and **Ask before every call** is off. It is the mark you give a tool yourself; the server's `readOnlyHint` never sets it.
+  - **Needs approval** — a card in **Supervised** and **Auto**; no card in **Full access**, as long as the arguments fit in 64 KB and **Ask before every call** is off.
+  - **Always ask** — a card every time, **Full access included**.
+  - **Blocked** — the tool is not offered at all.
+- Arguments over 64 KB are refused before any mode is looked at, so you never approve a value a card cannot show. Every local call asks each time, **Full access included**.
+- **Full access** never skips the card for a tool set to **Always ask**, or for any local connector. On a remote server you added, it skips the card only for **Always allow (reads only)** (2 KB of arguments or less, **Ask before every call** off) and for **Needs approval** (64 KB of arguments or less, **Ask before every call** off).
 - Keys stay on your computer. They reach a Drive backup only when you turn on the credentials switch, and a restore never switches a connector on.
 
 Full guide, with limits and troubleshooting, in English and Arabic: [docs/CONNECTORS.md](docs/CONNECTORS.md).

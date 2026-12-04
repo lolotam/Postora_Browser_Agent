@@ -15,6 +15,7 @@ const voiceMessage = source.slice(source.indexOf('function sendVoiceMessage('), 
 const voiceCommand = source.slice(source.indexOf('async function runVoiceCommand('), source.indexOf('\n/** The fast layer runs the command itself'));
 const fastCommand = source.slice(source.indexOf('async function runFastVoiceCommand('), source.indexOf("\n/** The name of a step, in the panel"));
 const questionSource = source.slice(source.indexOf('function showPendingQuestion('), source.indexOf('\nfunction setRunning('));
+const optionSource = source.slice(source.indexOf('function answerWithOption('), source.indexOf('\nfunction showPendingQuestion('));
 const chatSource = source.slice(source.indexOf('function closeVoice('), source.indexOf('\n// ---------- the commands ----------'));
 const finishTaskSource = source.slice(source.indexOf('function finishVoiceTask('), source.indexOf('\nfunction cancelVoiceTask('));
 const connectSource = source.slice(source.indexOf('function connect('), source.indexOf('\n// Picking the session'));
@@ -28,7 +29,7 @@ function panel({ postMessage = () => {}, picking = null, attached = [] } = {}) {
     voiceViewToken: 0, voiceController: null, voiceApproval: null,
     syncHeaderContext() {}, placeApprovals() {},
     $: (id) => {
-      if (!elements.has(id)) elements.set(id, { hidden: false, textContent: '', value: '' });
+      if (!elements.has(id)) elements.set(id, { hidden: false, textContent: '', value: '', querySelectorAll: () => [] });
       return elements.get(id);
     },
     t: (key) => key, renderFiles() {}, resizeComposer() {}, connect() {}, showTabSession: async () => {},
@@ -39,6 +40,104 @@ function panel({ postMessage = () => {}, picking = null, attached = [] } = {}) {
   vm.runInContext(`${send}\n${composer}\n${questionSource}\n${chatSource}`, context);
   return context;
 }
+
+/** The question card of the panel, with the port boundary mocked. */
+function optionPanel({ send = () => Promise.resolve() } = {}) {
+  const created = [];
+  const elements = new Map();
+  const context = vm.createContext({
+    Promise,
+    ui: { running: false, question: null, questionId: 0, answering: null },
+    connectorsMenu: { attachedIds: () => [] },
+    send,
+    t: (key) => key,
+    document: {
+      createElement: () => {
+        const node = {
+          className: '',
+          textContent: '',
+          disabled: false,
+          dataset: {},
+          children: [],
+          append(...nodes) { this.children.push(...nodes); },
+          addEventListener(type, handler) { if (type === 'click') this.click = handler; },
+        };
+        created.push(node);
+        return node;
+      },
+    },
+    add: (className, text) => ({ className, textContent: text, children: [], append(...nodes) { this.children.push(...nodes); } }),
+    $: (id) => {
+      if (!elements.has(id)) {
+        elements.set(id, {
+          hidden: false,
+          textContent: '',
+          value: '',
+          focus() {},
+          // The cards of older questions stay in the chat, as they do in the panel.
+          querySelectorAll: (selector) => created.filter((node) => node.className.split(' ').includes(selector.replace('.', ''))),
+        });
+      }
+      return elements.get(id);
+    },
+  });
+  vm.runInContext(`${optionSource}\n${questionSource}`, context);
+  return { context, buttons: () => context.$('messages').querySelectorAll('.ask-option-btn') };
+}
+
+test('an option that could not be sent may be clicked again', async () => {
+  const sent = [];
+  let fail = true;
+  const { context, buttons } = optionPanel({
+    send: (message) => {
+      sent.push(message);
+      return fail ? Promise.reject(new Error('port disconnected')) : Promise.resolve();
+    },
+  });
+  context.setQuestion('Pick an account', ['Work', 'Personal']);
+  const pills = buttons();
+  assert.deepEqual(pills.map((button) => button.textContent), ['Work', 'Personal']);
+  assert.deepEqual(pills.map((button) => button.disabled), [false, false], 'the options of a new question are ready');
+  assert.deepEqual(pills.map((button) => button.dataset.questionId), ['1', '1'], 'every option knows its question');
+
+  pills[0].click();
+  assert.deepEqual(pills.map((button) => button.disabled), [true, true], 'the options are spent while the answer is on its way');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(context.ui.question, 'Pick an account', 'the question still waits for an answer');
+  assert.deepEqual(pills.map((button) => button.disabled), [false, false], 'both options may be tried again');
+
+  fail = false;
+  pills[1].click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(sent.map((message) => message.text), ['Work', 'Personal']);
+  assert.equal(context.ui.question, null, 'the question is cleared once the answer went out');
+});
+
+test('a failed option of an older question does not wake its pills, and leaves the newer question alone', async () => {
+  let rejectOld;
+  const { context, buttons } = optionPanel({
+    send: () => new Promise((resolve, reject) => { rejectOld = reject; }),
+  });
+  context.setQuestion('Pick an account', ['Work', 'Personal']);
+  const older = buttons();
+  older[0].click();
+  assert.deepEqual(older.map((button) => button.disabled), [true, true]);
+
+  // A newer question arrives while the answer of the older one is on its way.
+  context.setQuestion('Newer', ['Yes']);
+  const newer = buttons().slice(older.length);
+  assert.equal(newer.length, 1);
+  assert.equal(newer[0].dataset.questionId, '2');
+  assert.equal(newer[0].disabled, false, 'the newer question has its own options');
+
+  rejectOld(new Error('port disconnected'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(context.ui.question, 'Newer');
+  assert.deepEqual(older.map((button) => button.disabled), [true, true], 'the options of the older question stay spent');
+  assert.equal(newer[0].disabled, false, 'the newer question may still be answered');
+});
 
 test('composer submission returns the real send failure instead of claiming success', async () => {
   const app = panel({ postMessage: () => { throw new Error('port disconnected'); } });
@@ -148,7 +247,7 @@ function voicePanel({ question = null, engine = 'postora', running = false } = {
     runFastVoiceCommand: async () => {},
     send: (message) => { posted.push(message); return Promise.resolve(); },
     $: (id) => {
-      if (!elements.has(id)) elements.set(id, { hidden: false, textContent: '', value: '' });
+      if (!elements.has(id)) elements.set(id, { hidden: false, textContent: '', value: '', querySelectorAll: () => [] });
       return elements.get(id);
     },
   });
@@ -166,6 +265,8 @@ test('a live question restores waiting activity after the voice screen closes; r
     closeThread() {}, add() {},
     showChat: () => { status = 'Cancelled'; },
     setQuestion() {},
+    expireQuestion() {},
+    ui: { currentSessionId: '' },
     settleVoiceCommand: () => { settled += 1; },
     voiceEntryFor: () => ({ setStatus: (text, state) => { status = `${text}:${state}`; } }),
     t: (key) => key,
@@ -273,6 +374,27 @@ test('a voice command is refused while the task works and no question waits', as
 
   assert.deepEqual(errors, ['voice.busy'], 'the command is refused while the session is busy');
   assert.deepEqual(posted, [], 'nothing was sent');
+});
+
+test('a voice command does not start a task that arrived while its target was being read', async () => {
+  const errors = [];
+  const { context, posted } = voicePanel();
+  let releaseTarget;
+  const target = new Promise((resolve) => { releaseTarget = resolve; });
+  context.voiceTarget = () => target;
+  const pending = context.runVoiceCommand('scroll down', {
+    signal: new AbortController().signal,
+    entry: { setErr: (text) => errors.push(text), setOk() {}, addNote() {} },
+  });
+
+  // The session starts working while the target is still being read.
+  context.ui.running = true;
+  releaseTarget({ id: 5, windowId: 1, url: 'https://example.test/', title: 'Example' });
+  await pending;
+
+  assert.deepEqual(errors, ['voice.busy'], 'the command is refused as busy');
+  assert.deepEqual(posted, [], 'nothing was sent');
+  assert.equal(context.voiceTask, null, 'and the command does not keep the screen busy');
 });
 
 test('a voice command that was cancelled never reaches the port', async () => {
@@ -541,6 +663,134 @@ test('a newer question may be answered while the answer of the older one is on i
   release();
   await older;
   assert.equal(await newer, true);
+});
+test('a question the worker closed spends its options and leaves nothing waiting', async () => {
+  const { context, buttons } = optionPanel({ send: () => Promise.resolve() });
+  context.setQuestion('Pick an account', ['Work', 'Personal'], 'ask_1', 'session-a');
+  const pills = buttons();
+  assert.deepEqual(pills.map((button) => button.disabled), [false, false], 'the options of the question are ready');
+
+  // The worker closed another question: this one still waits.
+  assert.equal(context.expireQuestion('ask_0'), false, 'an expiry of another question changes nothing');
+  assert.equal(context.ui.question, 'Pick an account');
+  assert.deepEqual(pills.map((button) => button.disabled), [false, false]);
+
+  assert.equal(context.expireQuestion('ask_1'), true);
+  assert.equal(context.ui.question, null, 'the question is gone');
+  assert.equal(context.ui.workerAskId, '', 'and so is the id of the question it was drawn for');
+  assert.deepEqual(pills.map((button) => button.disabled), [true, true], 'the options of a question that is over are spent');
+});
+
+test('an option carries the chat and the id of the question it was drawn for', async () => {
+  const sent = [];
+  const { context, buttons } = optionPanel({ send: (message) => { sent.push(message); return Promise.resolve(); } });
+  context.ui.currentSessionId = 'session-a';
+  context.setQuestion('Pick an account', ['Work'], 'ask_7', 'session-a');
+  buttons()[0].click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, 'answer');
+  assert.equal(sent[0].text, 'Work');
+  assert.equal(sent[0].expectedSessionId, 'session-a', 'the answer names the chat it belongs to');
+  assert.equal(sent[0].askId, 'ask_7', 'and the question it was drawn for');
+});
+
+test('an option of a chat the user moved on from answers nothing', async () => {
+  const sent = [];
+  const { context, buttons } = optionPanel({ send: (message) => { sent.push(message); return Promise.resolve(); } });
+  context.ui.currentSessionId = 'session-b';
+  context.setQuestion('Pick an account', ['Work'], 'ask_7', 'session-a');
+  buttons()[0].click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.deepEqual(sent, [], 'the option of another chat is not sent');
+  assert.equal(context.ui.question, 'Pick an account', 'and the question it was drawn for stays');
+});
+
+test('an answer written in the composer names the question of the worker it answers', async () => {
+  const posted = [];
+  const app = panel({ postMessage: (message) => posted.push(message) });
+  app.ui.question = 'Which one do you mean?';
+  app.ui.questionId = 1;
+  app.ui.workerAskId = 'ask_9';
+
+  await app.submitComposer('the first one');
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'answer');
+  assert.equal(posted[0].text, 'the first one');
+  assert.equal(posted[0].askId, 'ask_9', 'the answer names the question it was written for');
+});
+
+test('an answer written for a question the worker did not number carries no id', async () => {
+  const posted = [];
+  const app = panel({ postMessage: (message) => posted.push(message) });
+  app.ui.question = 'Which one do you mean?';
+  app.ui.questionId = 1;
+
+  await app.submitComposer('the first one');
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'answer');
+  assert.equal('askId' in posted[0], false, 'a question without an id of the worker is answered without one');
+});
+
+// The question and its answer of the worker session, with the runner mocked.
+const runnerSource = fs.readFileSync(new URL('../src/background/session-runner.js', import.meta.url), 'utf8');
+// The two methods are put side by side in one object literal, so they need a
+// comma between them: a slice of the class body keeps no separator.
+const askSlice = [
+  runnerSource.slice(
+    runnerSource.indexOf('  askUser(question, signal, options = []) {'),
+    runnerSource.indexOf('\n  answer(text, display'),
+  ),
+  runnerSource.slice(
+    runnerSource.indexOf('  answer(text, display'),
+    runnerSource.indexOf('\n  /** A desktop notification for a task transition'),
+  ),
+].join(',\n');
+
+/** A runner that holds only what a question and its answer need. */
+function askRunner() {
+  const events = [];
+  const context = vm.createContext({ Promise, DOMException, setTimeout, clearTimeout });
+  vm.runInContext(`const ASK_USER_TIMEOUT_MS = 300000;\nvar methods = {${askSlice}\n};`, context);
+  const runner = {
+    ...context.methods,
+    pendingQuestion: null,
+    askSeq: 0,
+    askNotices: [],
+    emit: (event) => events.push(event),
+    clearAskNotices() {},
+  };
+  return { runner, events };
+}
+
+test('an answer that names another question answers nothing, and only the question that waits is resolved', async () => {
+  const { runner, events } = askRunner();
+  const asked = runner.askUser('Which account?', null, ['Work', 'Personal']);
+  assert.equal(events.at(-1).type, 'ask');
+  assert.equal(events.at(-1).askId, 'ask_1', 'the question is announced with an id of its own');
+
+  // An answer that was made for a question that is over answers nothing.
+  runner.answer('Work', 'Work', 'ask_0');
+  assert.equal(runner.pendingQuestion.askId, 'ask_1', 'the question that waits is still there');
+  assert.equal(events.some((one) => one.type === 'user'), false, 'and no answer was published');
+
+  // The answer of the question that waits resolves it.
+  runner.answer('Personal', 'Personal', 'ask_1');
+  assert.equal(await asked, 'Personal');
+  assert.equal(runner.pendingQuestion, null);
+  assert.equal(events.at(-1).type, 'user');
+
+  // A later question gets an id of its own.
+  const second = runner.askUser('Which one?', null, ['A']);
+  assert.equal(events.at(-1).askId, 'ask_2');
+  runner.answer('A', 'A', 'ask_1');
+  assert.equal(runner.pendingQuestion.askId, 'ask_2', 'an answer of the first question does not answer the second');
+  runner.answer('A', 'A', 'ask_2');
+  assert.equal(await second, 'A');
 });
 
 /** The fast command of the panel, with the browser and the provider mocked. */
