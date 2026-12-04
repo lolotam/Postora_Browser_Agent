@@ -96,6 +96,16 @@ const PERMISSION_OPTIONS = Object.freeze([
   { value: 'blocked', key: 'connector.permBlocked' },
 ]);
 
+/**
+ * The modes the menu of a whole group offers. The cardless "always allow" is
+ * left out on purpose: a group follows the hint the server gives about its
+ * tools, and the hint of a server is never enough to let a tool run without
+ * a card.
+ */
+const BULK_PERMISSION_OPTIONS = Object.freeze(
+  PERMISSION_OPTIONS.filter((option) => option.value !== 'always-allow'),
+);
+
 /** The failures of the worker, and the words the page says for them. */
 const ERROR_WORDS = {
   conflict: 'connector.errConflict',
@@ -293,6 +303,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   const disconnectFailedIds = new Set();
   // The timer that puts the label of the copy button back.
   let copyUrlTimer = null;
+  // The email the dialog was opened with. The field shows the email of the
+  // sign-in when the user typed none, so an untouched field is not a choice of
+  // the user and is never written.
+  let dialogInitialEmail = '';
 
   /** The "saved" line of every key field, so the key is never shown again. */
   const savedLines = new Map();
@@ -407,8 +421,24 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const addr = item
       ? `${item.kind ?? ''}:${item.addressSecret === true ? '1' : '0'}:${item.address ?? ''}:${item.authType ?? ''}:${localSig}`
       : '';
-    const names = (tools ?? []).map((tool) => keyOf(tool)).join('\u0000');
-    return `${id}\u0000${addr}\u0000${names}`;
+    // The hash of the whole destination, query included. The page never holds
+    // the query — it may carry a secret — so the worker sends a hash of it: a
+    // query that changed on the same path is another destination, and an edit
+    // made for the old one says nothing about it.
+    const destination = item?.destinationHash ?? '';
+    // The fingerprint of the list the server shows now: what a tool says about
+    // itself, and the shape of its arguments.
+    const fingerprint = item?.listFingerprint ?? '';
+    // What every tool says about itself, so a hint, a description or a tool
+    // that stopped being usable moves the signature as well.
+    const names = (tools ?? []).map((tool) => [
+      keyOf(tool),
+      tool?.hint === true ? '1' : '0',
+      tool?.usable === false ? '0' : '1',
+      tool?.description ?? '',
+      tool?.reason ?? '',
+    ].join(':')).join('\u0000');
+    return `${id}\u0000${addr}\u0000${destination}\u0000${fingerprint}\u0000${names}`;
   }
 
   /** The edits the user made for the list of tools of one connector. */
@@ -468,7 +498,12 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     // A review that is open is the one the user is looking at: an answer that
     // comes in meanwhile does not replace it.
     if (keepReview && reviewing) return;
-    const nextReview = { id: found.id, reviewId: answer.reviewId ?? found.reviewId ?? '', tools: found.tools ?? [] };
+    const nextReview = {
+      id: found.id,
+      reviewId: answer.reviewId ?? found.reviewId ?? '',
+      tools: found.tools ?? [],
+      listFingerprint: answer.listFingerprint ?? found.listFingerprint ?? '',
+    };
     reviewByConnector.set(found.id, nextReview);
     // The answer of another connector never draws its tools under the name of
     // the one the page is on.
@@ -479,6 +514,17 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const dirty = dirtyChoicesOf(found.id, nextReview.tools);
     state.review = nextReview;
     state.choices = { ...choicesOf(nextReview.tools), ...dirty };
+    // A review that is open shows the list it was opened with. When the
+    // worker now holds another list for the same connector — another review
+    // id, or a tool that says another thing about itself — the dialog is
+    // drawn again with the list that is there now, so the user never approves
+    // a list that is gone. An approval that is on its way owns the dialog and
+    // is left alone.
+    if (reviewing && !approvingReview && renderedReview && renderedReview.id === found.id
+      && (renderedReview.reviewId !== nextReview.reviewId
+        || renderedReview.sig !== reviewSignatureOf(found.id, nextReview.tools))) {
+      openReview(nextReview);
+    }
   }
 
   /** Switches the active Business Manager tab between Connected and Unconnected. */
@@ -612,6 +658,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     emailField.placeholder = t('connector.accountEmailHint');
     emailField.value = accountEmailOf(connector);
     emailField.setAttribute('aria-label', t('connector.accountEmail'));
+    // The email the field was opened with. The field shows the email of the
+    // sign-in when the user typed none, so an untouched field is not a choice
+    // of the user and is never written.
+    box.dataset.initialEmail = String(accountEmailOf(connector) ?? '').trim();
     const actions = doc.createElement('div');
     actions.className = 'connector-card-inline-actions';
     const save = doc.createElement('button');
@@ -620,7 +670,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     save.dataset.cardAction = 'save';
     save.textContent = t('common.save');
     save.addEventListener('click', () => {
-      void saveInlineRename(connector.id, nameField.value, emailField.value);
+      void saveInlineRename(connector.id, nameField.value, emailField.value, box.dataset.initialEmail ?? '');
     });
     const cancel = doc.createElement('button');
     cancel.type = 'button';
@@ -637,10 +687,16 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   }
 
   /** Saves an updated connector display name and/or account email. */
-  async function saveInlineRename(id, rawName, rawEmail) {
+  async function saveInlineRename(id, rawName, rawEmail, initialEmail = '') {
     hide(el.error);
     hide(el.detailError);
-    const patch = { accountEmail: String(rawEmail ?? '').trim() };
+    const patch = {};
+    // The field shows the email of the sign-in when the user typed none, so
+    // an email the user did not touch is never written: writing it would
+    // freeze that fallback as the choice of the user, and the next sign-in
+    // would no longer be shown.
+    const email = String(rawEmail ?? '').trim();
+    if (email !== String(initialEmail ?? '').trim()) patch.accountEmail = email;
     const clean = String(rawName ?? '').trim();
     if (clean) patch.name = clean;
     try {
@@ -867,13 +923,19 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (connector?.approved === true) return;
     const entry = reviewByConnector.get(id);
     const tools = entry?.tools ?? [];
-    if (tools.length && entry?.reviewId) {
-      // Only a list that waits for the user brings the page to this connector.
-      state.current = id;
-      state.review = entry;
-      state.choices = { ...choicesOf(tools), ...dirtyChoicesOf(id, tools) };
-      openReview();
-    }
+    if (!tools.length || !entry?.reviewId) return;
+    // The page of another connector, and a review the user is looking at or
+    // is approving, are never taken over: the connector that was just set up
+    // stays saved with its list waiting, and the user opens it when they are
+    // ready. Only a list that waits for the user and has the page to itself
+    // brings the page to this connector.
+    if (approvingReview || reviewing || (state.current && state.current !== id)) return;
+    state.current = id;
+    state.review = entry;
+    state.choices = { ...choicesOf(tools), ...dirtyChoicesOf(id, tools) };
+    onOpenConnector?.(id, null);
+    renderDetail();
+    openReview(entry);
   }
 
   /** Completes OAuth sign-in, enables the connector, and approves tools with Claude defaults. */
@@ -986,14 +1048,20 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   /** Populates a 4-mode permission <select> element cleanly without innerHTML. */
   function populatePermSelect(select, value, includeMixed = false) {
     if (!select) return;
-    const nodes = PERMISSION_OPTIONS.map((opt) => {
+    // The menu of a whole group never offers the cardless "always allow": a
+    // group is drawn from the hint the server gives, and one click on it may
+    // not turn every tool that claims to only read into a tool that runs
+    // without a card. That mark is the user's own, and it is set on the row
+    // of the tool.
+    const options = includeMixed ? BULK_PERMISSION_OPTIONS : PERMISSION_OPTIONS;
+    const nodes = options.map((opt) => {
       const node = doc.createElement('option');
       node.value = opt.value;
       node.textContent = t(opt.key);
       node.selected = opt.value === value;
       return node;
     });
-    if (includeMixed && value === 'mixed') {
+    if (includeMixed && !options.some((opt) => opt.value === value)) {
       const mixed = doc.createElement('option');
       mixed.value = 'mixed';
       mixed.textContent = t('connector.permMixed');
@@ -1002,7 +1070,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       nodes.push(mixed);
     }
     select.replaceChildren(...nodes);
-    select.value = value;
+    select.value = options.some((opt) => opt.value === value) ? value : '';
   }
 
   /** Computes the shared permission across a group of tools, or 'mixed'. */
@@ -1354,6 +1422,24 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   }
 
   /**
+   * Whether the review of the list the page is on may be opened now.
+   *
+   * A list that was not approved is approved only in the review, where the
+   * user sees the whole list. The review is opened only when the page really
+   * holds that list: while the list is still coming from the worker there is
+   * nothing to show, and an empty dialog would ask the user to approve
+   * nothing.
+   */
+  function canOpenReview(id, tools) {
+    return state.current === id
+      && !reviewing
+      && !approvingReview
+      && state.review?.id === id
+      && tools.length > 0
+      && Boolean(state.review?.reviewId);
+  }
+
+  /**
    * One choice of the user.
    *
    * On the page of the connector the choice is saved at once, with the review
@@ -1377,7 +1463,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     // user sees the whole list: one switch never approves the others.
     const connector = state.connectors.find((one) => one.id === id);
     if (!connector?.approved) {
-      openReview();
+      if (canOpenReview(id, tools)) openReview(state.review);
       return;
     }
     saveChoices(id);
@@ -1394,15 +1480,24 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     let touched = 0;
     for (const tool of tools) {
       if (toolGroupOf(tool) !== group) continue;
-      updated[keyOf(tool)] = nextChoice(choiceOf(tool), 'permission', mode);
+      const current = choiceOf(tool);
+      // The cardless "always allow" is never given to a tool the user did not
+      // mark as reading: the group is drawn from the hint of the server, and
+      // that hint alone may not let a tool run without a card. A tool that
+      // already carries the mark of the user keeps it.
+      if (mode === 'always-allow' && current.access !== 'read') continue;
+      updated[keyOf(tool)] = nextChoice(current, 'permission', mode);
       touched += 1;
     }
     if (!touched) return;
     rememberDirtyChoices(id, tools, updated);
     state.choices = { ...state.choices, ...updated };
+    // In the review the choice waits for the button that approves the list,
+    // exactly as a choice made on one row does.
+    if (reviewing) return;
     const connector = state.connectors.find((one) => one.id === id);
     if (!connector?.approved) {
-      openReview();
+      if (canOpenReview(id, tools)) openReview(state.review);
       return;
     }
     saveChoices(id);
@@ -1451,7 +1546,16 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     // this save waited) or the connector is no longer approved, never auto-approve.
     if (Object.keys(sentDirty).length === 0) return;
     if (connector?.approved !== true) {
-      if (state.current === id) openReview();
+      // A list that is not approved is only ever approved in the review. The
+      // review is opened only when the page really holds the list of this
+      // connector: while the list is still coming from the worker there is
+      // nothing to show, and an empty dialog would ask the user to approve
+      // nothing.
+      if (state.current === id && !reviewing && !approvingReview
+        && state.review?.id === id && Array.isArray(state.review?.tools)
+        && state.review.tools.length > 0 && state.review.reviewId) {
+        openReview(state.review);
+      }
       return;
     }
     const sentChoices = { ...choicesOf(tools), ...sentDirty };
@@ -1764,6 +1868,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     state.current = '';
     state.opener = opener ?? el.add;
     activePreset = null;
+    dialogInitialEmail = '';
     if (el.dialogTitle) el.dialogTitle.textContent = t('connector.addTitle');
     if (el.nameInput) el.nameInput.value = '';
     if (el.addressInput) el.addressInput.value = '';
@@ -1818,6 +1923,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (el.nameInput) el.nameInput.value = connector.name;
     if (el.addressInput) el.addressInput.value = connector.address;
     if (el.emailInput) el.emailInput.value = accountEmailOf(connector);
+    dialogInitialEmail = String(accountEmailOf(connector) ?? '').trim();
     if (el.authType) el.authType.value = connector.authType;
     if (el.tokenInput) el.tokenInput.value = '';
     if (el.headerName) el.headerName.value = '';
@@ -1876,7 +1982,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     let createdId = '';
     try {
       if (editing) {
-        const patch = { accountEmail };
+        const patch = {};
+        // An email the user did not touch is not written: the field shows the
+        // email of the sign-in when the user typed none, and writing it would
+        // freeze that fallback as the choice of the user.
+        if (accountEmail !== dialogInitialEmail) patch.accountEmail = accountEmail;
         if (name) patch.name = name;
         // The address the page shows has no query: an address that changed is
         // sent whole, and one that did not change is left alone.
@@ -2441,24 +2551,74 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
   }
 
+  /**
+   * The review of the list of the tools, as the dialog shows it.
+   *
+   * The dialog holds the list it was opened with, the review id of that list
+   * and the signature of it. An approval is sent from this snapshot alone, so
+   * a list that comes from the worker in the meantime can never be approved
+   * by a click the user made for another one.
+   */
+  let renderedReview = null;
+
   /** Opens the review of the list of the tools. */
-  function openReview() {
-    const tools = state.review?.tools ?? [];
+  function openReview(reviewEntry = state.review) {
+    // An approval that is on its way owns the dialog: a list that arrives
+    // meanwhile may not redraw what the user is approving, and may not unlock
+    // it either.
+    if (approvingReview && renderedReview) return;
+    const tools = Array.isArray(reviewEntry?.tools) ? reviewEntry.tools : [];
+    renderedReview = {
+      id: reviewEntry?.id ?? '',
+      reviewId: reviewEntry?.reviewId ?? '',
+      tools: structuredClone(tools),
+      sig: reviewSignatureOf(reviewEntry?.id ?? '', tools),
+    };
     reviewing = true;
     approvingReview = false;
     setReviewControlsDisabled(false);
-    if (el.reviewTools) el.reviewTools.replaceChildren(...tools.map((tool) => toolRow(tool, true)));
+    if (el.reviewTools) el.reviewTools.replaceChildren(...renderedReview.tools.map((tool) => toolRow(tool, true)));
     hide(el.reviewError);
-    openDialog(el.reviewDialog, el.reviewTitle);
+    // A dialog that is open already stays open: drawing the review again is
+    // about its tools, and nothing else.
+    if (el.reviewDialog?.open === true) el.reviewTitle?.focus?.();
+    else openDialog(el.reviewDialog, el.reviewTitle);
+  }
+
+  /**
+   * The choices the review sends: one for every tool the dialog shows.
+   *
+   * A tool the user never touched is sent as well, with the mode the dialog
+   * drew for it. The worker then never has to guess a mode for a tool of a
+   * list that changed, so a mode chosen for an older list cannot come back.
+   */
+  function reviewChoicesOf(id, tools) {
+    const base = { ...choicesOf(tools), ...dirtyChoicesOf(id, tools) };
+    const choices = {};
+    for (const tool of tools) {
+      const key = keyOf(tool);
+      const choice = base[key] ?? { enabled: true, access: 'write' };
+      const mode = normalizePerm(choice.permission, choice.enabled === true, choice.access);
+      choices[key] = {
+        enabled: mode !== 'blocked',
+        access: mode === 'always-allow' ? 'read' : 'write',
+        permission: mode,
+      };
+    }
+    return choices;
   }
 
   /** Approves the list of the tools that was reviewed. */
   async function approve() {
     if (approvingReview) return;
+    // The approval is sent from the list the dialog was opened with, and from
+    // nothing else: a list without a review id, or with no tool in it, is not
+    // a list the user looked at.
+    const snap = renderedReview;
+    if (!snap || !snap.id || !snap.reviewId || !Array.isArray(snap.tools) || snap.tools.length === 0) return;
     hide(el.reviewError);
-    const id = state.current || state.review?.id || '';
-    const sentTools = state.review?.tools ?? [];
-    const sentChoices = { ...choicesOf(sentTools), ...dirtyChoicesOf(id, sentTools) };
+    const id = snap.id;
+    const sentChoices = reviewChoicesOf(id, snap.tools);
     // The controls of the review are locked while the answer is on its way:
     // a choice made now would be neither sent nor kept.
     approvingReview = true;
@@ -2466,14 +2626,17 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     try {
       const answer = await ask('connectors-approve', {
         id,
-        reviewId: state.review?.reviewId ?? '',
+        reviewId: snap.reviewId,
         choices: sentChoices,
       });
-      reviewing = false;
+      if (renderedReview === snap) {
+        reviewing = false;
+        renderedReview = null;
+        closeDialog(el.reviewDialog);
+      }
       dirtyByConnector.delete(id);
       take(answer);
       state.choices = {};
-      closeDialog(el.reviewDialog);
       renderList();
       renderDetail();
       // The list of the tools is asked for again, so the page shows the tools
@@ -2481,8 +2644,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       await openReviewData(id);
     } catch (error) {
       // The review stays a review: a switch changed now waits for the button.
-      reviewing = true;
-      show(el.reviewError, messageOf(error));
+      if (renderedReview === snap) {
+        reviewing = true;
+        show(el.reviewError, messageOf(error));
+      }
       // The list changed: the tools are asked for again, so the user reviews
       // the list that is there now.
       try {
@@ -2492,9 +2657,15 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         // The choices the user made for the list that is still there stay for
         // another try; a list that changed takes the choices of the worker.
         const kept = dirtyChoicesOf(id, tools);
-        if (state.current === id) {
+        if (renderedReview === snap && state.current === id) {
           state.choices = { ...choicesOf(tools), ...kept };
-          if (el.reviewTools) el.reviewTools.replaceChildren(...tools.map((tool) => toolRow(tool, true)));
+          renderedReview = {
+            id,
+            reviewId: reviewByConnector.get(id)?.reviewId ?? '',
+            tools: structuredClone(tools),
+            sig: reviewSignatureOf(id, tools),
+          };
+          if (el.reviewTools) el.reviewTools.replaceChildren(...renderedReview.tools.map((tool) => toolRow(tool, true)));
         }
       } catch {
         // The error above says what went wrong.
@@ -2816,6 +2987,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (willOpen) {
       if (el.inlineNameInput) el.inlineNameInput.value = connector.name ?? '';
       if (el.inlineEmailInput) el.inlineEmailInput.value = accountEmailOf(connector);
+      // The email the field was opened with, so an untouched field is not
+      // written as a choice of the user.
+      el.inlineEditor.dataset.initialEmail = String(accountEmailOf(connector) ?? '').trim();
       el.inlineNameInput?.focus?.();
     }
   });
@@ -2824,7 +2998,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   });
   el.inlineSave?.addEventListener('click', () => {
     if (!state.current) return;
-    void saveInlineRename(state.current, el.inlineNameInput?.value ?? '', el.inlineEmailInput?.value ?? '');
+    void saveInlineRename(state.current, el.inlineNameInput?.value ?? '', el.inlineEmailInput?.value ?? '', el.inlineEditor?.dataset?.initialEmail ?? '');
   });
   el.subtabOverview?.addEventListener('click', () => { showDetailSubtab('overview'); });
   el.subtabPermissions?.addEventListener('click', () => { showDetailSubtab('permissions'); });
@@ -2866,10 +3040,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   el.dialogSave?.addEventListener('click', () => { void saveDialog(false); });
   el.test?.addEventListener('click', () => { testConnector(); });
   el.review?.addEventListener('click', () => { openReview(); });
-  el.reviewCancel?.addEventListener('click', () => { reviewing = false; closeDialog(el.reviewDialog); });
+  el.reviewCancel?.addEventListener('click', () => { reviewing = false; renderedReview = null; closeDialog(el.reviewDialog); });
   // The review may also be closed with the Escape key: the choices of the
-  // tools then wait for the next review.
-  el.reviewDialog?.addEventListener('close', () => { reviewing = false; });
+  // tools then wait for the next review, and the list the dialog held is gone
+  // with it.
+  el.reviewDialog?.addEventListener('close', () => { reviewing = false; renderedReview = null; });
   el.reviewApprove?.addEventListener('click', () => { approve(); });
   el.enabled?.addEventListener('change', () => { switchConnector(state.current, el.enabled.checked); });
   el.askEveryCall?.addEventListener('change', () => { setAskEveryCall(el.askEveryCall.checked); });

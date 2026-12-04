@@ -265,6 +265,8 @@ test('a live question restores waiting activity after the voice screen closes; r
     closeThread() {}, add() {},
     showChat: () => { status = 'Cancelled'; },
     setQuestion() {},
+    expireQuestion() {},
+    ui: { currentSessionId: '' },
     settleVoiceCommand: () => { settled += 1; },
     voiceEntryFor: () => ({ setStatus: (text, state) => { status = `${text}:${state}`; } }),
     t: (key) => key,
@@ -640,6 +642,106 @@ test('a newer question may be answered while the answer of the older one is on i
   release();
   await older;
   assert.equal(await newer, true);
+});
+test('a question the worker closed spends its options and leaves nothing waiting', async () => {
+  const { context, buttons } = optionPanel({ send: () => Promise.resolve() });
+  context.setQuestion('Pick an account', ['Work', 'Personal'], 'ask_1', 'session-a');
+  const pills = buttons();
+  assert.deepEqual(pills.map((button) => button.disabled), [false, false], 'the options of the question are ready');
+
+  // The worker closed another question: this one still waits.
+  assert.equal(context.expireQuestion('ask_0'), false, 'an expiry of another question changes nothing');
+  assert.equal(context.ui.question, 'Pick an account');
+  assert.deepEqual(pills.map((button) => button.disabled), [false, false]);
+
+  assert.equal(context.expireQuestion('ask_1'), true);
+  assert.equal(context.ui.question, null, 'the question is gone');
+  assert.equal(context.ui.workerAskId, '', 'and so is the id of the question it was drawn for');
+  assert.deepEqual(pills.map((button) => button.disabled), [true, true], 'the options of a question that is over are spent');
+});
+
+test('an option carries the chat and the id of the question it was drawn for', async () => {
+  const sent = [];
+  const { context, buttons } = optionPanel({ send: (message) => { sent.push(message); return Promise.resolve(); } });
+  context.ui.currentSessionId = 'session-a';
+  context.setQuestion('Pick an account', ['Work'], 'ask_7', 'session-a');
+  buttons()[0].click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, 'answer');
+  assert.equal(sent[0].text, 'Work');
+  assert.equal(sent[0].expectedSessionId, 'session-a', 'the answer names the chat it belongs to');
+  assert.equal(sent[0].askId, 'ask_7', 'and the question it was drawn for');
+});
+
+test('an option of a chat the user moved on from answers nothing', async () => {
+  const sent = [];
+  const { context, buttons } = optionPanel({ send: (message) => { sent.push(message); return Promise.resolve(); } });
+  context.ui.currentSessionId = 'session-b';
+  context.setQuestion('Pick an account', ['Work'], 'ask_7', 'session-a');
+  buttons()[0].click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.deepEqual(sent, [], 'the option of another chat is not sent');
+  assert.equal(context.ui.question, 'Pick an account', 'and the question it was drawn for stays');
+});
+
+// The question and its answer of the worker session, with the runner mocked.
+const runnerSource = fs.readFileSync(new URL('../src/background/session-runner.js', import.meta.url), 'utf8');
+// The two methods are put side by side in one object literal, so they need a
+// comma between them: a slice of the class body keeps no separator.
+const askSlice = [
+  runnerSource.slice(
+    runnerSource.indexOf('  askUser(question, signal, options = []) {'),
+    runnerSource.indexOf('\n  answer(text, display'),
+  ),
+  runnerSource.slice(
+    runnerSource.indexOf('  answer(text, display'),
+    runnerSource.indexOf('\n  /** A desktop notification for a task transition'),
+  ),
+].join(',\n');
+
+/** A runner that holds only what a question and its answer need. */
+function askRunner() {
+  const events = [];
+  const context = vm.createContext({ Promise, DOMException, setTimeout, clearTimeout });
+  vm.runInContext(`const ASK_USER_TIMEOUT_MS = 300000;\nvar methods = {${askSlice}\n};`, context);
+  const runner = {
+    ...context.methods,
+    pendingQuestion: null,
+    askSeq: 0,
+    askNotices: [],
+    emit: (event) => events.push(event),
+    clearAskNotices() {},
+  };
+  return { runner, events };
+}
+
+test('an answer that names another question answers nothing, and only the question that waits is resolved', async () => {
+  const { runner, events } = askRunner();
+  const asked = runner.askUser('Which account?', null, ['Work', 'Personal']);
+  assert.equal(events.at(-1).type, 'ask');
+  assert.equal(events.at(-1).askId, 'ask_1', 'the question is announced with an id of its own');
+
+  // An answer that was made for a question that is over answers nothing.
+  runner.answer('Work', 'Work', 'ask_0');
+  assert.equal(runner.pendingQuestion.askId, 'ask_1', 'the question that waits is still there');
+  assert.equal(events.some((one) => one.type === 'user'), false, 'and no answer was published');
+
+  // The answer of the question that waits resolves it.
+  runner.answer('Personal', 'Personal', 'ask_1');
+  assert.equal(await asked, 'Personal');
+  assert.equal(runner.pendingQuestion, null);
+  assert.equal(events.at(-1).type, 'user');
+
+  // A later question gets an id of its own.
+  const second = runner.askUser('Which one?', null, ['A']);
+  assert.equal(events.at(-1).askId, 'ask_2');
+  runner.answer('A', 'A', 'ask_1');
+  assert.equal(runner.pendingQuestion.askId, 'ask_2', 'an answer of the first question does not answer the second');
+  runner.answer('A', 'A', 'ask_2');
+  assert.equal(await second, 'A');
 });
 
 /** The fast command of the panel, with the browser and the provider mocked. */

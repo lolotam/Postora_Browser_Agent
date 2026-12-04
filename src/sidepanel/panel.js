@@ -51,7 +51,7 @@ const resizeComposer = bindComposerSize($('input'));
 // question is answered once, and a second answer to it is refused.
 import { contextWindowFor } from '../lib/context-window.js';
 
-const ui = { thread: null, compacting: null, pending: [], running: false, stopping: false, question: null, questionId: 0, answering: null, liveText: null, liveReasoning: null, trace: null, steps: new Map(), replayed: false, notices: [], stats: newStats(), context: { input: 0, model: '' }, liveStatus: { step: 0, tool: '', model: '' } };
+const ui = { thread: null, compacting: null, pending: [], running: false, stopping: false, question: null, questionId: 0, answering: null, liveText: null, liveReasoning: null, trace: null, steps: new Map(), replayed: false, notices: [], stats: newStats(), context: { input: 0, model: '' }, liveStatus: { step: 0, tool: '', model: '' }, currentSessionId: '', questionSessionId: '', workerAskId: '' };
 const MAX_NOTICES = 3;
 let settings = null;
 let presets = {};
@@ -548,7 +548,7 @@ function onEvent(event) {
       }
       setRunning(event.running);
       $('resumeRow').hidden = event.running || !event.resumable;
-      if (event.question) setQuestion(event.question, event.questionOptions);
+      if (event.question) setQuestion(event.question, event.questionOptions, event.questionAskId ?? '', event.sessionId ?? ui.currentSessionId);
       ui.pending = event.pending ?? [];
       renderPending();
       // The worker's own state, sent with the replay: the mode that is really
@@ -754,8 +754,13 @@ function onEvent(event) {
       const askVoiceEntry = voiceEntryFor(event);
       settleVoiceCommand();
       showChat();
-      setQuestion(event.question, event.options);
+      setQuestion(event.question, event.options, event.askId ?? '', event.sessionId ?? ui.currentSessionId);
       askVoiceEntry?.setStatus(t('status.waiting'), 'thinking');
+      break;
+    case 'ask-expired':
+      // The question of the worker is over: its options may not answer a
+      // question that is not asked any more.
+      expireQuestion(event.askId ?? '');
       break;
     case 'final': {
       ui.liveText?.remove();
@@ -1357,6 +1362,11 @@ function renderPending() {
  */
 function answerWithOption(option, questionId) {
   if (!ui.question || ui.questionId !== questionId || ui.answering === questionId) return;
+  // The option belongs to the question of the chat it was asked in. A chat the
+  // user moved on from answers nothing, and neither does an option of a
+  // question the worker already closed.
+  const expectedSessionId = ui.questionSessionId || ui.currentSessionId || '';
+  if (ui.currentSessionId && expectedSessionId && ui.currentSessionId !== expectedSessionId) return;
   ui.answering = questionId;
   disableAskOptionButtons();
   // The connectors the user attached to this chat travel with the answer, as
@@ -1368,8 +1378,12 @@ function answerWithOption(option, questionId) {
     display: option,
     images: [],
     ...(attached.length ? { attachedConnectors: attached } : {}),
+    expectedSessionId,
+    // The id of the question this option was drawn for: the worker answers
+    // nothing when it is not the question that waits now.
+    ...(ui.workerAskId ? { askId: ui.workerAskId } : {}),
   };
-  send(payload).then(() => {
+  send(payload, { expectedSessionId: expectedSessionId || undefined }).then(() => {
     clearAnsweredQuestion(questionId);
     releaseAnswer(questionId);
   }, () => {
@@ -1380,10 +1394,14 @@ function answerWithOption(option, questionId) {
   });
 }
 
-function setQuestion(question, options = []) {
+function setQuestion(question, options = [], askId = '', sessionId = ui.currentSessionId) {
   disableAskOptionButtons();
   ui.question = question;
   ui.questionId += 1;
+  // The question of the worker this card was drawn for, and the chat it was
+  // asked in: an option answers that question and no other.
+  ui.workerAskId = typeof askId === 'string' ? askId : '';
+  ui.questionSessionId = typeof sessionId === 'string' ? sessionId : '';
   const questionId = ui.questionId;
   const node = add('msg ask', question);
   const list = Array.isArray(options)
@@ -1436,6 +1454,33 @@ function disableAskOptionButtons() {
 }
 
 /**
+ * The composer and the hint follow the question that waits: a question that
+ * is gone leaves no trace of itself behind.
+ */
+function updateComposerState() {
+  $('hint').textContent = ui.question ? t('status.waiting') : (ui.running ? t('status.running') : '');
+  $('sendBtn').hidden = false;
+  showPendingQuestion(ui.question);
+}
+
+/**
+ * The worker closed the question it asked: the card stays in the chat as
+ * history, but its options are spent and nothing waits for an answer.
+ *
+ * An expiry that names another question than the one on screen is left alone:
+ * that question is still waiting for its own answer.
+ */
+function expireQuestion(askId = '') {
+  if (askId && ui.workerAskId && askId !== ui.workerAskId) return false;
+  ui.question = null;
+  ui.workerAskId = '';
+  ui.questionSessionId = '';
+  disableAskOptionButtons();
+  updateComposerState();
+  return true;
+}
+
+/**
  * Re-enables only the option buttons of the question that is still waiting
  * when submitting an option fails and the user may try again.
  */
@@ -1455,6 +1500,8 @@ function enableAskOptionButtons(questionId) {
 function clearAnsweredQuestion(questionId) {
   if (ui.questionId !== questionId) return false;
   ui.question = null;
+  ui.workerAskId = '';
+  ui.questionSessionId = '';
   disableAskOptionButtons();
   showPendingQuestion(null);
   $('hint').textContent = t('status.running');
@@ -1488,6 +1535,8 @@ function setRunning(running) {
   $('sendBtn').hidden = false; // while running, a message steers the task (see steerMode)
   if (!running) {
     ui.question = null;
+    ui.workerAskId = '';
+    ui.questionSessionId = '';
     showPendingQuestion(null);
     $('hint').textContent = '';
   } else if (ui.stopping) {
@@ -2698,6 +2747,7 @@ async function openSession(id) {
   port?.disconnect();
   port = null;
   sessionId = id;
+  ui.currentSessionId = id;
   voiceOwner = null;
   projectUi.reset();
   ui.replayed = false;

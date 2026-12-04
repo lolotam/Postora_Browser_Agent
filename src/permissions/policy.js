@@ -823,9 +823,10 @@ export class AccessAuthority {
    * only" runs without a card in every mode. A write asks in every mode,
    * Full access included: Full access covers the browser, never a server the
    * user added. The one exception is a tool the user set to "needs approval",
-   * which Full access runs without a card however big its arguments are. A
-   * call with more arguments than a card can show is refused before anything
-   * is asked, so the user never approves a value they cannot see.
+   * which Full access runs without a card as long as its arguments fit in
+   * CONNECTOR_ARGS_MAX_BYTES. A call with more arguments than that is refused
+   * before any mode is looked at, so the user never approves a value they
+   * cannot see.
    *
    * The command's signal is honoured in every mode: a command that was
    * aborted gets no permit, and a permit that was already issued is

@@ -60,6 +60,23 @@ export function toolPermissionOf({ enabled, access, mode }) {
   return mode === 'needs-approval' ? 'needs-approval' : 'always-ask';
 }
 
+/**
+ * The permission mode of one tool of the list that is shown now.
+ *
+ * A mode belongs to the list it was chosen for: it comes from the preference
+ * of that list, and only a preference of that very list may fall back to the
+ * mode the connector kept. A tool of another list — a list whose fingerprint
+ * is not the one the mode was chosen for — gets no mode at all, so a server
+ * that changes what a tool says about itself never hands back a mode the user
+ * chose for the tool it used to be.
+ */
+function modeForTool(prefs, toolModes, name) {
+  const pref = prefs?.[name];
+  if (!pref) return '';
+  if (typeof pref.mode === 'string' && pref.mode) return pref.mode;
+  return typeof toolModes?.[name] === 'string' ? toolModes[name] : '';
+}
+
 /** The name of the switch that makes a connector ask before every call. */
 const ASK_EVERY_CALL = 'askEveryCall';
 
@@ -472,7 +489,7 @@ export class ConnectorRegistry {
       const permission = toolPermissionOf({
         enabled,
         access,
-        mode: entry.toolModes?.[protocolName],
+        mode: modeForTool(prefs, entry.toolModes, protocolName),
       });
       tools.push({
         connectorId: entry.id,
@@ -971,7 +988,7 @@ export class ConnectorRegistry {
       pinRevision: await pinRevisionOf(item.pinned),
       access,
       enabled,
-      permission: toolPermissionOf({ enabled, access, mode: rawModes[toolName] }),
+      permission: toolPermissionOf({ enabled, access, mode: modeForTool(prefs, rawModes, toolName) }),
       askEveryCall: flags[item.id] === true,
     };
   }
@@ -1032,15 +1049,21 @@ export class ConnectorRegistry {
       } else {
         enabled = choice ? choice.enabled === true : true;
         access = choice?.access === 'read' ? 'read' : 'write';
+        // A choice the page sent carries no mode of its own, and a tool the
+        // page never chose takes the mode of the preference of this very
+        // list — never one that was kept for another list. A tool of a list
+        // that changed therefore starts at "always ask".
         mode = toolPermissionOf({
           enabled,
           access,
-          mode: explicitChoice ? '' : currentModes[name],
+          mode: explicitChoice ? '' : modeForTool(prefs, currentModes, name),
         });
       }
       if (name !== '__proto__') {
         pinned[name] = { enabled, access };
-        toolPrefs[name] = { enabled, access, reference: entry.listFingerprint };
+        // The mode is written with the preference of this list, so it can
+        // never be read back for another one.
+        toolPrefs[name] = { enabled, access, reference: entry.listFingerprint, ...(mode ? { mode } : {}) };
         toolModes[name] = mode;
       }
     }

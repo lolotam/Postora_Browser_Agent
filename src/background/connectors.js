@@ -23,7 +23,7 @@ import { sharedAuthProvider } from '../connectors/auth.js';
 import { createConnectorRegistry } from '../connectors/registry.js';
 import { validateConnectorUrl, addressNeedsConfirmation } from '../connectors/http-transport.js';
 import { freeName, parseImport } from '../connectors/import.js';
-import { nameKey } from '../connectors/model.js';
+import { nameKey, secretIdentityHash } from '../connectors/model.js';
 import { REMOTE_PRESETS, canonicalPresetUrl } from '../connectors/remote-presets.js';
 
 /** The sign-in methods a connector can use. */
@@ -60,7 +60,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const state = registry.state();
     const connectors = [];
     for (const item of items) {
-      connectors.push(view(
+      connectors.push(await view(
         item,
         state,
         flags,
@@ -85,8 +85,14 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    * The email of the account is the one the user typed when there is one — an
    * empty one says that the user cleared it — and the one of the sign-in
    * otherwise.
+   *
+   * The page is also given the hash of the whole destination, query included,
+   * and the fingerprint of the list the server shows now. Neither holds a
+   * secret — the hash is one way, and the fingerprint is taken over the tools
+   * — and together they let the page tell that the list it is showing is the
+   * list it was shown.
    */
-  function view(item, state, flags, auth = null, hasExplicitEmail = false, rawEmail = '') {
+  async function view(item, state, flags, auth = null, hasExplicitEmail = false, rawEmail = '') {
     const entry = (state?.connectors ?? []).find((one) => one.id === item.id) ?? null;
     const pinned = typeof item.pinned?.fingerprint === 'string' && item.pinned.fingerprint !== '';
     const fingerprint = entry?.fingerprint ?? '';
@@ -118,6 +124,12 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       // The id of the review of the list of the tools: it is used once, and
       // the approval has to come back with it.
       reviewId: entry?.reviewId ?? '',
+      // The fingerprint of the list the server shows now, and the hash of the
+      // whole destination: an address whose query changed on the same path is
+      // another destination, and the page may not keep the choices it made
+      // for the old one.
+      listFingerprint: fingerprint,
+      destinationHash: await secretIdentityHash(item),
       // The state of the sign-in: what the page shows. Never a token.
       auth: auth ?? emptyAuthState(),
       // @store-strip-start
@@ -246,12 +258,29 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       const { items } = await readConnectors();
       const item = items.find((one) => one.id === wanted);
       if (!item) throw new Error('This connector is gone.');
-      await setConnectorEnabled(wanted, false, { revision: patch.revision });
+      const oauth = (item.auth?.type ?? 'none') === 'oauth';
+      if (oauth) {
+        // A sign-in that is gone is not the sign-in the approval was given
+        // to: the next sign-in may be another account of the same server, and
+        // it may answer with the very same list. The approval, the modes and
+        // the preferences of the tools go with the sign-in, so that account
+        // is reviewed from the start.
+        await updateConnector(wanted, {
+          enabled: false,
+          pinned: {},
+          toolModes: {},
+          toolPrefs: {},
+        }, { revision: patch.revision });
+      } else {
+        // A connector that signs in with nothing keeps what the user chose:
+        // disconnecting it is only switching it off.
+        await setConnectorEnabled(wanted, false, { revision: patch.revision });
+      }
       // The connector is off, so the registry lets go of what it held: no
       // session stays open for a connector the user disconnected.
       await registry.refreshOne(wanted, { force: false, connect: false });
       await registry.closeClient(wanted);
-      if ((item.auth?.type ?? 'none') === 'oauth') {
+      if (oauth) {
         await auth.signOut(item);
       }
       return list();
@@ -321,8 +350,13 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     if (next.auth || next.remote) {
       // A new destination or a new sign-in is a new server to the user: the
       // approval of the old tool list does not carry over, and the sign-in
-      // that belonged to it is gone.
+      // that belonged to it is gone. The modes and the preferences of the
+      // tools were chosen for the tools of the old one, so they go as well —
+      // a new key on the same address must not bring back a tool that ran
+      // without a card.
       next.pinned = {};
+      next.toolModes = {};
+      next.toolPrefs = {};
     }
     await updateConnector(wanted, next, { revision: patch.revision });
     // The old sign-in goes only once the change was really written: a page

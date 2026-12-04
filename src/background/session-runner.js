@@ -395,6 +395,9 @@ export class SessionRunner {
     this.disposed = false;
     this.notified = new Set(); // transitions of the current task already notified
     this.asks = 0;
+    // Every question gets an id of its own, so an answer that was made for a
+    // question that is over can never answer the question that waits now.
+    this.askSeq = 0;
     this.askNotices = []; // "needs your answer" notifications still shown
     this.settings = null;
     // The worker's own authority for this session: what it may do and what the
@@ -451,7 +454,7 @@ export class SessionRunner {
   /** `early` holds what the panel sent before this session finished loading. */
   attach(port, early = []) {
     try {
-      port.postMessage({ type: 'replay', events: this.transcriptForReplay(), running: this.running, resumable: Boolean(this.continuation), question: this.pendingQuestion?.question ?? null, questionOptions: this.pendingQuestion?.options ?? [], pending: this.inbox, access: this.access.state(), ...this.profileAccessField(), permissions: this.currentPermissions(), project: this.project });
+      port.postMessage({ type: 'replay', events: this.transcriptForReplay(), running: this.running, resumable: Boolean(this.continuation), question: this.pendingQuestion?.question ?? null, questionOptions: this.pendingQuestion?.options ?? [], questionAskId: this.pendingQuestion?.askId ?? '', pending: this.inbox, access: this.access.state(), ...this.profileAccessField(), permissions: this.currentPermissions(), project: this.project });
     } catch {
       // The panel closed or moved on while this session loaded. Keeping its closed
       // port would make every later emit throw before reaching the next panel.
@@ -517,7 +520,7 @@ export class SessionRunner {
     else if (msg.type === 'steer-cancel') this.dropMessage(msg.id);
     else if (msg.type === 'stop') this.stop();
     else if (msg.type === 'resume' && ownSidePanel(port) && portBoundToSession(port, this.id)) this.resume(msg.tabId);
-    else if (msg.type === 'answer') this.answer(msg.text, msg.display);
+    else if (msg.type === 'answer') this.answer(msg.text, msg.display, msg.askId);
     else if (msg.type === 'dismiss-notice') this.emit({ type: 'notice-dismissed', id: msg.id });
     else if (msg.type === 'access-mode') this.setAccessMode(msg, port);
     else if (msg.type === 'access-approval') this.answerAccessRequest(msg, port);
@@ -1509,6 +1512,9 @@ export class SessionRunner {
     const cleanOptions = Array.isArray(options)
       ? options.map((one) => String(one ?? '').trim()).filter(Boolean)
       : [];
+    // The id of this question. The panel sends it back with the answer, so an
+    // option of a question that is over cannot answer this one.
+    const askId = `ask_${++this.askSeq}`;
     return new Promise((resolve, reject) => {
       let settled = false;
       const finish = (fn) => {
@@ -1534,20 +1540,23 @@ export class SessionRunner {
           if (this.pendingQuestion?.resolve === onResolve) {
             this.pendingQuestion = null;
             this.clearAskNotices();
-            this.emit({ type: 'ask-expired' });
+            this.emit({ type: 'ask-expired', askId });
           }
           reject(new Error('Timed out waiting for the user’s answer.'));
         });
       }, timeoutMs);
-      this.pendingQuestion = { question, options: cleanOptions, resolve: onResolve };
-      this.emit({ type: 'ask', question, options: cleanOptions });
+      this.pendingQuestion = { askId, question, options: cleanOptions, resolve: onResolve };
+      this.emit({ type: 'ask', askId, question, options: cleanOptions });
       signal?.addEventListener?.('abort', onAbort, { once: true });
     });
   }
 
-  answer(text, display) {
+  answer(text, display, askId = '') {
     const pending = this.pendingQuestion;
     if (!pending) return;
+    // An answer that names another question was made for a question that is
+    // over: it answers nothing, and the question that waits now stays.
+    if (typeof askId === 'string' && askId && pending.askId && askId !== pending.askId) return;
     this.pendingQuestion = null;
     this.clearAskNotices();
     this.emit({ type: 'user', text: display || text, answer: true });

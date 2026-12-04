@@ -21,7 +21,7 @@ globalThis.chrome = {
   },
 };
 
-const { addConnector, readConnectors, setConnectorEnabled } = await import('../src/connectors/store.js');
+const { addConnector, readConnectors, setConnectorEnabled, updateConnector } = await import('../src/connectors/store.js');
 const { createConnectorRegistry } = await import('../src/connectors/registry.js');
 const { createConnectorService } = await import('../src/background/connectors.js');
 const { startFakeMcpServer } = await import('./helpers/fake-mcp-server.js');
@@ -291,7 +291,7 @@ test('a list that changed since the approval is named as such', async () => {
   }
 });
 
-test('accountEmail persists across add/update and disconnect disables and signs out', async () => {
+test('accountEmail persists across add/update and an OAuth disconnect clears the sign-in, the approval and the modes', async () => {
   const service = newService();
   const { connectors, revision } = await service.add({
     name: 'Postora 1',
@@ -306,12 +306,22 @@ test('accountEmail persists across add/update and disconnect disables and signs 
       version: 1,
       connectorId: id,
       issuer: 'https://auth.postora.cloud',
-      tokens: { accessToken: 'tok-123', email: 'ops@postora.cloud' },
+      tokens: { access: 'tok-123', email: 'ops@postora.cloud' },
     },
   });
+  // The account that signs in now was given the list: it is pinned, and a
+  // tool of it runs without a card in Full access.
+  await updateConnector(id, {
+    pinned: { fingerprint: 'sha256:list', approvedAt: 1, tools: { echo: { enabled: true, access: 'write' } } },
+    toolPrefs: { echo: { enabled: true, access: 'write', reference: 'sha256:list', mode: 'needs-approval' } },
+    toolModes: { echo: 'needs-approval' },
+  }, { revision });
+
+  const listed = await service.list();
+  assert.equal(listed.connectors[0].auth.signedIn, true, 'the connector is signed in before the disconnect');
 
   const renamed = await service.update(id, {
-    revision,
+    revision: listed.revision,
     name: 'Postora Main',
     accountEmail: 'admin@postora.cloud',
   });
@@ -330,9 +340,84 @@ test('accountEmail persists across add/update and disconnect disables and signs 
     enabled: false,
   });
   assert.equal(disconnected.connectors[0].enabled, false);
-  assert.equal(Boolean(local[`connectorAuth.${id}`]?.tokens?.accessToken), false, 'OAuth access token cleared on disconnect');
-  assert.equal(disconnected.connectors[0].auth.signedIn, false);
+  assert.equal(disconnected.connectors[0].auth.signedIn, false, 'the sign-in is gone');
   assert.equal(disconnected.connectors[0].auth.signedOut, true);
+  assert.equal(disconnected.connectors[0].approved, false, 'the next account is reviewed from the start');
+  assert.equal(local[`connectorAuth.${id}`]?.tokens, null, 'the OAuth access token is cleared on disconnect');
+  const { items } = await readConnectors();
+  assert.equal(items[0].pinned.fingerprint, '', 'the approval of the old account is gone');
+  assert.equal(items[0].toolModes, undefined, 'the modes of the tools are gone');
+  assert.deepEqual(items[0].toolPrefs, {}, 'the preferences of the tools are gone');
+});
+
+test('a disconnect of a connector that signs in with nothing keeps its approval', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+    const review = await service.review(id);
+    await service.approve(id, review.reviewId, { echo: { enabled: true, access: 'read' } });
+
+    const list = await service.list();
+    await service.update(id, { revision: list.revision, disconnect: true, enabled: false });
+
+    const { items } = await readConnectors();
+    assert.ok(items[0].pinned.fingerprint, 'the approval of a connector without a sign-in survives');
+    assert.equal(items[0].enabled, false, 'and it is only switched off');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a tool of a list that changed never inherits the mode of the old list', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, confirmed: true });
+    const id = connectors[0].id;
+    const review = await service.review(id);
+    await service.approve(id, review.reviewId, { echo: { enabled: true, access: 'write', permission: 'needs-approval' } });
+    const first = await service.review(id);
+    assert.equal(first.connector.tools.find((one) => one.protocolName === 'echo').permission, 'needs-approval');
+
+    // The server changes what it says about a tool: the list is another list.
+    server.config.tools = [{ ...server.config.tools[0], description: 'Something else entirely.' }, server.config.tools[1]];
+    await service.test(id);
+    const second = await service.review(id);
+    // The user approves without choosing anything: no mode of the old list
+    // may come back.
+    await service.approve(id, second.reviewId, {});
+
+    const answer = await service.review(id);
+    const echo = answer.connector.tools.find((one) => one.protocolName === 'echo');
+    assert.equal(echo.permission, 'always-ask', 'a tool of another list starts at always ask');
+    const { items } = await readConnectors();
+    assert.equal(items[0].toolPrefs.echo.mode, 'always-ask', 'the mode is bound to the list it was chosen for');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a new key on the same address takes the approval and the modes of the tools away', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const service = newService();
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, authType: 'bearer', token: 'first-key', confirmed: true });
+    const id = connectors[0].id;
+    const review = await service.review(id);
+    await service.approve(id, review.reviewId, { echo: { enabled: true, access: 'write', permission: 'needs-approval' } });
+
+    const list = await service.list();
+    await service.update(id, { revision: list.revision, token: 'second-key' });
+
+    const { items } = await readConnectors();
+    assert.equal(items[0].pinned.fingerprint, '', 'the approval of the old key is gone');
+    assert.equal(items[0].toolModes, undefined, 'the modes of the tools are gone');
+    assert.deepEqual(items[0].toolPrefs, {}, 'the preferences of the tools are gone');
+  } finally {
+    await server.close();
+  }
 });
 
 test('the email of an OAuth sign-in is shown until the user types or clears one', async () => {

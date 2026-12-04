@@ -22,6 +22,7 @@
 // therefore always the list that is stored.
 
 import {
+  cleanAccountEmail,
   cleanName,
   endpointHash,
   secretIdentityHash,
@@ -31,6 +32,8 @@ import {
   newConnectorId,
   normalizeConnectors,
   normalizeConnector,
+  normalizePinned,
+  normalizeToolModes,
   normalizeToolPrefs,
   slugFor,
   blankValues,
@@ -109,9 +112,7 @@ export async function addConnector(draft) {
     const item = buildItem(draft, record);
     // The email of the account is written with the connector itself, so a
     // connector never exists for a moment without the one the user typed.
-    const accountEmail = typeof draft?.accountEmail === 'string'
-      ? draft.accountEmail.replace(/[\r\n\u0000\u0008]/g, ' ').trim().slice(0, 160)
-      : undefined;
+    const accountEmail = cleanAccountEmail(draft?.accountEmail);
     const raw = accountEmail !== undefined && accountEmail !== '' ? { ...item, accountEmail } : item;
     record.items = [...record.items, raw];
     const saved = await writeRaw(record);
@@ -229,6 +230,19 @@ async function updateItem(id, patch, revision, guard) {
   // turns a remote connector into a local one.
   const shown = normalizeConnector(current);
   const next = { ...current, ...patch, id: current.id, kind: current.kind, slug: shown.slug };
+  // The email of the account is kept as it is: an empty one says that the
+  // user cleared it, and a change that names none leaves the stored one
+  // alone. A value that is not a string takes the email away.
+  if (Object.hasOwn(patch, 'accountEmail')) {
+    const email = cleanAccountEmail(patch.accountEmail);
+    if (email === undefined) delete next.accountEmail;
+    else next.accountEmail = email;
+  }
+  // The modes of the tools are written as they come, with anything that is
+  // not one of the four modes taken out.
+  if (Object.hasOwn(patch, 'toolModes')) next.toolModes = normalizeToolModes(patch.toolModes);
+  // A pin that comes with a change is written in the shape the model reads.
+  if (Object.hasOwn(patch, 'pinned')) next.pinned = normalizePinned(patch.pinned);
   if (patch.remote !== undefined && current.kind !== 'remote') {
     throw new ConnectorStoreError('This connector is not remote.', { code: 'invalid' });
   }
