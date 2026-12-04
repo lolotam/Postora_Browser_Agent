@@ -2920,3 +2920,41 @@ test('Meta, Meta Developer, Atlassian, and Monday.com presets resolve current an
   assert.equal(findRemotePresetByUrl('https://mcp.atlassian.com/v1/mcp')?.id, 'atlassian');
   assert.equal(findRemotePresetByUrl('https://mcp.atlassian.com/v1/sse')?.id, 'atlassian');
 });
+
+test('dialog Save & Sign in reserves OAuth busy lock synchronously while connectors-add is pending', async () => {
+  const worker = fakeWorker();
+  let releaseAdd;
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-add') {
+      worker.calls.push({ type, payload });
+      return new Promise((resolve) => { releaseAdd = () => resolve(inner(type, payload)); });
+    }
+    return inner(type, payload);
+  };
+  const port = fakePort();
+  const { document, ui } = makePage({ ...worker, request }, { connectConfirmPort: () => port });
+  await ui.refresh();
+
+  document.getElementById('connectorsAdd').dispatch('click');
+  document.getElementById('connectorNameInput').value = 'Dialog Pending';
+  document.getElementById('connectorAddressInput').value = 'https://dialog.example/mcp';
+  document.getElementById('connectorAuthType').value = 'oauth';
+  document.getElementById('connectorAuthType').dispatch('change');
+  document.getElementById('connectorDialogSignIn').dispatch('click');
+
+  // While connectors-add is still in flight, preset cards are already disabled and clicking one is blocked.
+  const linearBtn = () => document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'linear').all().find((node) => node.tagName === 'BUTTON');
+  assert.equal(linearBtn().disabled, true, 'preset card disabled synchronously before connectors-add resolves');
+  const callsDuringAdd = worker.calls.length;
+  linearBtn().dispatch('click');
+  await tick();
+  assert.equal(worker.calls.length, callsDuringAdd, 'concurrent preset click is ignored while dialog add is pending');
+
+  releaseAdd();
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+  assert.equal(worker.state.connectors.find((one) => one.name === 'Dialog Pending')?.enabled, true);
+  assert.equal(linearBtn().disabled, false, 'preset cards re-enable after dialog OAuth flow finishes');
+});

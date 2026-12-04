@@ -282,6 +282,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   let connectingPreset = '';
   let pruningOrphans = false;
   let onboardingId = '';
+  let dialogSigningIn = false;
   let listLoadFailed = false;
   // Connector card id whose inline name/email editor is open inside Connected.
   let editingCardId = '';
@@ -409,7 +410,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** True while any OAuth onboarding or connector sign-in flow owns the confirm port. */
   function isOAuthBusy() {
-    return Boolean(connectingPreset || signing || onboardingId);
+    return Boolean(connectingPreset || signing || onboardingId || dialogSigningIn);
   }
 
   /** A marked catalog OAuth onboarding draft without an active lease: eligible for cleanup. */
@@ -2181,7 +2182,6 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const address = (el.addressInput?.value ?? '').trim();
     const accountEmail = (el.emailInput?.value ?? '').trim();
     const authType = el.authType?.value ?? 'none';
-    if (!editing && signInAfter && authType === 'oauth' && isOAuthBusy()) return;
     const token = (el.tokenInput?.value ?? '').trim();
     const headerName = (el.headerName?.value ?? '').trim();
     const headerValue = (el.headerValue?.value ?? '').trim();
@@ -2199,6 +2199,12 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       return;
     }
     // @store-strip-end
+    const willSignInOAuth = Boolean(!editing && signInAfter && authType === 'oauth');
+    if (willSignInOAuth && isOAuthBusy()) return;
+    if (willSignInOAuth) {
+      dialogSigningIn = true;
+      renderList();
+    }
     let createdId = '';
     let onboardingLease = '';
     try {
@@ -2336,6 +2342,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       renderDetail();
     } catch (error) {
       show(el.dialogError, messageOf(error));
+    } finally {
+      if (willSignInOAuth) {
+        dialogSigningIn = false;
+        renderList();
+      }
     }
   }
 

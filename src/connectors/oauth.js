@@ -233,7 +233,7 @@ function wellKnownServerUrls(issuer) {
  * One request, with the timer that bounds it. A redirect is followed only
  * to the same address, because a discovery request carries no credential.
  */
-async function request(url, { fetch: fetchImpl, method = 'GET', headers = {}, body = undefined, signal = null, timeoutMs = DISCOVERY_TIMEOUT_MS }) {
+async function request(url, { fetch: fetchImpl, method = 'GET', headers = {}, body = undefined, signal = null, timeoutMs = DISCOVERY_TIMEOUT_MS, headersOnly = false }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const onAbort = () => controller.abort();
@@ -253,6 +253,10 @@ async function request(url, { fetch: fetchImpl, method = 'GET', headers = {}, bo
       });
       const location = response.headers.get('location');
       if (!(response.status >= 300 && response.status < 400 && location)) {
+        if (headersOnly) {
+          await response.body?.cancel?.().catch(() => {});
+          return { response, text: '' };
+        }
         return { response, text: await readText(response) };
       }
       let target;
@@ -324,13 +328,11 @@ export async function discoverProtectedResource({ resource, fetch: fetchImpl, co
   const wanted = [];
   // The address of the server is checked before it is asked anything.
   await checkDiscoveredAddress(resource, { confirm, reason: 'the server of the connector' });
-  // MCP 2025-03-26 fallback: a 401 server without RFC 9728 protected-resource metadata
-  // serves its RFC 8414 authorization-server metadata directly at its origin.
+  // MCP 2025-03-26 fallback: a 401 server without an explicit metadata URL and
+  // without RFC 9728 protected-resource metadata serves RFC 8414 at its origin.
   const challenged = await challengeResource({ resource, fetch: fetchImpl, signal });
   if (challenged.url) wanted.push(challenged.url);
-  for (const wk of wellKnownResourceUrls(resource)) {
-    if (!wanted.includes(wk)) wanted.push(wk);
-  }
+  else wanted.push(...wellKnownResourceUrls(resource));
   const scopes = challenged.scopes ?? [];
   for (const candidate of wanted) {
     const url = await checkDiscoveredAddress(candidate, { confirm, reason: 'the metadata of the server' });
@@ -352,7 +354,7 @@ export async function discoverProtectedResource({ resource, fetch: fetchImpl, co
       scope: scopes.length ? scopes : supported,
     };
   }
-  if (challenged.unauthorized) {
+  if (challenged.unauthorized && !challenged.url) {
     return {
       resource: canonicalUri(resource),
       authorizationServers: [new URL(resource).origin],
@@ -379,6 +381,7 @@ async function challengeResource({ resource, fetch: fetchImpl, signal }) {
     method: 'GET',
     headers: { accept: 'application/json, text/event-stream' },
     signal,
+    headersOnly: true,
   });
   if (response?.status === 401) {
     const header = response.headers.get('www-authenticate') ?? '';
@@ -393,6 +396,7 @@ async function challengeResource({ resource, fetch: fetchImpl, signal }) {
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
       signal,
+      headersOnly: true,
     });
     if (postResult?.response?.status === 401) {
       const header = postResult.response.headers.get('www-authenticate') ?? '';
@@ -463,12 +467,27 @@ export async function registerClient({ endpoint, redirectUri, clientName = CLIEN
   if (!clientId) {
     throw new McpError('This sign-in server gave no client id.', { code: 'no-client-id' });
   }
-  const clientSecret = typeof document.client_secret === 'string' ? document.client_secret : '';
-  const tokenAuthMethod = typeof document.token_endpoint_auth_method === 'string' ? document.token_endpoint_auth_method : '';
+  const rawMethod = typeof document.token_endpoint_auth_method === 'string'
+    ? document.token_endpoint_auth_method.trim()
+    : '';
+  const rawSecret = typeof document.client_secret === 'string' ? document.client_secret : '';
+  let tokenAuthMethod;
+  if (rawMethod === '') {
+    // Per RFC 7591 §2, an omitted token_endpoint_auth_method defaults to client_secret_basic when a secret is issued.
+    tokenAuthMethod = rawSecret ? 'client_secret_basic' : 'none';
+  } else if (rawMethod === 'none') {
+    tokenAuthMethod = 'none';
+  } else if (rawMethod === 'client_secret_basic' || rawMethod === 'client_secret_post') {
+    if (!rawSecret) {
+      throw new McpError('This sign-in server gave no client secret.', { code: 'registration-failed' });
+    }
+    tokenAuthMethod = rawMethod;
+  } else {
+    throw new McpError('This sign-in server asked for a client authentication method the extension does not support.', { code: 'registration-failed' });
+  }
   return {
     clientId,
-    ...(clientSecret ? { clientSecret } : {}),
-    ...(tokenAuthMethod ? { tokenAuthMethod } : {}),
+    ...(tokenAuthMethod !== 'none' ? { clientSecret: rawSecret, tokenAuthMethod } : {}),
   };
 }
 
@@ -600,18 +619,33 @@ function tokensFrom(document, { previous = null, now = () => Date.now() } = {}) 
   };
 }
 
+/** Encodes a credential component using application/x-www-form-urlencoded per RFC 6749 §2.3.1. */
+function formEncodeCredential(value) {
+  return new URLSearchParams([['', String(value ?? '')]]).toString().slice(1);
+}
+
 /** Applies confidential client credentials when the DCR response issued a client_secret. */
 function applyClientAuthentication(body, { clientId = '', clientSecret = '', tokenAuthMethod = '' }) {
   const headers = {};
-  if (!clientSecret) return headers;
-  if (tokenAuthMethod === 'client_secret_basic') {
+  const method = tokenAuthMethod || (clientSecret ? 'client_secret_basic' : 'none');
+  if (method === 'none') return headers;
+  if (method === 'client_secret_basic') {
+    if (!clientSecret) {
+      throw new McpError('This sign-in server gave no client secret.', { code: 'invalid_client' });
+    }
     body.delete('client_id');
-    const encoded = `${encodeURIComponent(String(clientId ?? ''))}:${encodeURIComponent(String(clientSecret))}`;
+    const encoded = `${formEncodeCredential(clientId)}:${formEncodeCredential(clientSecret)}`;
     headers.authorization = `Basic ${btoa(encoded)}`;
-  } else {
-    body.set('client_secret', String(clientSecret));
+    return headers;
   }
-  return headers;
+  if (method === 'client_secret_post') {
+    if (!clientSecret) {
+      throw new McpError('This sign-in server gave no client secret.', { code: 'invalid_client' });
+    }
+    body.set('client_secret', String(clientSecret));
+    return headers;
+  }
+  throw new McpError('Unsupported token endpoint authentication method.', { code: 'invalid_client' });
 }
 
 /** The tokens of a new sign-in. */
