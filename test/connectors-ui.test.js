@@ -417,12 +417,13 @@ function fakePort() {
 }
 
 /** A page of the test, with the document it draws in. */
-function makePage(worker = fakeWorker(), { language = 'en', connectConfirmPort = null } = {}) {
+function makePage(worker = fakeWorker(), { language = 'en', connectConfirmPort = null, tabs = undefined } = {}) {
   const document = new FakeDocument(IDS);
   setLanguage(language, document);
   const opened = [];
   const ui = createConnectorsUi({
     document,
+    ...(tabs ? { tabs } : {}),
     request: worker.request,
     t,
     connectConfirmPort,
@@ -454,7 +455,7 @@ test('the list of the connectors is drawn with the state of every one of them', 
   assert.match(offRow.textContent, /Notion/);
   assert.match(offRow.textContent, /Off/);
   assert.equal(document.getElementById('connectorsEmpty').hidden, true);
-  assert.match(document.getElementById('sumConnectors').textContent, /2/);
+  assert.match(document.getElementById('sumConnectors').textContent, /1/);
   assert.deepEqual(document.violations, []);
 });
 
@@ -2398,4 +2399,111 @@ test('a sign-in that fails while the user reviews another connector never takes 
   );
   assert.equal(document.getElementById('connectorsError').hidden, false, 'the failure is said on the list');
   assert.match(document.getElementById('connectorsError').textContent, /sign-in did not work/);
+});
+
+test('an OAuth preset click that cannot sign in removes the new connector and opens the service page', async () => {
+  const worker = fakeWorker();
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-signin') {
+      worker.calls.push({ type, payload });
+      throw Object.assign(new Error('No OAuth metadata.'), { code: 'no-metadata' });
+    }
+    return inner(type, payload);
+  };
+  const created = [];
+  const tabs = { create: (options) => created.push(options) };
+  const port = fakePort();
+  const { document, ui, opened } = makePage({ ...worker, request }, { connectConfirmPort: () => port, tabs });
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  const preset = REMOTE_PRESETS.find((one) => one.id === 'postora');
+  assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove').length, 1, 'the failed attempt is removed');
+  assert.equal(worker.state.connectors.length, 0, 'no connector is left behind');
+  assert.equal(opened.length, 0, 'no connector page is opened');
+  assert.deepEqual(created, [{ url: new URL(preset.docsUrl).href }], 'the service page is opened');
+  assert.equal(document.getElementById('connectorsError').hidden, false);
+  assert.match(document.getElementById('sumConnectors').textContent, /0/);
+});
+
+test('a rejected tabs.create promise or user-cancelled OAuth attempt leaves no connector behind', async () => {
+  const worker = fakeWorker();
+  const inner = worker.request;
+  let nextCode = 'no-metadata';
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-signin') {
+      worker.calls.push({ type, payload });
+      throw Object.assign(new Error(`Sign-in error: ${nextCode}`), { code: nextCode });
+    }
+    return inner(type, payload);
+  };
+  const created = [];
+  const tabs = {
+    create: (options) => {
+      created.push(options);
+      return Promise.reject(new Error('tab failed'));
+    },
+  };
+  const port = fakePort();
+  const { document, ui, opened } = makePage({ ...worker, request }, { connectConfirmPort: () => port, tabs });
+  await ui.refresh();
+
+  const postoraCard = () => document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard().all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  assert.equal(worker.state.connectors.length, 0, 'the failed attempt is removed even when tabs.create rejects');
+  assert.equal(created.length, 1);
+
+  nextCode = 'denied';
+  postoraCard().all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  assert.equal(worker.state.connectors.length, 0, 'cancelled OAuth attempt is removed');
+  assert.equal(opened.length, 0, 'does not navigate to connector detail page');
+  assert.equal(created.length, 1, 'user cancellation does not open external docs tab');
+});
+
+test('refresh removes orphaned unauthenticated OAuth preset records once and keeps backup-restored accounts with email', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_orphan',
+      name: 'Postora',
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      authType: 'oauth',
+      enabled: false,
+      pinned: false,
+      approved: false,
+      auth: authState({ method: 'oauth', signedIn: false, signedOut: false }),
+    }),
+    connector({
+      id: 'c_restored',
+      name: 'Postora Backup',
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      accountEmail: 'saved@postora.cloud',
+      authType: 'oauth',
+      enabled: false,
+      pinned: false,
+      approved: false,
+      auth: authState({ method: 'oauth', signedIn: false, signedOut: false }),
+    }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove').length, 1, 'only the orphan without accountEmail is removed');
+  assert.deepEqual(worker.state.connectors.map((one) => one.id), ['c_restored']);
+  assert.match(document.getElementById('sumConnectors').textContent, /0/);
+  assert.equal(document.getElementById('connectorsUnconnectedCount').textContent, String(REMOTE_PRESETS.length + 1));
 });

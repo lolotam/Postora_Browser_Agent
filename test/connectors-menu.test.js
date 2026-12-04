@@ -268,6 +268,22 @@ test('a connector that is on is attached to this chat and shown as a chip', asyn
   assert.deepEqual(document.violations, []);
 });
 
+test('an OAuth connector that never signed in is not offered in the menu', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_draft', name: 'Draft', authType: 'oauth', enabled: false, approved: false, pinned: false, auth: { signedIn: false, signedOut: false } }),
+    connector({ id: 'c_1', name: 'Acme', enabled: true }),
+  ];
+  const { document, menu } = makeMenu(worker);
+  await menu.refresh();
+
+  const list = document.getElementById('connectorsMenuList');
+  assert.equal(list.children.length, 1);
+  assert.doesNotMatch(list.textContent, /Draft/);
+  assert.deepEqual(menu.connectors().map((one) => one.id), ['c_1']);
+  assert.match(document.getElementById('sumConnectors').textContent, /1/);
+});
+
 test('the chip removes the connector from this chat', async () => {
   const worker = fakeWorker();
   worker.state.connectors = [connector({ id: 'c_1', name: 'Acme', enabled: true })];

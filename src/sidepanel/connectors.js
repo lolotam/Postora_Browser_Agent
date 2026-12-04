@@ -143,7 +143,7 @@ const CONFIRM_PORT_TIMEOUT_MS = 5000;
  * The panel hands it the document, the way it asks the worker and the way it
  * says things; the page decides nothing about the connectors themselves.
  */
-export function createConnectorsUi({ document: doc = globalThis.document, request, t = (key) => key, onOpenConnector = () => {}, onCloseConnector = () => {}, connectConfirmPort = null, getSessionId = () => '' } = {}) {
+export function createConnectorsUi({ document: doc = globalThis.document, request, t = (key) => key, onOpenConnector = () => {}, onCloseConnector = () => {}, connectConfirmPort = null, getSessionId = () => '', tabs = globalThis.chrome?.tabs } = {}) {
   const $ = (id) => doc.getElementById(id);
   const ask = typeof request === 'function' ? request : async () => { throw new Error('no worker'); };
 
@@ -273,6 +273,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   let catalogTab = 'connected';
   // Preset currently mid one-click connect, preventing duplicate clicks.
   let connectingPreset = '';
+  let prunedInitialOrphans = false;
+  let onboardingId = '';
+  let listLoadFailed = false;
   // Connector card id whose inline name/email editor is open inside Connected.
   let editingCardId = '';
   // Active detail screen sub-tab ('overview' or 'permissions').
@@ -393,15 +396,79 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   // --- the list of the connectors -------------------------------------------
 
+  const OAUTH_UNSUPPORTED_CODES = new Set(['no-metadata', 'client-id-needed', 'registration-failed', 'no-client-id', 'no-pkce', 'resource-mismatch', 'issuer-mismatch', 'no-window']);
+
+  /** Opens a service page in a new tab; only https URLs are opened and failures are ignored. */
+  function openExternalTab(url) {
+    if (!url || typeof tabs?.create !== 'function') return;
+    try {
+      const parsed = new URL(String(url));
+      if (parsed.protocol !== 'https:') return;
+      Promise.resolve(tabs.create({ url: parsed.href })).catch(() => {});
+    } catch {
+      // A page that cannot open changes nothing for the list.
+    }
+  }
+
+  /** A catalog OAuth record that never signed in: a failed attempt, not a connector. */
+  function isOrphanedOAuthPreset(connector) {
+    const preset = presetOf(connector);
+    return Boolean(preset && preset.authType === 'oauth')
+      && connector?.enabled !== true
+      && connector?.authType === 'oauth'
+      && !connector?.accountEmail
+      && connector?.auth?.signedIn !== true
+      && connector?.auth?.signedOut !== true
+      && connector?.pinned !== true
+      && connector?.approved !== true;
+  }
+
+  /** Removes a connector that a failed click left behind. */
+  async function removeFailedAttempt(id) {
+    if (!id) return;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const removed = await ask('connectors-remove', { id, revision: state.revision });
+        take(removed);
+        return;
+      } catch (err) {
+        if (err?.code !== 'conflict' || attempt === 1) return;
+        try {
+          const latest = await ask('connectors-list');
+          take(latest);
+        } catch {
+          return;
+        }
+      }
+    }
+  }
+
+  /** Removes orphaned unauthenticated OAuth catalog records left by older failed clicks once per session. */
+  async function pruneOrphanedPresetAttempts() {
+    if (prunedInitialOrphans || connectingPreset || signing || onboardingId) return;
+    prunedInitialOrphans = true;
+    const orphans = state.connectors.filter(
+      (one) => isOrphanedOAuthPreset(one) && one.id !== state.current && one.id !== onboardingId,
+    );
+    for (const orphan of orphans) {
+      await removeFailedAttempt(orphan.id);
+    }
+  }
+
   /** Reads the list of the worker and draws it. */
   async function refresh() {
     try {
       const answer = await ask('connectors-list');
       take(answer);
+      await pruneOrphanedPresetAttempts();
       renderList();
       renderDetail();
-      hide(el.error);
+      if (listLoadFailed) {
+        listLoadFailed = false;
+        hide(el.error);
+      }
     } catch (error) {
+      listLoadFailed = true;
       show(el.error, messageOf(error));
     }
   }
@@ -636,7 +703,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       el.unconnectedList.replaceChildren(...nodes);
     }
     if (el.empty) el.empty.hidden = connected.length > 0;
-    if (el.sum) el.sum.textContent = t('sum.connectors', { n: state.connectors.length });
+    if (el.sum) el.sum.textContent = t('sum.connectors', { n: connected.length });
     showCatalogTab(catalogTab);
   }
 
@@ -857,9 +924,13 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     connectingPreset = preset.id;
     renderList();
     let createdId = '';
+    const addedNew = !offExisting;
+    const previousAuthType = offExisting?.authType ?? '';
+    let signedIn = false;
     try {
       if (offExisting) {
         createdId = offExisting.id;
+        onboardingId = createdId;
         if (offExisting.authType !== 'oauth') {
           const updated = await ask('connectors-update', {
             id: createdId,
@@ -883,14 +954,33 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         createdId = added?.id
           || state.connectors.find((one) => one.name.toLowerCase() === name.toLowerCase())?.id
           || '';
+        onboardingId = createdId;
       }
       if (!createdId) throw new Error(t('connector.errFailed'));
-      await completeOAuthOnboarding(createdId);
+      await openConfirmPort();
+      try {
+        const signed = await ask('connectors-signin', { id: createdId, clientId: '' });
+        take(signed);
+        signedIn = true;
+      } finally {
+        closeConfirmPort();
+      }
+      await enableAndApproveDefaults(createdId);
       showCatalogTab('connected');
       renderList();
     } catch (error) {
+      if (!signedIn && addedNew && createdId) {
+        await removeFailedAttempt(createdId);
+      } else if (!signedIn && !addedNew && createdId && previousAuthType && previousAuthType !== 'oauth') {
+        await ask('connectors-update', {
+          id: createdId,
+          revision: state.revision,
+          patch: { authType: previousAuthType },
+        }).then(take).catch(() => {});
+      }
+      if (!signedIn && preset.docsUrl && OAUTH_UNSUPPORTED_CODES.has(error?.code)) openExternalTab(preset.docsUrl);
       await refresh();
-      if (createdId && canTakeFocus(createdId)) {
+      if (signedIn && createdId && canTakeFocus(createdId)) {
         await openConnector(createdId);
         // The page may have moved on while the connector was opened: the
         // failure belongs to the page only while the page still shows it.
@@ -900,9 +990,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         // The page of another connector, and a review the user is looking
         // at or is approving, are never taken over: the failure is said on
         // the list, and the connector that failed stays saved.
-        show(el.error, messageOf(error));
+        const errorMsg = addedNew && error?.code === 'client-id-needed' ? t('connector.errFailed') : messageOf(error);
+        show(el.error, errorMsg);
       }
     } finally {
+      if (onboardingId === createdId) onboardingId = '';
       connectingPreset = '';
       renderList();
     }
@@ -954,14 +1046,19 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   /** Completes OAuth sign-in, enables the connector, and approves tools with Claude defaults. */
   async function completeOAuthOnboarding(id) {
-    await openConfirmPort();
+    onboardingId = id;
     try {
-      const signed = await ask('connectors-signin', { id, clientId: '' });
-      take(signed);
+      await openConfirmPort();
+      try {
+        const signed = await ask('connectors-signin', { id, clientId: '' });
+        take(signed);
+      } finally {
+        closeConfirmPort();
+      }
+      await enableAndApproveDefaults(id);
     } finally {
-      closeConfirmPort();
+      if (onboardingId === id) onboardingId = '';
     }
-    await enableAndApproveDefaults(id);
   }
 
   /** The state of a connector, in one line. */
