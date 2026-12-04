@@ -283,6 +283,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   let pruningOrphans = false;
   let onboardingId = '';
   let dialogSigningIn = false;
+  // True only while the open form's own submit is awaiting the worker; it is
+  // released when that form closes, while dialogSigningIn (the panel-wide
+  // OAuth lock) lasts until onboarding finishes.
+  let dialogSubmitting = false;
   let listLoadFailed = false;
   // Connector card id whose inline name/email editor is open inside Connected.
   let editingCardId = '';
@@ -2201,8 +2205,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     // @store-strip-end
     const willSignInOAuth = Boolean(!editing && signInAfter && authType === 'oauth');
     // A submit already in flight owns the dialog: no second submit, of any kind.
-    if (dialogSigningIn) return;
+    if (dialogSubmitting) return;
     if (willSignInOAuth && isOAuthBusy()) return;
+    dialogSubmitting = true;
     if (willSignInOAuth) {
       dialogSigningIn = true;
       renderList();
@@ -2251,6 +2256,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       presetDraftMode = false;
       resetPresetDialogLocks();
       closeDialog(el.dialog);
+      dialogSubmitting = false;
       // Nothing the user typed stays in the page: not the key, and not an
       // address that may hold a secret.
       if (el.tokenInput) el.tokenInput.value = '';
@@ -2345,6 +2351,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     } catch (error) {
       show(el.dialogError, messageOf(error));
     } finally {
+      dialogSubmitting = false;
       if (willSignInOAuth) {
         dialogSigningIn = false;
         renderList();
@@ -3348,10 +3355,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   el.removeConfirm?.addEventListener('click', () => { removeConnector(); });
   el.dialog?.addEventListener('cancel', (event) => {
     // Escape does not dismiss a form whose submit is still in flight.
-    if (dialogSigningIn) event.preventDefault();
+    if (dialogSubmitting) event.preventDefault();
   });
   el.dialogCancel?.addEventListener('click', () => {
-    if (dialogSigningIn) return;
+    if (dialogSubmitting) return;
     activePreset = null;
     presetDraftMode = false;
     resetPresetDialogLocks();
