@@ -162,6 +162,7 @@ export class ConnectorRegistry {
             // A connector that did not answer is not trusted with the old
             // state: its tools are off until it answers.
             entry.loadSeq += 1;
+            entry.changeSeq = (entry.changeSeq ?? 0) + 1;
             entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
             entry.status = 'error';
             entry.error = 'The connector did not answer in time.';
@@ -283,6 +284,7 @@ export class ConnectorRegistry {
       // stands for the new one. It is cleared here, before anything else is
       // awaited, so a review of the old account can never be approved while
       // this load is still running.
+      entry.changeSeq = (entry.changeSeq ?? 0) + 1;
       entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.approved = false;
       entry.reviewId = '';
@@ -317,6 +319,7 @@ export class ConnectorRegistry {
       // A program of a local connector stops with the switch.
       if (item.kind === 'local') await this.stopLocal(item.id);
       // @store-strip-end
+      entry.changeSeq = (entry.changeSeq ?? 0) + 1;
       entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.list = [];
       entry.listFingerprint = '';
@@ -338,6 +341,7 @@ export class ConnectorRegistry {
       entry.signature = signature;
       // A new client has not listed anything: what the old one listed is not
       // the list of this one.
+      entry.changeSeq = (entry.changeSeq ?? 0) + 1;
       entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.listedAt = 0;
       entry.list = [];
@@ -355,6 +359,7 @@ export class ConnectorRegistry {
     // never starts a program: a connector whose program does not run offers
     // no tools at all, and the agent is told that it is not running.
     if (item.kind === 'local' && !this.localRuns.has(item.id)) {
+      entry.changeSeq = (entry.changeSeq ?? 0) + 1;
       entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.list = [];
       entry.listFingerprint = '';
@@ -371,12 +376,13 @@ export class ConnectorRegistry {
 
     const stale = force || !entry.listedAt || (this.now() - entry.listedAt > this.listMaxAgeMs);
     if (stale) {
+      const changeSeq = (entry.changeSeq = (entry.changeSeq ?? 0) + 1);
       try {
         const list = await entry.client.listTools();
-        if (seq !== entry.loadSeq) return entry;
+        if (seq !== entry.loadSeq || entry.changeSeq !== changeSeq) return entry;
         const nextList = Array.isArray(list) ? list : [];
         const nextFingerprint = await fingerprintTools(nextList);
-        if (seq !== entry.loadSeq) return entry;
+        if (seq !== entry.loadSeq || entry.changeSeq !== changeSeq) return entry;
         if (entry.listFingerprint !== nextFingerprint) entry.reviewId = '';
         entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
         entry.list = nextList;
@@ -385,7 +391,7 @@ export class ConnectorRegistry {
         entry.status = 'ready';
         entry.error = '';
       } catch (error) {
-        if (seq !== entry.loadSeq) return entry;
+        if (seq !== entry.loadSeq || entry.changeSeq !== changeSeq) return entry;
         entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
         entry.list = [];
         entry.listFingerprint = '';
@@ -542,11 +548,9 @@ export class ConnectorRegistry {
     const stale = () => (client !== null && entry.client !== client)
       || (authGeneration !== null && entry.authGeneration !== authGeneration);
     if (stale()) return;
-    // The newest update to arrive wins: reserving changeSeq before anything is
-    // awaited prevents an older hash that finishes first from cancelling a
-    // newer update whose hash is still running, without blocking loadEntry.
+    // The newest discovery or callback update wins without letting a cache-only
+    // refresh cancel a pending callback.
     const changeSeq = (entry.changeSeq = (entry.changeSeq ?? 0) + 1);
-    const seenLoadSeq = entry.loadSeq;
     if (reason === 'notification') {
       // The server says its list changed, and the client has only its old
       // copy: the tools of this connector are off until the list is fetched
@@ -562,7 +566,7 @@ export class ConnectorRegistry {
     }
     const nextList = Array.isArray(tools) ? tools : [];
     const fingerprint = await fingerprintTools(nextList);
-    if (stale() || entry.changeSeq !== changeSeq || entry.loadSeq !== seenLoadSeq) return;
+    if (stale() || entry.changeSeq !== changeSeq) return;
     if (fingerprint === entry.listFingerprint) return;
     const reviewSeq = (entry.reviewSeq = (entry.reviewSeq ?? 0) + 1);
     entry.list = nextList;
@@ -573,7 +577,7 @@ export class ConnectorRegistry {
     entry.status = 'review';
     this.buildEntryTools(entry);
     const nextReviewId = await this.issueReviewId(entry);
-    if (stale() || entry.changeSeq !== changeSeq || entry.loadSeq !== seenLoadSeq || entry.reviewSeq !== reviewSeq) {
+    if (stale() || entry.changeSeq !== changeSeq || entry.reviewSeq !== reviewSeq) {
       return;
     }
     entry.reviewId = nextReviewId;

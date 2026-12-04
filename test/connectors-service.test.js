@@ -1552,3 +1552,69 @@ test('two tools-changed updates whose fingerprints finish out of order keep the 
     await server.close();
   }
 });
+
+test('a cache-only refresh keeps a newer callback list, and a callback supersedes an older load', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const authGeneration = 1;
+    const authProvider = movingAccount(() => authGeneration);
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    const entry = registry.entries.get(item.id);
+    const client = entry.client;
+
+    const heldGamma = gate();
+    let gammaReached;
+    const onGammaHash = new Promise((resolve) => { gammaReached = resolve; });
+    const heldLoad = gate();
+    let loadHashReached;
+    const onLoadHash = new Promise((resolve) => { loadHashReached = resolve; });
+    let holdLoad = false;
+    const realDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    globalThis.crypto.subtle.digest = async (...args) => {
+      const payload = new TextDecoder().decode(args[1]);
+      if (payload.includes('"gamma"')) {
+        gammaReached();
+        await heldGamma.promise;
+      } else if (holdLoad && payload.includes('"inputSchema"')) {
+        holdLoad = false;
+        loadHashReached();
+        await heldLoad.promise;
+      }
+      return realDigest(...args);
+    };
+    try {
+      // Case 1: a cache-only refresh (!stale) runs while handleToolsChanged is
+      // hashing a discovered update — it must not discard the callback.
+      const gammaList = [{ name: 'gamma', description: 'Discovered in callback.', inputSchema: { type: 'object', properties: {} } }];
+      const callbackUpdate = registry.handleToolsChanged(entry, gammaList, 'changed', { client, authGeneration });
+      await onGammaHash;
+
+      await registry.refresh({});
+      heldGamma.open();
+      await callbackUpdate;
+      assert.equal(entry.list[0]?.name, 'gamma', 'the cache-only refresh did not cancel the callback');
+
+      // Case 2: a forced load is hashing an older list when a callback
+      // publishes a newer list — the older load result must be dropped.
+      const deltaList = [{ name: 'delta', description: 'Newer callback list.', inputSchema: { type: 'object', properties: {} } }];
+      holdLoad = true;
+      const slowLoad = registry.refresh({ force: true });
+      await onLoadHash;
+
+      await registry.handleToolsChanged(entry, deltaList, 'changed', { client, authGeneration });
+      const deltaReviewId = entry.reviewId;
+      assert.equal(entry.list[0]?.name, 'delta');
+
+      heldLoad.open();
+      await slowLoad;
+      assert.equal(entry.list[0]?.name, 'delta', 'the older forced load did not overwrite the newer callback list');
+      assert.equal(entry.reviewId, deltaReviewId, 'and its review id stays');
+    } finally {
+      globalThis.crypto.subtle.digest = realDigest;
+    }
+  } finally {
+    await server.close();
+  }
+});
