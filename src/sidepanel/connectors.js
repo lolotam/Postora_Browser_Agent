@@ -81,7 +81,7 @@
 //   connector.import.*           the words of the problems of an import
 
 import { addressNeedsConfirmation } from '../connectors/http-transport.js';
-import { REMOTE_PRESETS, findRemotePreset, findRemotePresetByUrl, freePresetName } from '../connectors/remote-presets.js';
+import { REMOTE_PRESETS, canonicalPresetUrl, findRemotePreset, findRemotePresetByUrl, freePresetName } from '../connectors/remote-presets.js';
 import { MAX_IMPORT_BYTES } from '../connectors/import.js';
 import { CONFIRM_ANSWER, CONFIRM_QUESTION, CONFIRM_READY } from '../background/connector-confirm.js';
 // @store-strip-start
@@ -285,9 +285,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   // Collapse state of tool permission groups in #page-connector.
   let readGroupCollapsed = false;
   let writeGroupCollapsed = false;
-  // Active preset when adding via Bearer setup card.
+  // Active preset when adding via Bearer setup card or Client ID retry dialog.
   let activePreset = null;
   let presetDraftMode = false;
+  let removeTargetId = '';
   // The port the worker asks its questions on. It is opened for a sign-in and
   // closed when the sign-in is over.
   let confirmPort = null;
@@ -413,9 +414,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
   }
 
-  /** A catalog OAuth onboarding draft that never signed in: a failed attempt, not a connector. */
-  function isOrphanedOAuthPreset(connector) {
+  /** A marked catalog OAuth onboarding draft without an active lease: eligible for cleanup. */
+  function isOrphanedOAuthPreset(connector, { allowLeased = false } = {}) {
     return connector?.onboardingDraft === true
+      && (allowLeased || connector?.onboardingActive !== true)
       && connector?.enabled !== true
       && connector?.authType === 'oauth'
       && !connector?.accountEmail
@@ -425,15 +427,21 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       && connector?.approved !== true;
   }
 
-  /** Removes an onboarding draft after verifying its eligibility against the latest list. */
-  async function removeFailedAttempt(id, { allowOnboarding = false } = {}) {
+  /** Removes a marked onboarding draft after verifying its eligibility against the latest list. */
+  async function removeFailedAttempt(id, { allowOnboarding = false, onboardingToken = '' } = {}) {
     if (!id) return;
+    const allowLeased = Boolean(onboardingToken);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (id === state.current || (!allowOnboarding && id === onboardingId)) return;
       const target = state.connectors.find((one) => one.id === id);
-      if (!isOrphanedOAuthPreset(target)) return;
+      if (!isOrphanedOAuthPreset(target, { allowLeased })) return;
       try {
-        const removed = await ask('connectors-remove', { id, revision: state.revision, onlyOnboardingDraft: true });
+        const removed = await ask('connectors-remove', {
+          id,
+          revision: state.revision,
+          onlyOnboardingDraft: true,
+          ...(onboardingToken ? { onboardingToken } : {}),
+        });
         take(removed);
         return;
       } catch (err) {
@@ -452,7 +460,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
   }
 
-  /** Removes orphaned unauthenticated OAuth onboarding drafts left by older failed clicks once per session. */
+  /** Removes unleased onboardingDraft records once per session while preserving unmarked records. */
   async function pruneOrphanedPresetAttempts() {
     if (prunedInitialOrphans || connectingPreset || signing || onboardingId) return;
     prunedInitialOrphans = true;
@@ -694,6 +702,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     return presetOf(connector)?.id === preset.id;
   }
 
+  function matchesCurrentPresetEndpoint(connector, preset) {
+    return matchesPreset(connector, preset)
+      && canonicalPresetUrl(connector?.address) === canonicalPresetUrl(preset?.url);
+  }
+
   /** Draws the Business Manager Connected and Unconnected 3-column grids. */
   function renderList() {
     const connected = state.connectors.filter(isConnectedConnector);
@@ -812,7 +825,25 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       editingCardId = editingCardId === connector.id ? '' : connector.id;
       renderList();
     });
-    top.append(dot, editBtn);
+    const topActions = doc.createElement('span');
+    topActions.className = 'connector-card-top-actions';
+    topActions.append(editBtn);
+    if (!connector.enabled) {
+      const removeBtn = doc.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'ghost icon connector-card-remove';
+      removeBtn.textContent = '×';
+      removeBtn.dataset.connector = connector.id;
+      removeBtn.dataset.action = 'remove';
+      removeBtn.setAttribute('aria-label', t('connector.remove'));
+      removeBtn.setAttribute('title', t('connector.remove'));
+      removeBtn.addEventListener('click', (event) => {
+        event?.stopPropagation?.();
+        openRemove(connector.id, removeBtn);
+      });
+      topActions.append(removeBtn);
+    }
+    top.append(dot, topActions);
 
     const open = doc.createElement('button');
     open.type = 'button';
@@ -853,7 +884,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   function remotePresetCard(preset, connected, unconnected) {
     const activeCount = connected.filter((one) => isReadyConnected(one) && matchesPreset(one, preset)).length;
     const offExisting = preset.authType === 'oauth'
-      ? (unconnected.find((one) => matchesPreset(one, preset) && one.authType === 'oauth') ?? null)
+      ? (unconnected.find((one) => matchesCurrentPresetEndpoint(one, preset) && one.authType === 'oauth') ?? null)
       : (unconnected.find((one) => matchesPreset(one, preset)) ?? null);
 
     const card = doc.createElement('div');
@@ -935,7 +966,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     connectingPreset = preset.id;
     renderList();
     let createdId = '';
-    const existingOAuth = offExisting && offExisting.authType === 'oauth' ? offExisting : null;
+    let onboardingToken = '';
+    const existingOAuth = offExisting && offExisting.authType === 'oauth' && matchesCurrentPresetEndpoint(offExisting, preset)
+      ? offExisting
+      : null;
     const addedNew = !existingOAuth;
     let signedIn = false;
     try {
@@ -958,6 +992,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         createdId = added?.id
           || state.connectors.find((one) => one.name.toLowerCase() === name.toLowerCase())?.id
           || '';
+        onboardingToken = typeof added?.onboardingToken === 'string' ? added.onboardingToken : '';
         onboardingId = createdId;
       }
       if (!createdId) throw new Error(t('connector.errFailed'));
@@ -974,7 +1009,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       renderList();
     } catch (error) {
       if (!signedIn && addedNew && createdId) {
-        await removeFailedAttempt(createdId, { allowOnboarding: true });
+        await removeFailedAttempt(createdId, { allowOnboarding: true, onboardingToken });
       }
       if (!signedIn && preset.docsUrl && OAUTH_UNSUPPORTED_CODES.has(error?.code)) openExternalTab(preset.docsUrl);
       await refresh();
@@ -990,7 +1025,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
           el.clientIdInput?.focus?.();
           if (state.current === createdId && canTakeFocus(createdId)) show(el.detailError, messageOf(error));
           else show(el.error, messageOf(error));
-        } else if (addedNew && canTakeFocus('')) {
+        } else if (addedNew && canOpenSetupDialog()) {
           openPresetSetup(preset, { draftMode: true });
           show(el.dialogError, messageOf(error));
           el.dialogClientIdInput?.focus?.();
@@ -1018,6 +1053,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    */
   function canTakeFocus(id) {
     return !approvingReview && !reviewing && (!state.current || state.current === id);
+  }
+
+  /** Whether an async OAuth failure may open the setup dialog without overwriting another form. */
+  function canOpenSetupDialog() {
+    return canTakeFocus('') && el.dialog?.open !== true;
   }
 
   /**
@@ -1055,7 +1095,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   }
 
   /** Completes OAuth sign-in, enables the connector, and approves tools with Claude defaults. */
-  async function completeOAuthOnboarding(id, clientId = '') {
+  async function completeOAuthOnboarding(id, clientId = '', { onSignedIn = null } = {}) {
     onboardingId = id;
     try {
       await openConfirmPort();
@@ -1065,6 +1105,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       } finally {
         closeConfirmPort();
       }
+      if (typeof onSignedIn === 'function') await onSignedIn();
       await enableAndApproveDefaults(id);
     } finally {
       if (onboardingId === id) onboardingId = '';
@@ -1984,12 +2025,19 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
 
   // --- the dialog that adds and changes a connector --------------------------
 
+  function resetPresetDialogLocks() {
+    if (el.addressInput) el.addressInput.readOnly = false;
+    if (el.authType) el.authType.disabled = false;
+    if (el.secretAddress) el.secretAddress.disabled = false;
+  }
+
   /** Opens the dialog that adds a connector. */
   function openAdd(opener = el.add) {
     state.current = '';
     state.opener = opener ?? el.add;
     activePreset = null;
     presetDraftMode = false;
+    resetPresetDialogLocks();
     dialogInitialEmail = '';
     if (el.dialogTitle) el.dialogTitle.textContent = t('connector.addTitle');
     if (el.nameInput) el.nameInput.value = '';
@@ -2028,6 +2076,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (el.nameInput) el.nameInput.value = freePresetName(preset.name, state.connectors.map((one) => one.name));
     if (el.addressInput) el.addressInput.value = preset.url;
     if (el.authType) el.authType.value = preset.authType || 'bearer';
+    if (presetDraftMode) {
+      if (el.addressInput) el.addressInput.readOnly = true;
+      if (el.authType) el.authType.disabled = true;
+      if (el.secretAddress) el.secretAddress.disabled = true;
+    }
     if (el.getKeyLink && preset.docsUrl) {
       el.getKeyLink.href = preset.docsUrl;
       el.getKeyLink.hidden = false;
@@ -2043,6 +2096,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (!connector) return;
     activePreset = null;
     presetDraftMode = false;
+    resetPresetDialogLocks();
     state.opener = el.edit;
     if (el.dialogTitle) el.dialogTitle.textContent = t('connector.editTitle');
     if (el.nameInput) el.nameInput.value = connector.name;
@@ -2096,6 +2150,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const headerName = (el.headerName?.value ?? '').trim();
     const headerValue = (el.headerValue?.value ?? '').trim();
     const dialogClientId = (el.dialogClientIdInput?.value ?? '').trim();
+    const secretAddressChecked = el.secretAddress?.checked === true;
+    const confirmChecked = el.confirm?.checked === true;
     const presetSetup = activePreset;
     const stageDraft = Boolean(!editing && signInAfter && authType === 'oauth' && presetDraftMode);
     hide(el.dialogError);
@@ -2108,6 +2164,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
     // @store-strip-end
     let createdId = '';
+    let onboardingToken = '';
     try {
       if (editing) {
         const patch = {};
@@ -2121,10 +2178,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         const known = state.connectors.find((one) => one.id === state.current);
         if (address && address !== (known?.address ?? '')) {
           patch.address = address;
-          patch.secretAddress = el.secretAddress?.checked === true;
+          patch.secretAddress = secretAddressChecked;
           // An address that is not protected is used only when the user said
           // so, here as when the connector is added.
-          patch.confirmed = el.confirm?.checked === true;
+          patch.confirmed = confirmChecked;
         }
         if (authType) patch.authType = authType;
         if (token) patch.token = token;
@@ -2132,21 +2189,23 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
         const answer = await ask('connectors-update', { id: state.current, revision: state.revision, patch });
         take(answer);
       } else {
-        const connector = { name, address, authType, secretAddress: el.secretAddress?.checked === true };
-        if (accountEmail) connector.accountEmail = accountEmail;
+        const connector = { name, address, authType, secretAddress: secretAddressChecked };
+        if (accountEmail && !stageDraft) connector.accountEmail = accountEmail;
         if (token) connector.token = token;
         if (headerName && headerValue) connector.headers = { [headerName]: headerValue };
         // An address that is not protected is used only when the user said so.
-        connector.confirmed = el.confirm?.checked === true;
+        connector.confirmed = confirmChecked;
         if (stageDraft) connector.onboardingDraft = true;
         const answer = await ask('connectors-add', { connector });
         take(answer);
         createdId = answer?.id
           || state.connectors.find((one) => one.name.toLowerCase() === name.toLowerCase())?.id
           || '';
+        onboardingToken = typeof answer?.onboardingToken === 'string' ? answer.onboardingToken : '';
       }
       activePreset = null;
       presetDraftMode = false;
+      resetPresetDialogLocks();
       closeDialog(el.dialog);
       // Nothing the user typed stays in the page: not the key, and not an
       // address that may hold a secret.
@@ -2159,18 +2218,35 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       if (el.confirm) el.confirm.checked = false;
       if (el.secretAddress) el.secretAddress.checked = false;
       if (!editing && createdId && signInAfter && authType === 'oauth') {
+        let signedIn = false;
         try {
-          await completeOAuthOnboarding(createdId, dialogClientId);
+          await completeOAuthOnboarding(createdId, dialogClientId, {
+            onSignedIn: async () => {
+              signedIn = true;
+              if (stageDraft && accountEmail) {
+                const patched = await ask('connectors-update', {
+                  id: createdId,
+                  revision: state.revision,
+                  patch: { accountEmail },
+                });
+                take(patched);
+              }
+            },
+          });
           showCatalogTab('connected');
         } catch (error) {
-          if (stageDraft) {
-            await removeFailedAttempt(createdId, { allowOnboarding: true });
+          if (stageDraft && !signedIn) {
+            await removeFailedAttempt(createdId, { allowOnboarding: true, onboardingToken });
             if (presetSetup?.docsUrl && OAUTH_UNSUPPORTED_CODES.has(error?.code)) openExternalTab(presetSetup.docsUrl);
             await refresh();
-            if (canTakeFocus('') && presetSetup) {
+            if (canOpenSetupDialog() && presetSetup) {
               openPresetSetup(presetSetup, { draftMode: true });
               if (el.nameInput) el.nameInput.value = name;
+              if (el.addressInput) el.addressInput.value = address;
               if (el.emailInput) el.emailInput.value = accountEmail;
+              if (el.secretAddress) el.secretAddress.checked = secretAddressChecked;
+              showConfirmation();
+              if (el.confirm) el.confirm.checked = confirmChecked;
               if (el.dialogClientIdInput) el.dialogClientIdInput.value = dialogClientId;
               show(el.dialogError, messageOf(error));
               el.dialogClientIdInput?.focus?.();
@@ -2851,34 +2927,46 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   // --- the removal ----------------------------------------------------------
 
   /** Asks before a connector is removed. */
-  function openRemove() {
-    const connector = state.connectors.find((one) => one.id === state.current);
+  function openRemove(targetId = state.current, opener = el.remove) {
+    const id = typeof targetId === 'string' && targetId ? targetId : state.current;
+    const connector = state.connectors.find((one) => one.id === id);
     if (!connector) return;
-    state.opener = el.remove;
+    removeTargetId = connector.id;
+    state.opener = opener ?? el.remove;
     if (el.removeText) el.removeText.textContent = t('connector.removeText', { name: connector.name });
     openDialog(el.removeDialog, el.removeConfirm);
   }
 
-  /** Removes the connector the page is on. */
+  /** Removes the chosen connector (detail page or Unconnected card). */
   async function removeConnector() {
-    const id = state.current;
+    const id = removeTargetId || state.current;
     if (!id) return;
     try {
       const answer = await ask('connectors-remove', { id, revision: state.revision });
       take(answer);
+      removeTargetId = '';
       closeDialog(el.removeDialog);
       disconnectFailedIds.delete(id);
       dirtyByConnector.delete(id);
       queuedSaveIds.delete(id);
       reviewByConnector.delete(id);
-      state.current = '';
-      state.review = null;
-      state.choices = {};
-      renderList();
-      onCloseConnector();
+      if (state.current === id) {
+        state.current = '';
+        state.review = null;
+        state.choices = {};
+        renderList();
+        onCloseConnector();
+      } else {
+        renderList();
+      }
     } catch (error) {
       await refresh();
-      show(el.detailError, messageOf(error));
+      if (state.current === id) show(el.detailError, messageOf(error));
+      else {
+        removeTargetId = '';
+        closeDialog(el.removeDialog);
+        show(el.error, messageOf(error));
+      }
     }
   }
 
@@ -3201,17 +3289,23 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     bulkSetGroupPermission('write', el.bulkWrite.value);
   });
   el.remove?.addEventListener('click', () => { openRemove(); });
-  el.removeCancel?.addEventListener('click', () => { closeDialog(el.removeDialog); });
+  el.removeCancel?.addEventListener('click', () => {
+    removeTargetId = '';
+    closeDialog(el.removeDialog);
+  });
+  el.removeDialog?.addEventListener('close', () => { removeTargetId = ''; });
   el.removeConfirm?.addEventListener('click', () => { removeConnector(); });
   el.dialogCancel?.addEventListener('click', () => {
     activePreset = null;
     presetDraftMode = false;
+    resetPresetDialogLocks();
     if (el.dialogClientIdInput) el.dialogClientIdInput.value = '';
     closeDialog(el.dialog);
   });
   el.dialog?.addEventListener('close', () => {
     activePreset = null;
     presetDraftMode = false;
+    resetPresetDialogLocks();
     if (el.dialogClientIdInput) el.dialogClientIdInput.value = '';
   });
   el.dialogSignIn?.addEventListener('click', () => { void saveDialog(true); });

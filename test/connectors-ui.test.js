@@ -217,6 +217,7 @@ function connector(over = {}) {
     address: 'https://acme.test/mcp',
     addressSecret: false,
     onboardingDraft: false,
+    onboardingActive: false,
     authType: 'none',
     hasKey: false,
     hasHeaders: false,
@@ -302,20 +303,27 @@ function fakeWorker() {
     if (type === 'connectors-list') return { revision: state.revision, connectors: state.connectors };
     if (type === 'connectors-add') {
       const isLocal = payload.connector?.kind === 'local';
+      const onboardingDraft = payload.connector?.onboardingDraft === true;
       const added = connector({
         id: 'c_2',
         name: payload.connector?.name,
         kind: isLocal ? 'local' : 'remote',
         address: isLocal ? '' : payload.connector?.address,
         accountEmail: payload.connector?.accountEmail ?? '',
-        onboardingDraft: payload.connector?.onboardingDraft === true,
+        onboardingDraft,
+        onboardingActive: onboardingDraft,
         authType: payload.connector?.authType ?? 'none',
         hasKey: Boolean(payload.connector?.token),
         local: isLocal ? { ...payload.connector.local, hasEnv: Object.keys(payload.connector.local?.env ?? {}).length > 0 } : null,
       });
       state.connectors = [...state.connectors, added];
       state.revision += 1;
-      return { revision: state.revision, connectors: state.connectors, id: added.id };
+      return {
+        revision: state.revision,
+        connectors: state.connectors,
+        id: added.id,
+        ...(onboardingDraft ? { onboardingToken: `tok_${added.id}` } : {}),
+      };
     }
     if (type === 'connectors-update') {
       state.connectors = state.connectors.map((one) => (one.id === payload.id
@@ -328,7 +336,7 @@ function fakeWorker() {
           ...(payload.patch?.accountEmail !== undefined ? { accountEmail: payload.patch.accountEmail } : {}),
           ...(payload.patch?.authType ? { authType: payload.patch.authType } : {}),
           ...(payload.patch?.local ? { local: { ...payload.patch.local, hasEnv: Object.keys(payload.patch.local.env ?? {}).length > 0 } } : {}),
-          ...(payload.patch?.enabled === true || payload.patch?.name || payload.patch?.accountEmail !== undefined || payload.patch?.authType ? { onboardingDraft: false } : {}),
+          ...(payload.patch?.enabled === true || payload.patch?.name || payload.patch?.accountEmail !== undefined || payload.patch?.authType ? { onboardingDraft: false, onboardingActive: false } : {}),
         }
         : one));
       state.revision += 1;
@@ -341,6 +349,9 @@ function fakeWorker() {
         }
         const target = state.connectors.find((one) => one.id === payload.id);
         if (!target) throw Object.assign(new Error('This connector is gone.'), { code: 'not-found' });
+        if (target.onboardingActive === true && payload.onboardingToken !== `tok_${target.id}`) {
+          throw Object.assign(new Error('Another panel is setting up this connector.'), { code: 'not-draft' });
+        }
         if (target.onboardingDraft !== true || target.enabled === true || target.pinned || target.approved || target.accountEmail || target.auth?.signedIn || target.auth?.signedOut) {
           throw Object.assign(new Error('This connector is no longer an onboarding draft.'), { code: 'not-draft' });
         }
@@ -379,9 +390,9 @@ function fakeWorker() {
       if (typeof state.onSignIn === 'function') state.onSignIn(payload);
       const found = state.connectors.find((one) => one.id === payload.id);
       const auth = authState({ method: 'oauth', signedIn: true, issuerHost: 'auth.acme.test', clientId: payload.clientId ?? '' });
-      state.connectors = state.connectors.map((one) => (one.id === payload.id ? { ...one, onboardingDraft: false, auth } : one));
+      state.connectors = state.connectors.map((one) => (one.id === payload.id ? { ...one, onboardingDraft: false, onboardingActive: false, auth } : one));
       state.revision += 1;
-      return { revision: state.revision, connectors: state.connectors, connector: { ...found, onboardingDraft: false, auth } };
+      return { revision: state.revision, connectors: state.connectors, connector: { ...found, onboardingDraft: false, onboardingActive: false, auth } };
     }
     if (type === 'connectors-signout') {
       const found = state.connectors.find((one) => one.id === payload.id);
@@ -2547,7 +2558,65 @@ test('client-id-needed opens setup dialog with Client ID input and retries onboa
   assert.equal(worker.state.connectors[0].onboardingDraft, false);
 });
 
-test('refresh prunes onboardingDraft records once, protects manual/restored records without email, and rechecks after conflicts', async () => {
+test('Client ID retry keeps accountEmail out of failed drafts, saves it after sign-in, and preserves signed-in connectors if test fails', async () => {
+  const worker = fakeWorker();
+  const inner = worker.request;
+  let failSignIn = true;
+  let failTest = false;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-signin' && failSignIn) {
+      worker.calls.push({ type, payload });
+      throw Object.assign(new Error('Need client id.'), { code: 'client-id-needed' });
+    }
+    if (type === 'connectors-test' && failTest) {
+      worker.calls.push({ type, payload });
+      throw new Error('Server test failed.');
+    }
+    return inner(type, payload);
+  };
+  const port = fakePort();
+  const { document, ui, opened } = makePage({ ...worker, request }, { connectConfirmPort: () => port });
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  // Retry with an email entered while sign-in still fails: email is omitted from staged add so cleanup removes the draft.
+  document.getElementById('connectorEmailInput').value = 'owner@acme.test';
+  document.getElementById('connectorDialogClientIdInput').value = 'client-abc';
+  document.getElementById('connectorDialogSignIn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  const stagedAdds = worker.calls.filter((one) => one.type === 'connectors-add');
+  assert.equal(stagedAdds.at(-1)?.payload?.connector?.accountEmail, undefined, 'accountEmail is not saved on failed draft');
+  assert.equal(worker.state.connectors.length, 0, 'failed retry with email still cleans up staged draft');
+  assert.equal(document.getElementById('connectorDialog').open, true);
+  assert.equal(document.getElementById('connectorEmailInput').value, 'owner@acme.test', 'typed email stays in reopened form');
+  assert.equal(document.getElementById('connectorDialogClientIdInput').value, 'client-abc');
+  assert.equal(document.getElementById('connectorAddressInput').readOnly, true, 'preset retry destination stays locked');
+  assert.equal(document.getElementById('connectorAuthType').disabled, true);
+
+  // Now sign-in succeeds, email is saved, and post-sign-in test failure keeps connector and opens its detail screen.
+  failSignIn = false;
+  failTest = true;
+  document.getElementById('connectorDialogSignIn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 8; i += 1) await tick();
+
+  assert.equal(worker.state.connectors.length, 1, 'signed-in connector is preserved on test failure');
+  assert.equal(worker.state.connectors[0].accountEmail, 'owner@acme.test');
+  assert.deepEqual(opened, [{ id: 'c_2', opener: null }], 'navigates to signed-in connector detail page on post-sign-in failure');
+  assert.equal(document.getElementById('connectorDialog').open, false, 'does not reopen add form after sign-in');
+  assert.match(document.getElementById('connectorError').textContent, /Server test failed/);
+});
+
+test('refresh prunes unleased onboardingDraft records once, protects active/manual/restored records, and rechecks after conflicts', async () => {
   const worker = fakeWorker();
   worker.state.connectors = [
     connector({
@@ -2555,6 +2624,19 @@ test('refresh prunes onboardingDraft records once, protects manual/restored reco
       name: 'Postora',
       address: 'https://api.postora.cloud/functions/v1/mcp',
       onboardingDraft: true,
+      onboardingActive: false,
+      authType: 'oauth',
+      enabled: false,
+      pinned: false,
+      approved: false,
+      auth: authState({ method: 'oauth', signedIn: false, signedOut: false }),
+    }),
+    connector({
+      id: 'c_active_other_panel',
+      name: 'Linear',
+      address: 'https://mcp.linear.app/mcp',
+      onboardingDraft: true,
+      onboardingActive: true,
       authType: 'oauth',
       enabled: false,
       pinned: false,
@@ -2566,6 +2648,7 @@ test('refresh prunes onboardingDraft records once, protects manual/restored reco
       name: 'Notion Draft',
       address: 'https://mcp.notion.com/mcp',
       onboardingDraft: true,
+      onboardingActive: false,
       authType: 'oauth',
       enabled: false,
       pinned: false,
@@ -2614,10 +2697,11 @@ test('refresh prunes onboardingDraft records once, protects manual/restored reco
   await ui.refresh();
 
   assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove' && one.payload.id === 'c_orphan').length, 1);
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-remove' && one.payload.id === 'c_active_other_panel'), false, 'leased draft from another panel is never pruned');
   assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove' && one.payload.id === 'c_promoted').length, 1, 'conflict retry rechecks eligibility and skips promoted record');
-  assert.deepEqual(worker.state.connectors.map((one) => one.id), ['c_promoted', 'c_manual_no_email', 'c_restored']);
+  assert.deepEqual(worker.state.connectors.map((one) => one.id), ['c_active_other_panel', 'c_promoted', 'c_manual_no_email', 'c_restored']);
   assert.match(document.getElementById('sumConnectors').textContent, /1/);
-  assert.equal(document.getElementById('connectorsUnconnectedCount').textContent, String(REMOTE_PRESETS.length + 2));
+  assert.equal(document.getElementById('connectorsUnconnectedCount').textContent, String(REMOTE_PRESETS.length + 3));
 });
 
 test('clicking an OAuth preset card does not mutate a disabled non-OAuth connector for the same URL on failure', async () => {
@@ -2658,6 +2742,89 @@ test('clicking an OAuth preset card does not mutate a disabled non-OAuth connect
   assert.equal(worker.state.connectors[0].authType, 'bearer');
   assert.equal(worker.state.connectors[0].approved, true);
   assert.equal(worker.state.connectors[0].pinned, true);
+});
+
+test('Monday.com catalog card stages current /mcp endpoint even when a disabled /sse OAuth record exists', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_sse',
+      name: 'Monday Legacy',
+      address: 'https://mcp.monday.com/sse',
+      authType: 'oauth',
+      enabled: false,
+    }),
+  ];
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  await ui.refresh();
+
+  const mondayCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'monday');
+  mondayCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  const addCall = worker.calls.find((one) => one.type === 'connectors-add');
+  assert.equal(addCall?.payload?.connector?.address, 'https://mcp.monday.com/mcp', 'stages /mcp rather than reusing /sse');
+  assert.equal(worker.state.connectors.find((one) => one.id === 'c_sse')?.address, 'https://mcp.monday.com/sse');
+  assert.equal(worker.state.connectors.find((one) => one.id === 'c_2')?.enabled, true);
+});
+
+test('async client-id-needed failure does not overwrite an open custom add dialog', async () => {
+  const worker = fakeWorker();
+  const inner = worker.request;
+  let rejectSignIn;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-signin') {
+      worker.calls.push({ type, payload });
+      return new Promise((_resolve, reject) => { rejectSignIn = reject; });
+    }
+    return inner(type, payload);
+  };
+  const port = fakePort();
+  const { document, ui } = makePage({ ...worker, request }, { connectConfirmPort: () => port });
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+
+  // While sign-in is waiting, the user opens the custom Add dialog and enters custom text.
+  document.getElementById('connectorsAdd').dispatch('click');
+  document.getElementById('connectorNameInput').value = 'My Custom Server';
+  document.getElementById('connectorAddressInput').value = 'https://custom.example/mcp';
+
+  rejectSignIn(Object.assign(new Error('Need client id.'), { code: 'client-id-needed' }));
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  assert.equal(document.getElementById('connectorNameInput').value, 'My Custom Server', 'custom form input is preserved');
+  assert.equal(document.getElementById('connectorAddressInput').value, 'https://custom.example/mcp');
+  assert.equal(document.getElementById('connectorsError').hidden, false, 'error is reported on list instead of overwriting form');
+});
+
+test('Unconnected card remove button confirms and deletes pre-existing unconnected connectors on the catalog', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_old', name: 'Old Draft', authType: 'oauth', enabled: false }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  const oldRow = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.connector === 'c_old');
+  const removeBtn = oldRow.all().find((node) => node.dataset.action === 'remove');
+  assert.ok(removeBtn, 'unconnected row exposes an explicit remove button');
+  removeBtn.dispatch('click');
+  assert.equal(document.getElementById('connectorRemoveDialog').open, true, 'confirmation dialog opens');
+
+  document.getElementById('connectorRemoveConfirm').dispatch('click');
+  for (let i = 0; i < 4; i += 1) await tick();
+
+  assert.equal(worker.state.connectors.length, 0);
+  assert.equal(document.getElementById('connectorRemoveDialog').open, false);
+  assert.equal(ui.state.current, '', 'stays on catalog when deleting from card');
 });
 
 test('Monday.com preset uses /mcp while legacy /sse URLs still resolve to Monday.com', () => {

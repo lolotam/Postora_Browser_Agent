@@ -1620,18 +1620,21 @@ test('a cache-only refresh keeps a newer callback list, and a callback supersede
 });
 
 test('onlyOnboardingDraft guard protects non-draft connectors and clears onboardingDraft on sign-in or update', async () => {
-  const account = { signedIn: false, signedOut: false };
+  const account = { signedIn: false, signedOut: false, failState: false };
   const authProvider = {
-    state: async () => ({
-      method: 'oauth',
-      signedIn: account.signedIn,
-      needsSignIn: !account.signedIn,
-      signedOut: account.signedOut,
-      issuer: 'https://auth.acme.test',
-      clientId: 'client-1',
-      expiresAt: 0,
-      email: 'token@acme.test',
-    }),
+    state: async () => {
+      if (account.failState) throw new Error('storage read failed');
+      return {
+        method: 'oauth',
+        signedIn: account.signedIn,
+        needsSignIn: !account.signedIn,
+        signedOut: account.signedOut,
+        issuer: 'https://auth.acme.test',
+        clientId: 'client-1',
+        expiresAt: 0,
+        email: 'token@acme.test',
+      };
+    },
     secretsFor: async () => [],
     signIn: async (_item, { beforeCommit } = {}) => {
       account.signedIn = true;
@@ -1658,7 +1661,8 @@ test('onlyOnboardingDraft guard protects non-draft connectors and clears onboard
     (err) => err?.code === 'not-draft',
   );
 
-  // Staged onboarding draft can be deleted under onlyOnboardingDraft, unless signed in or updated first.
+  // Staged onboarding draft holds an active worker lease: foreign cleanup without onboardingToken is blocked,
+  // unreadable auth state is also blocked, and owner cleanup with matching onboardingToken succeeds.
   const stagedA = await service.add({
     name: 'Draft A',
     address: 'https://api.postora.cloud/functions/v1/mcp',
@@ -1667,7 +1671,19 @@ test('onlyOnboardingDraft guard protects non-draft connectors and clears onboard
   });
   const draftA = stagedA.connectors.find((one) => one.name === 'Draft A');
   assert.equal(draftA.onboardingDraft, true);
-  await service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true });
+  assert.equal(draftA.onboardingActive, true);
+  assert.ok(stagedA.onboardingToken);
+  await assert.rejects(
+    () => service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true }),
+    (err) => err?.code === 'not-draft',
+  );
+  account.failState = true;
+  await assert.rejects(
+    () => service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true, onboardingToken: stagedA.onboardingToken }),
+    (err) => err?.code === 'not-draft',
+  );
+  account.failState = false;
+  await service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true, onboardingToken: stagedA.onboardingToken });
   assert.equal((await service.list()).connectors.some((one) => one.id === draftA.id), false);
 
   const stagedB = await service.add({
@@ -1681,12 +1697,13 @@ test('onlyOnboardingDraft guard protects non-draft connectors and clears onboard
   const afterSignIn = await service.list();
   const signedItem = afterSignIn.connectors.find((one) => one.id === draftB.id);
   assert.equal(signedItem.onboardingDraft, false, 'signIn promotes connector out of onboardingDraft');
+  assert.equal(signedItem.onboardingActive, false);
   await assert.rejects(
-    () => service.remove(draftB.id, afterSignIn.revision, { onlyOnboardingDraft: true }),
+    () => service.remove(draftB.id, afterSignIn.revision, { onlyOnboardingDraft: true, onboardingToken: stagedB.onboardingToken }),
     (err) => err?.code === 'not-draft',
   );
 
-  // Explicit update (e.g. rename) also promotes out of onboardingDraft.
+  // Explicit update (e.g. rename) also promotes out of onboardingDraft and releases the lease.
   account.signedIn = false;
   const stagedC = await service.add({
     name: 'Draft C',
@@ -1696,5 +1713,7 @@ test('onlyOnboardingDraft guard protects non-draft connectors and clears onboard
   });
   const draftC = stagedC.connectors.find((one) => one.name === 'Draft C');
   const renamed = await service.update(draftC.id, { revision: stagedC.revision, name: 'Saved C' });
-  assert.equal(renamed.connectors.find((one) => one.id === draftC.id).onboardingDraft, false);
+  const renamedItem = renamed.connectors.find((one) => one.id === draftC.id);
+  assert.equal(renamedItem.onboardingDraft, false);
+  assert.equal(renamedItem.onboardingActive, false);
 });

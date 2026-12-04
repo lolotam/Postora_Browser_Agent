@@ -43,6 +43,20 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
   // The sign-in of the connectors: the worker owns the tokens, and the panel
   // never holds one.
   const auth = authProvider ?? sharedAuthProvider();
+  const ONBOARDING_LEASE_MS = 10 * 60_000;
+  const onboardingLeases = new Map();
+  const inFlightSignIns = new Set();
+
+  function hasActiveOnboardingLease(id) {
+    if (inFlightSignIns.has(id)) return true;
+    const lease = onboardingLeases.get(id);
+    if (!lease) return false;
+    if (lease.expiresAt <= Date.now()) {
+      onboardingLeases.delete(id);
+      return false;
+    }
+    return true;
+  }
 
   /**
    * The list of the connectors, as the page shows it.
@@ -111,6 +125,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       // catalog entry.
       presetId: presetIdOf(item),
       onboardingDraft: item.onboardingDraft === true,
+      onboardingActive: item.onboardingDraft === true && hasActiveOnboardingLease(item.id),
       authType: item.auth?.type ?? 'none',
       // The fact that a key is stored, never the key itself.
       hasKey: hasKeyOf(item),
@@ -243,8 +258,16 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       accountEmail,
       ...(draft?.onboardingDraft === true ? { onboardingDraft: true } : {}),
     });
+    let onboardingToken = '';
+    if (draft?.onboardingDraft === true) {
+      onboardingToken = crypto.randomUUID();
+      onboardingLeases.set(item.id, {
+        token: onboardingToken,
+        expiresAt: Date.now() + ONBOARDING_LEASE_MS,
+      });
+    }
     const answer = await list();
-    return { ...answer, id: item.id };
+    return onboardingToken ? { ...answer, id: item.id, onboardingToken } : { ...answer, id: item.id };
   }
 
   /**
@@ -308,6 +331,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     }
     if (patch.enabled !== undefined) {
       await setConnectorEnabled(wanted, patch.enabled === true, { revision: patch.revision });
+      if (patch.enabled === true) onboardingLeases.delete(wanted);
       // A connector that was switched on is connected right away, so the page
       // shows what it answers and which tools it has. One that was switched
       // off is let go: no session stays open for it.
@@ -381,6 +405,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       next.toolPrefs = {};
     }
     await updateConnector(wanted, next, { revision: patch.revision });
+    if (item.onboardingDraft === true) onboardingLeases.delete(wanted);
     // The old sign-in goes only once the change was really written: a page
     // with a stale revision is refused and loses nothing.
     if (next.auth || next.remote) await dropSignIn(wanted);
@@ -449,21 +474,34 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
   }
 
   /** Removes a connector, and the sign-in that belonged to it. */
-  async function remove(id, revision, { onlyOnboardingDraft = false } = {}) {
+  async function remove(id, revision, { onlyOnboardingDraft = false, onboardingToken = '' } = {}) {
     const wanted = connectorId(id);
     const guard = onlyOnboardingDraft
       ? async (raw) => {
+        if (inFlightSignIns.has(wanted)) {
+          throw new ConnectorStoreError('This connector is signing in right now.', { code: 'not-draft' });
+        }
+        const lease = onboardingLeases.get(wanted);
+        if (lease && lease.expiresAt > Date.now() && (!onboardingToken || lease.token !== onboardingToken)) {
+          throw new ConnectorStoreError('Another panel is setting up this connector.', { code: 'not-draft' });
+        }
         const current = normalizeConnector(raw);
         if (!current || current.onboardingDraft !== true || current.enabled === true || Boolean(current.pinned?.fingerprint) || Boolean(current.accountEmail)) {
           throw new ConnectorStoreError('This connector is no longer an onboarding draft.', { code: 'not-draft' });
         }
-        const liveAuth = await auth.state(current).catch(() => null);
-        if (liveAuth?.signedIn === true || liveAuth?.signedOut === true) {
+        let liveAuth = null;
+        try {
+          liveAuth = await auth.state(current);
+        } catch {
+          throw new ConnectorStoreError('The sign-in state of this connector could not be verified.', { code: 'not-draft' });
+        }
+        if (!liveAuth || liveAuth.signedIn === true || liveAuth.signedOut === true) {
           throw new ConnectorStoreError('This connector already has a sign-in.', { code: 'not-draft' });
         }
       }
       : undefined;
     await removeConnector(wanted, { revision, guard });
+    onboardingLeases.delete(wanted);
     await dropSignIn(wanted);
     return list();
   }
@@ -557,42 +595,48 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       };
       await resetConnectorState(wanted, buildPatch, { guard });
     };
-    let result;
+    inFlightSignIns.add(wanted);
     try {
-      result = await auth.signIn(item, { clientId: client, beforeCommit: reset });
-    } catch (err) {
-      // The reset ran and failed, so the token this sign-in stored is there
-      // without the state of its account: it goes again. It goes by the
-      // account it stored and not by the record: a refresh of that account in
-      // the background moves the record on without moving the account, and
-      // the rollback has to reach it all the same. An account that came first
-      // is never touched.
-      if (resetRan && err?.code !== 'generation-changed') {
-        const scope = Number.isSafeInteger(committedRecord?.accountGeneration) && committedRecord.accountGeneration > 0
-          ? { expectedAccountGeneration: committedRecord.accountGeneration }
-          : {};
-        await auth.signOut(item, scope).catch(() => {});
-      }
-      throw err;
-    }
-    // A sign-in that does not run the hook — an older provider, a test double
-    // — gets the reset here, now that the new account is there. A token that
-    // stays usable without the state of the connector is never left behind:
-    // when the reset fails, the sign-in goes again.
-    if (!resetRan) {
+      let result;
       try {
-        await reset({ accountGeneration: result?.authGeneration });
+        result = await auth.signIn(item, { clientId: client, beforeCommit: reset });
       } catch (err) {
-        if (err?.code !== 'generation-changed') {
-          const scope = Number.isSafeInteger(result?.authGeneration) && result.authGeneration > 0
-            ? { expectedAccountGeneration: result.authGeneration }
+        // The reset ran and failed, so the token this sign-in stored is there
+        // without the state of its account: it goes again. It goes by the
+        // account it stored and not by the record: a refresh of that account in
+        // the background moves the record on without moving the account, and
+        // the rollback has to reach it all the same. An account that came first
+        // is never touched.
+        if (resetRan && err?.code !== 'generation-changed') {
+          const scope = Number.isSafeInteger(committedRecord?.accountGeneration) && committedRecord.accountGeneration > 0
+            ? { expectedAccountGeneration: committedRecord.accountGeneration }
             : {};
           await auth.signOut(item, scope).catch(() => {});
         }
         throw err;
       }
+      // A sign-in that does not run the hook — an older provider, a test double
+      // — gets the reset here, now that the new account is there. A token that
+      // stays usable without the state of the connector is never left behind:
+      // when the reset fails, the sign-in goes again.
+      if (!resetRan) {
+        try {
+          await reset({ accountGeneration: result?.authGeneration });
+        } catch (err) {
+          if (err?.code !== 'generation-changed') {
+            const scope = Number.isSafeInteger(result?.authGeneration) && result.authGeneration > 0
+              ? { expectedAccountGeneration: result.authGeneration }
+              : {};
+            await auth.signOut(item, scope).catch(() => {});
+          }
+          throw err;
+        }
+      }
+      onboardingLeases.delete(wanted);
+      return { ...(await withConnector(wanted)), signIn: result };
+    } finally {
+      inFlightSignIns.delete(wanted);
     }
-    return { ...(await withConnector(wanted)), signIn: result };
   }
 
   /**
