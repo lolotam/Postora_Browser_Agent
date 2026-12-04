@@ -289,12 +289,16 @@ function normalizeAuth(raw) {
 /**
  * The approval of one tool list: the fingerprint of the list the user saw,
  * when it was approved, and the tools it covered. An empty fingerprint means
- * the connector is not approved.
+ * the connector is not approved. A pin of a connector that signs in also
+ * carries the generation of the account it was approved for, so an approval
+ * of one account is never read back as an approval of the next one.
  */
 export function normalizePinned(raw) {
+  const authGeneration = Number.isSafeInteger(raw?.authGeneration) && raw.authGeneration > 0 ? raw.authGeneration : 0;
   return {
     fingerprint: typeof raw?.fingerprint === 'string' ? raw.fingerprint : '',
     approvedAt: Number.isFinite(raw?.approvedAt) ? raw.approvedAt : 0,
+    ...(authGeneration > 0 ? { authGeneration } : {}),
     tools: normalizeToolList(raw?.tools),
   };
 }

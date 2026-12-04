@@ -728,3 +728,147 @@ test('a review that was shown for one account is refused for the next one, and t
     await server.close();
   }
 });
+
+/**
+ * A sign-in of the test: the account it belongs to is the one the test moves
+ * on by hand, and the token it hands out is the token of that account.
+ */
+function movingAccount(authGenerationOf) {
+  return {
+    state: async () => ({
+      method: 'oauth',
+      signedIn: true,
+      needsSignIn: false,
+      signedOut: false,
+      issuer: 'https://auth.acme.test',
+      clientId: 'client-1',
+      expiresAt: 0,
+      email: 'token@acme.test',
+      authGeneration: authGenerationOf(),
+    }),
+    secretsFor: async () => [],
+    credential: async () => {
+      const token = `token_of_account_${authGenerationOf()}`;
+      return { headers: [{ name: 'Authorization', value: `Bearer ${token}` }], secrets: [token], signedIn: true };
+    },
+  };
+}
+
+test('a review of the old account is gone the moment the account changes, even while the connector is still being read', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    let hold = null;
+    let reached;
+    const atSecrets = new Promise((resolve) => { reached = resolve; });
+    const authProvider = {
+      ...movingAccount(() => authGeneration),
+      secretsFor: async () => {
+        if (hold) {
+          reached();
+          await hold;
+        }
+        return [];
+      },
+    };
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    const shown = registry.state().connectors[0];
+    assert.equal(shown.status, 'review', 'the list of the first account waits for the user');
+    const reviewId = shown.reviewId;
+    assert.ok(reviewId, 'the first account has a review id');
+
+    // Another account signs in, and the connector is read again. The read is
+    // held half way, after it learned which account is signed in now.
+    authGeneration = 2;
+    let release;
+    hold = new Promise((resolve) => { release = resolve; });
+    const loading = registry.refresh({});
+    await atSecrets;
+
+    const entry = registry.entries.get(item.id);
+    assert.equal(entry.authGeneration, 2, 'the entry is the one of the new account');
+    assert.equal(entry.reviewId, '', 'the review of the old account is gone');
+    assert.deepEqual(entry.list, [], 'and so is the list it was shown');
+    assert.equal(entry.approved, false);
+
+    await assert.rejects(
+      () => registry.approveList(item.id, reviewId, { echo: { enabled: true, access: 'read' } }),
+      (error) => error.code === 'list-changed',
+    );
+    const { items } = await readConnectors();
+    assert.equal(items[0].pinned.fingerprint, '', 'nothing was approved in the meantime');
+
+    release();
+    await loading;
+    const now = registry.state().connectors[0];
+    assert.equal(now.status, 'review');
+    assert.ok(now.reviewId && now.reviewId !== reviewId, 'the new account has a review of its own');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a client of one account never sends the token of the next one', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    const authProvider = movingAccount(() => authGeneration);
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    await registry.approveList(item.id, registry.state().connectors[0].reviewId, { echo: { enabled: true, access: 'read' } });
+    assert.equal(registry.state().connectors[0].approved, true);
+    const client = registry.entries.get(item.id).client;
+    const before = server.state.headers.length;
+
+    // The second account signs in; nothing of the registry was read again.
+    authGeneration = 2;
+
+    await assert.rejects(
+      () => registry.callTool(item.id, 'echo', { text: 'hello' }),
+      /changed since the task started/,
+    );
+    assert.equal(server.state.headers.length, before, 'the call never left the worker');
+
+    // Even a request that goes straight through the client of the first
+    // account is stopped before it carries the token of the second one.
+    await assert.rejects(() => client.callTool('echo', { text: 'hello' }), (error) => error.code === 'unauthorized');
+    const sent = server.state.headers.slice(before).map((one) => String(one.headers.authorization ?? ''));
+    assert.equal(sent.some((value) => value.includes('token_of_account_2')), false, 'the token of the second account was never sent by the client of the first');
+  } finally {
+    await server.close();
+  }
+});
+
+test('an approval that was written for one account is no approval for the next one, whatever the server answers', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    const authProvider = movingAccount(() => authGeneration);
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    await registry.approveList(item.id, registry.state().connectors[0].reviewId, { echo: { enabled: true, access: 'read' } });
+
+    const { items } = await readConnectors();
+    assert.equal(items[0].pinned.authGeneration, 1, 'the approval names the account it was given to');
+    assert.equal(registry.state().connectors[0].approved, true);
+    assert.equal(registry.state().connectors[0].status, 'ready');
+
+    // The approval of the first account is still in the store — it was
+    // written under another lock than the sign-in of the second — and the
+    // server answers with the very same list.
+    authGeneration = 2;
+    await registry.refresh({});
+
+    const now = registry.state().connectors[0];
+    assert.equal(now.approved, false, 'the approval of the first account is not an approval of the second');
+    assert.equal(now.status, 'review');
+    assert.ok(now.reviewId, 'the second account is reviewed from the start');
+    assert.equal([...registry.allowedNames()].some((name) => name.startsWith('mcp__')), false, 'and no tool of it may be called');
+  } finally {
+    await server.close();
+  }
+});

@@ -52,6 +52,26 @@ export async function readAuthRecord(id) {
 }
 
 /**
+ * The generation of a record and the generation of its account, as they are
+ * stored now. A record of an older shape carries no generation of the
+ * account: the generation of the record itself stands for it.
+ */
+function generationPair(current) {
+  const previousGen = Number.isSafeInteger(current?.generation) ? current.generation : 0;
+  const previousAccountGen = Number.isSafeInteger(current?.accountGeneration) && current.accountGeneration > 0
+    ? current.accountGeneration
+    : previousGen;
+  return { previousGen, previousAccountGen };
+}
+
+/** The failure of a write that lost to a newer record, or to another account. */
+function generationChanged() {
+  const error = new Error('The sign-in changed while it was being made, so the result was dropped.');
+  error.code = 'generation-changed';
+  return error;
+}
+
+/**
  * Writes the record of a connector. The generation moves on, so a result
  * that was made from an older record cannot be mistaken for the current one.
  *
@@ -59,30 +79,38 @@ export async function readAuthRecord(id) {
  * sign-out move it on, so a client and a review that were made for one
  * account never stand for the next one. A refresh in the background leaves it
  * alone — the account is the same one — when `bumpAccountGeneration` is false.
+ *
+ * `expectedAccountGeneration` refuses a result that was made for another
+ * account, and `onCommit` runs once the record is stored, never before: a
+ * caller clears there what belonged to the account that was signed in
+ * before, so a result that is refused leaves that account exactly as it was.
  */
-export async function writeAuthRecord(id, record, { expectedGeneration = null, bumpAccountGeneration = true } = {}) {
-  return enqueue(id, async () => {
+export async function writeAuthRecord(id, record, { expectedGeneration = null, expectedAccountGeneration = null, bumpAccountGeneration = true, onCommit = null } = {}) {
+  const next = await enqueue(id, async () => {
     const current = await readAuthRecord(id);
-    // A result made from an older record is refused: a sign-out, a removal or
-    // another sign-in that came first wins.
-    if (expectedGeneration !== null) {
-      const now = Number.isSafeInteger(current?.generation) ? current.generation : 0;
-      if (now !== expectedGeneration) {
-        const error = new Error('The sign-in changed while it was being made, so the result was dropped.');
-        error.code = 'generation-changed';
-        throw error;
-      }
-    }
-    const previousAccountGen = Number.isSafeInteger(current?.accountGeneration) ? current.accountGeneration : (Number.isSafeInteger(current?.generation) ? current.generation : 0);
-    const next = {
+    const { previousGen, previousAccountGen } = generationPair(current);
+    // A result made from an older record, or for another account, is refused:
+    // a sign-out, a removal or another sign-in that came first wins.
+    if (expectedGeneration !== null && previousGen !== expectedGeneration) throw generationChanged();
+    if (expectedAccountGeneration !== null && previousAccountGen !== expectedAccountGeneration) throw generationChanged();
+    const generation = previousGen + 1;
+    const written = {
       ...record,
       version: CONNECTOR_AUTH_VERSION,
-      generation: (Number.isSafeInteger(current?.generation) ? current.generation : 0) + 1,
-      accountGeneration: bumpAccountGeneration ? previousAccountGen + 1 : previousAccountGen,
+      generation,
+      accountGeneration: bumpAccountGeneration ? previousAccountGen + 1 : (previousAccountGen || generation),
     };
-    await chrome.storage.local.set({ [connectorAuthKey(id)]: next });
-    return next;
+    await chrome.storage.local.set({ [connectorAuthKey(id)]: written });
+    return written;
   });
+  // The record is stored, so the new account is the one that is signed in:
+  // only now may what belonged to the account before go. The caller runs
+  // outside the queue of this connector on purpose: a change of the connector
+  // that drops this record holds the lock of the list while it waits for this
+  // queue, so a caller that waited for that lock inside the queue would wait
+  // for it forever.
+  if (typeof onCommit === 'function') await onCommit(next);
+  return next;
 }
 
 /**
@@ -102,17 +130,23 @@ export async function deleteAuthRecord(id) {
  * generation, so a refresh that is still running for it is dropped when it
  * comes back. The generation of the account moves on as well: nothing that
  * was approved for the account that signed out stands for the next one.
+ *
+ * A sign-out that was decided for an older record, or for another account, is
+ * not carried out: the sign-in that replaced it stays as it is.
  */
-export async function signOutAuth(id) {
+export async function signOutAuth(id, { expectedGeneration = null, expectedAccountGeneration = null } = {}) {
   return enqueue(id, async () => {
     const current = await readAuthRecord(id);
+    const { previousGen, previousAccountGen } = generationPair(current);
+    if (expectedGeneration !== null && previousGen !== expectedGeneration) return current;
+    if (expectedAccountGeneration !== null && previousAccountGen !== expectedAccountGeneration) return current;
     invalidated.set(id, (invalidated.get(id) ?? 0) + 1);
-    const previousAccountGen = Number.isSafeInteger(current?.accountGeneration) ? current.accountGeneration : (Number.isSafeInteger(current?.generation) ? current.generation : 0);
     const next = {
       ...(current ?? {}),
       version: CONNECTOR_AUTH_VERSION,
-      generation: (Number.isSafeInteger(current?.generation) ? current.generation : 0) + 1,
+      generation: previousGen + 1,
       accountGeneration: previousAccountGen + 1,
+      signedOut: true,
       tokens: null,
       signedOutAt: Date.now(),
     };

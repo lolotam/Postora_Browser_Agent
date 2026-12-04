@@ -487,23 +487,37 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     // Nothing of the old account is touched while the sign-in runs: a flow
     // that is cancelled, or that fails at the discovery, at the question of
     // the user or at the exchange of the code, leaves the account that is
-    // signed in now exactly as it was. The reset is handed to the sign-in, so
-    // it runs once the new account is sure and right before its record is
-    // written: a token of another account never meets an approval of this one.
-    const result = await auth.signIn(item, {
-      clientId: client,
-      beforeCommit: () => resetConnectorState(wanted, resetPatch),
-    });
-    // The same reset once more, now that the new sign-in is there: a sign-in
-    // that does not run `beforeCommit`, and an approval another panel made
-    // between the reset and the record, are both covered. A token that stays
-    // usable without the state of the connector is never left behind: when
-    // the reset fails, the sign-in goes again.
-    try {
+    // signed in now exactly as it was. The reset is handed to the sign-in,
+    // which runs it once the record of the new account is stored: a result
+    // that lost to another account is refused before anything is cleared.
+    // Until then nothing of the old account may be used for the new one — the
+    // registry binds its client, its review and its pin to the generation of
+    // the account they were made for.
+    let resetRan = false;
+    const reset = async () => {
+      resetRan = true;
       await resetConnectorState(wanted, resetPatch);
+    };
+    let result;
+    try {
+      result = await auth.signIn(item, { clientId: client, beforeCommit: reset });
     } catch (err) {
-      await auth.signOut(item).catch(() => {});
+      // The reset ran and failed, so the new token is stored without the
+      // state of its account: it goes again.
+      if (resetRan) await auth.signOut(item).catch(() => {});
       throw err;
+    }
+    // A sign-in that does not run the hook — an older provider, a test double
+    // — gets the reset here, now that the new account is there. A token that
+    // stays usable without the state of the connector is never left behind:
+    // when the reset fails, the sign-in goes again.
+    if (!resetRan) {
+      try {
+        await reset();
+      } catch (err) {
+        await auth.signOut(item).catch(() => {});
+        throw err;
+      }
     }
     return { ...(await withConnector(wanted)), signIn: result };
   }

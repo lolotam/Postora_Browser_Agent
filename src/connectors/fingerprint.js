@@ -7,9 +7,9 @@
 // that swaps a description after the approval is caught.
 //
 // The revision of a pin is the hash of the pin itself: the fingerprint, the
-// moment it was approved and the tools it covered. A change of a tool switch
-// or of a "reads only" mark moves it, so a permit that was given for the old
-// pin does not survive it.
+// moment it was approved, the account it was approved for and the tools it
+// covered. A change of a tool switch or of a "reads only" mark moves it, so a
+// permit that was given for the old pin does not survive it.
 
 /** The SHA-256 of a text, as hexadecimal. */
 async function sha256Hex(text) {
@@ -62,6 +62,7 @@ export async function pinRevisionOf(pin) {
   const text = stableJson({
     fingerprint: String(pin?.fingerprint ?? ''),
     approvedAt: Number(pin?.approvedAt ?? 0),
+    ...(Number.isSafeInteger(pin?.authGeneration) && pin.authGeneration > 0 ? { authGeneration: pin.authGeneration } : {}),
     tools: pin?.tools ?? {},
   });
   return `pin_${(await sha256Hex(text)).slice(0, 16)}`;
