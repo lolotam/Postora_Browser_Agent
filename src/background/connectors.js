@@ -483,7 +483,9 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     // first sign-in stays: there was no account to replace.
     const priorAuth = await auth.state(item).catch(() => null);
     const replacingAccount = Boolean(priorAuth?.signedIn || priorAuth?.signedOut || item.pinned?.fingerprint);
-    const resetPatch = { pinned: {}, toolModes: {}, toolPrefs: {}, ...(replacingAccount ? { accountEmail: undefined } : {}) };
+    // The email the user typed for the account that is signed in now: it goes
+    // with that account, unless the user typed another one in the meantime.
+    const priorEmail = item.accountEmail;
     // Nothing of the old account is touched while the sign-in runs: a flow
     // that is cancelled, or that fails at the discovery, at the question of
     // the user or at the exchange of the code, leaves the account that is
@@ -498,35 +500,57 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const reset = async (committed = null) => {
       resetRan = true;
       committedRecord = committed;
-      // What is cleared is what belonged to the account this sign-in stored,
-      // and to no other: an account that signed in meanwhile keeps its own
-      // approval and its own choices.
+      // What is cleared is what belonged to the account that was signed in
+      // before, and only what the account this sign-in stored was not given
+      // in the meantime: an approval, a mode, a preference or an email that
+      // was written for the committed account after its record was stored
+      // stays, and so does everything of an account that came first.
       const committedAccountGen = Number.isSafeInteger(committed?.accountGeneration) && committed.accountGeneration > 0
         ? committed.accountGeneration
         : null;
-      const guard = committedAccountGen !== null && typeof auth.state === 'function'
-        ? async () => {
-            const live = await auth.state(item);
-            if (Number.isSafeInteger(live?.authGeneration) && live.authGeneration !== committedAccountGen) {
-              const error = new Error('The sign-in changed while it was being updated.');
-              error.code = 'generation-changed';
-              throw error;
-            }
+      const buildPatch = (currentItem) => {
+        const ownedByCommitted = committedAccountGen !== null && currentItem?.pinned?.authGeneration === committedAccountGen;
+        const patch = ownedByCommitted ? {} : { pinned: {}, toolModes: {}, toolPrefs: {} };
+        if (replacingAccount && !ownedByCommitted && Object.hasOwn(currentItem ?? {}, 'accountEmail') && currentItem.accountEmail === priorEmail) {
+          patch.accountEmail = undefined;
+        }
+        return patch;
+      };
+      const guard = async (current, resolvedPatch) => {
+        if (committedAccountGen !== null && typeof auth.state === 'function') {
+          const live = await auth.state(item);
+          if (Number.isSafeInteger(live?.authGeneration) && live.authGeneration !== committedAccountGen) {
+            const error = new Error('The sign-in changed while it was being updated.');
+            error.code = 'generation-changed';
+            throw error;
           }
-        : null;
-      await resetConnectorState(wanted, resetPatch, { guard });
+        }
+        // The connector moved on after it was read: what is about to be
+        // cleared may be what the committed account was given in the
+        // meantime, so the patch is built again from what is stored now.
+        const nowOwned = committedAccountGen !== null && current?.pinned?.authGeneration === committedAccountGen;
+        const emailMoved = Object.hasOwn(resolvedPatch, 'accountEmail') && current?.accountEmail !== priorEmail;
+        if ((nowOwned && Object.hasOwn(resolvedPatch, 'pinned')) || emailMoved) {
+          const conflict = new Error('The connector changed before it could be reset.');
+          conflict.code = 'conflict';
+          throw conflict;
+        }
+      };
+      await resetConnectorState(wanted, buildPatch, { guard });
     };
     let result;
     try {
       result = await auth.signIn(item, { clientId: client, beforeCommit: reset });
     } catch (err) {
       // The reset ran and failed, so the token this sign-in stored is there
-      // without the state of its account: it goes again. Only the record this
-      // sign-in committed goes — an account that came first stays signed in,
-      // and so does everything it was given.
+      // without the state of its account: it goes again. It goes by the
+      // account it stored and not by the record: a refresh of that account in
+      // the background moves the record on without moving the account, and
+      // the rollback has to reach it all the same. An account that came first
+      // is never touched.
       if (resetRan && err?.code !== 'generation-changed') {
-        const scope = committedRecord
-          ? { expectedGeneration: committedRecord.generation, expectedAccountGeneration: committedRecord.accountGeneration }
+        const scope = Number.isSafeInteger(committedRecord?.accountGeneration) && committedRecord.accountGeneration > 0
+          ? { expectedAccountGeneration: committedRecord.accountGeneration }
           : {};
         await auth.signOut(item, scope).catch(() => {});
       }
@@ -608,16 +632,31 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    *
    * The revision is read again before every attempt, so a change another
    * panel made in between is never undone; only a write that lost the race
-   * is tried again. `guard` is checked while the lock of the list is held,
-   * right before the write: a caller uses it to be sure that what it is
-   * about to clear is still what it decided for.
+   * is tried again. `patch` may be a function of the connector as it is
+   * stored now, so a caller decides what to clear from what it finds at that
+   * moment. `guard` is given the connector and the patch that is about to
+   * be written, and it is checked while the lock of the list is held, right
+   * before the write: a caller uses it to be sure that what it is about to
+   * clear is still what it decided for.
    */
   async function resetConnectorState(id, patch, { guard = null } = {}) {
     let lastError = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const { revision } = await readConnectors();
+      const { revision, items } = await readConnectors();
+      const currentItem = items.find((one) => one.id === id);
+      if (!currentItem) throw new Error('This connector is gone.');
+      const resolvedPatch = typeof patch === 'function' ? patch(currentItem) : patch;
       try {
-        return await updateConnector(id, patch, { revision, ...(typeof guard === 'function' ? { guard } : {}) });
+        // Nothing to clear: the connector is left as it is, and the guard
+        // still has its say about what was found.
+        if (Object.keys(resolvedPatch).length === 0) {
+          if (typeof guard === 'function') await guard(currentItem, resolvedPatch);
+          return { revision, item: currentItem };
+        }
+        return await updateConnector(id, resolvedPatch, {
+          revision,
+          ...(typeof guard === 'function' ? { guard: (current) => guard(current, resolvedPatch) } : {}),
+        });
       } catch (error) {
         if (error?.code !== 'conflict') throw error;
         lastError = error;

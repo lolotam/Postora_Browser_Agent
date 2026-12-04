@@ -144,14 +144,16 @@ export async function writeAuthRecord(id, record, { expectedGeneration = null, e
     const accountGeneration = bumpAccountGeneration
       ? nextAccountGeneration({ previousGen, previousAccountGen, storedAccountGen })
       : storedAccountGen;
-    generationFloors.set(id, { generation, accountGeneration: Math.max(accountGeneration, previousAccountGen) });
     const written = {
       ...record,
       version: CONNECTOR_AUTH_VERSION,
       generation,
       accountGeneration,
     };
+    // The storage is written first: a write that fails leaves the floors
+    // where they were, so the next write still starts from what is stored.
     await chrome.storage.local.set({ [connectorAuthKey(id)]: written });
+    generationFloors.set(id, { generation, accountGeneration: Math.max(accountGeneration, previousAccountGen) });
     return written;
   });
   // The record is stored, so the new account is the one that is signed in:
@@ -172,6 +174,9 @@ export async function deleteAuthRecord(id) {
   return enqueue(id, async () => {
     const current = await readAuthRecord(id);
     const { previousGen, previousAccountGen, storedAccountGen } = generationPair(current, id);
+    // The record goes first: a removal that fails leaves the floors and the
+    // invalidation where they were, so nothing is dropped that is still there.
+    await chrome.storage.local.remove(connectorAuthKey(id));
     // The record is gone, so nothing in the storage says what it was: the
     // floor is what keeps the next sign-in from being given a generation the
     // account that was dropped already had.
@@ -180,7 +185,6 @@ export async function deleteAuthRecord(id) {
       accountGeneration: nextAccountGeneration({ previousGen, previousAccountGen, storedAccountGen }),
     });
     invalidated.set(id, (invalidated.get(id) ?? 0) + 1);
-    await chrome.storage.local.remove(connectorAuthKey(id));
     return null;
   });
 }
@@ -200,10 +204,8 @@ export async function signOutAuth(id, { expectedGeneration = null, expectedAccou
     const { previousGen, previousAccountGen, storedAccountGen } = generationPair(current, id);
     if (expectedGeneration !== null && previousGen !== expectedGeneration) return current;
     if (expectedAccountGeneration !== null && previousAccountGen !== expectedAccountGeneration) return current;
-    invalidated.set(id, (invalidated.get(id) ?? 0) + 1);
     const generation = previousGen + 1;
     const accountGeneration = nextAccountGeneration({ previousGen, previousAccountGen, storedAccountGen });
-    generationFloors.set(id, { generation, accountGeneration });
     const next = {
       ...(current ?? {}),
       version: CONNECTOR_AUTH_VERSION,
@@ -213,7 +215,11 @@ export async function signOutAuth(id, { expectedGeneration = null, expectedAccou
       tokens: null,
       signedOutAt: Date.now(),
     };
+    // The record is written first: a write that fails leaves the sign-in as
+    // it was, and the generations with it.
     await chrome.storage.local.set({ [connectorAuthKey(id)]: next });
+    invalidated.set(id, (invalidated.get(id) ?? 0) + 1);
+    generationFloors.set(id, { generation, accountGeneration });
     return next;
   });
 }

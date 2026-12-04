@@ -530,11 +530,14 @@ export function createAuthProvider({
     if (pending.has(item.id)) {
       throw new McpError('A sign-in of this connector is already open.', { code: 'sign-in-running' });
     }
-    pending.set(item.id, { state, verifier, redirectUri: target });
+    const currentAttempt = { state, verifier, redirectUri: target };
+    pending.set(item.id, currentAttempt);
     try {
       const callback = await runFlow(url);
       const attempt = pending.get(item.id);
-      pending.delete(item.id);
+      // Only the attempt of this flow goes: a popup that opened meanwhile
+      // keeps its own.
+      if (pending.get(item.id) === currentAttempt) pending.delete(item.id);
       if (!attempt) {
         throw new McpError('The sign-in is not running any more, so it was cancelled.', { code: 'no-attempt' });
       }
@@ -591,7 +594,8 @@ export function createAuthProvider({
         authGeneration: record.accountGeneration,
       };
     } catch (error) {
-      pending.delete(item.id);
+      // A flow that is refused late never ends the attempt of a newer popup.
+      if (pending.get(item.id) === currentAttempt) pending.delete(item.id);
       throw error;
     }
   }

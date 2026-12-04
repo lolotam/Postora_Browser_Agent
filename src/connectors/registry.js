@@ -364,8 +364,11 @@ export class ConnectorRegistry {
       try {
         const list = await entry.client.listTools();
         if (seq !== entry.loadSeq) return entry;
-        entry.list = Array.isArray(list) ? list : [];
-        entry.listFingerprint = await fingerprintTools(entry.list);
+        const nextList = Array.isArray(list) ? list : [];
+        const nextFingerprint = await fingerprintTools(nextList);
+        if (seq !== entry.loadSeq) return entry;
+        entry.list = nextList;
+        entry.listFingerprint = nextFingerprint;
         entry.listedAt = this.now();
         entry.status = 'ready';
         entry.error = '';
@@ -1133,11 +1136,13 @@ export class ConnectorRegistry {
     // cleared — is refused as a list that changed, before the list is looked
     // at. An approved list takes no id that is not its own either: a review
     // of the account that is gone comes back late, and it may never change
-    // the choices of the account that is signed in now.
+    // the choices of the account that is signed in now. And an id that is
+    // left out is no way around a review that is waiting: the page has to
+    // send back the id it was given.
     if (!entry.approved && (!reviewId || reviewId !== entry.reviewId)) {
       throw listChanged('The tool list changed since it was shown; look at it again.');
     }
-    if (entry.approved && reviewId && reviewId !== entry.reviewId) {
+    if (entry.approved && (reviewId || entry.reviewId) && reviewId !== entry.reviewId) {
       throw listChanged('The tool list changed since it was shown; look at it again.');
     }
     if (!entry.list.length) throw new Error('This connector has no tool list to approve.');
@@ -1211,7 +1216,7 @@ export class ConnectorRegistry {
         if (!entry.approved && (!reviewId || entry.reviewId !== reviewId)) {
           throw listChanged('The tool list changed since it was shown; look at it again.');
         }
-        if (entry.approved && reviewId && entry.reviewId !== reviewId) {
+        if (entry.approved && (reviewId || entry.reviewId) && entry.reviewId !== reviewId) {
           throw listChanged('The tool list changed since it was shown; look at it again.');
         }
         if (reviewId && entry.usedReviewId === reviewId) {
@@ -1265,7 +1270,23 @@ export class ConnectorRegistry {
     const entry = this.entries.get(connectorId);
     if (!entry) throw new Error('This connector is gone.');
     if (!entry.list.length) throw new Error('This connector has no tool list to review.');
-    if (!entry.reviewId) entry.reviewId = await this.issueReviewId(entry);
+    // The id is issued for what the entry holds now: a load or an account that
+    // moves while it is made means the id belongs to a list that is not shown
+    // any more, and it may never be put on the entry of another one.
+    const expectedSeq = entry.loadSeq;
+    const expectedGen = entry.authGeneration;
+    const expectedFingerprint = entry.listFingerprint;
+    const expectedList = entry.list;
+    const issued = await this.issueReviewId(entry);
+    if (entry.loadSeq !== expectedSeq
+      || entry.authGeneration !== expectedGen
+      || entry.listFingerprint !== expectedFingerprint
+      || entry.list !== expectedList) {
+      if (!entry.list.length) throw new Error('This connector has no tool list to review.');
+      if (entry.reviewId) return entry.reviewId;
+      throw listChanged('The tool list changed while the review was prepared; look at it again.');
+    }
+    if (!entry.reviewId) entry.reviewId = issued;
     return entry.reviewId;
   }
 

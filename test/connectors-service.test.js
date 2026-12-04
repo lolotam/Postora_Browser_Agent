@@ -951,12 +951,14 @@ test('a reset that fails rolls back only the account this sign-in stored', async
       };
     },
     secretsFor: async () => [],
-    // The record of the new account is stored, and the state of the sign-in
-    // cannot be read while the state of the connector is cleared.
+    // The record of the new account is stored — and it is already the
+    // record of a token that was refreshed in the background, so its own
+    // generation moved on while the account stayed — and the state of the
+    // sign-in cannot be read while the state of the connector is cleared.
     signIn: async (item, options) => {
       readFails = true;
       try {
-        await options.beforeCommit({ generation: 2, accountGeneration: 2 });
+        await options.beforeCommit({ generation: 3, accountGeneration: 2 });
       } finally {
         readFails = false;
       }
@@ -980,8 +982,8 @@ test('a reset that fails rolls back only the account this sign-in stored', async
 
   assert.deepEqual(
     scopes,
-    [{ expectedGeneration: 2, expectedAccountGeneration: 2 }],
-    'only the record this sign-in stored goes, and it goes by name',
+    [{ expectedAccountGeneration: 2 }],
+    'the rollback names the account it stored and not the record: a refresh of that account moved the record on',
   );
   const after = await readConnectors();
   assert.equal(after.items[0].pinned.fingerprint, 'sha256:list', 'and the state of the connector is left as it was');
@@ -1143,6 +1145,215 @@ test('a review of an account that is gone is refused once the next account was a
     const after = await readConnectors();
     assert.deepEqual(after.items[0].pinned.tools.echo, { enabled: true, access: 'read' }, 'the choices of the second account are untouched');
     assert.equal(after.items[0].pinned.authGeneration, 2);
+  } finally {
+    await server.close();
+  }
+});
+
+test('a reset keeps what the account it stored was given in the meantime', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    const authProvider = {
+      ...movingAccount(() => authGeneration),
+      // The record of the new account is stored, and the registry hands that
+      // account its list before the state of the connector is cleared.
+      signIn: async (item, options) => {
+        authGeneration = 2;
+        await registry.refresh({});
+        await registry.approveList(item.id, registry.state().connectors[0].reviewId, { echo: { enabled: true, access: 'read' } });
+        const { revision } = await readConnectors();
+        await updateConnector(item.id, { accountEmail: 'new@acme.test' }, { revision });
+        await options.beforeCommit({ generation: 2, accountGeneration: 2 });
+        return { signedIn: true, authGeneration: 2 };
+      },
+      signOut: async () => { throw new Error('nothing may be signed out here'); },
+    };
+    const registry = newRegistry({ authProvider });
+    const service = createConnectorService({ registry, authProvider });
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const { revision } = await readConnectors();
+    await updateConnector(item.id, {
+      pinned: { fingerprint: 'sha256:old-list', approvedAt: 1, authGeneration: 1, tools: { echo: { enabled: true, access: 'write' } } },
+      toolModes: { echo: 'needs-approval' },
+      accountEmail: 'typed@acme.test',
+    }, { revision });
+
+    await service.signIn(item.id, { clientId: 'client-2' });
+
+    const after = await readConnectors();
+    assert.equal(after.items[0].pinned.authGeneration, 2, 'the approval of the account this sign-in stored stays');
+    assert.ok(after.items[0].pinned.fingerprint, 'and so does the list it approved');
+    assert.equal(after.items[0].toolModes.echo, 'always-allow', 'and the modes of its tools');
+    assert.equal(after.items[0].accountEmail, 'new@acme.test', 'and the email the user typed for it');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a load that was superseded while it fingerprinted the list never writes over the newer one', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    const authProvider = movingAccount(() => authGeneration);
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    const held = gate();
+    let reached;
+    const atFingerprint = new Promise((resolve) => { reached = resolve; });
+    const realDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    let holdNext = false;
+    globalThis.crypto.subtle.digest = async (...args) => {
+      // The hash of a list of tools is the only one that carries a schema.
+      if (holdNext && new TextDecoder().decode(args[1]).includes('"inputSchema"')) {
+        holdNext = false;
+        reached();
+        await held.promise;
+      }
+      return realDigest(...args);
+    };
+    try {
+      holdNext = true;
+      const first = registry.refresh({});
+      await atFingerprint;
+
+      // The account changes and the connector is read again: the second load
+      // takes over while the first one is still fingerprinting the list it
+      // fetched, and the server answers the second one with another list.
+      authGeneration = 2;
+      server.config.tools = [...server.config.tools, { name: 'third', description: 'A tool of the second account.', inputSchema: { type: 'object', properties: {} } }];
+      await registry.refresh({});
+      const entry = registry.entries.get(item.id);
+      const fingerprint = entry.listFingerprint;
+      const list = entry.list;
+      const reviewId = entry.reviewId;
+      assert.equal(entry.authGeneration, 2);
+      assert.equal(list.length, 3, 'the second load has the list of the second account');
+
+      held.open();
+      await first;
+      assert.equal(entry.listFingerprint, fingerprint, 'the list of the second load stays');
+      assert.equal(entry.list, list);
+      assert.equal(entry.reviewId, reviewId, 'and so does the review of it');
+      assert.equal(entry.authGeneration, 2);
+    } finally {
+      globalThis.crypto.subtle.digest = realDigest;
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test('a review that was prepared for one account is not put on the entry of the next one', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    const heldId = gate();
+    const heldSecrets = gate();
+    let reachedId;
+    const atId = new Promise((resolve) => { reachedId = resolve; });
+    let reachedSecrets;
+    const atSecrets = new Promise((resolve) => { reachedSecrets = resolve; });
+    let holdSecrets = false;
+    const authProvider = {
+      ...movingAccount(() => authGeneration),
+      secretsFor: async () => {
+        if (holdSecrets) {
+          holdSecrets = false;
+          reachedSecrets();
+          await heldSecrets.promise;
+        }
+        return [];
+      },
+    };
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    await registry.approveList(item.id, registry.state().connectors[0].reviewId, { echo: { enabled: true, access: 'read' } });
+    const entry = registry.entries.get(item.id);
+    assert.equal(entry.reviewId, '', 'an approved list has no review waiting');
+
+    // The page asks for a review of the approved list, and the account changes
+    // while the id is made.
+    const realDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    let holdNext = false;
+    globalThis.crypto.subtle.digest = async (...args) => {
+      if (holdNext) {
+        holdNext = false;
+        reachedId();
+        await heldId.promise;
+      }
+      return realDigest(...args);
+    };
+    try {
+      holdNext = true;
+      const reviewing = registry.reviewOf(item.id);
+      const settled = reviewing.then((value) => ({ value }), (error) => ({ error }));
+      await atId;
+
+      authGeneration = 2;
+      holdSecrets = true;
+      const loading = registry.refresh({});
+      await atSecrets;
+      assert.equal(entry.authGeneration, 2, 'the entry is the one of the second account');
+      assert.equal(entry.reviewId, '', 'and no review of the first one is on it');
+
+      heldId.open();
+      const outcome = await settled;
+      assert.ok(outcome.error, 'the review of the first account is refused');
+      assert.equal(entry.reviewId, '', 'and its id was not put on the entry of the second account');
+
+      heldSecrets.open();
+      await loading;
+      assert.ok(entry.reviewId, 'the second account has a review of its own');
+      assert.equal(entry.authGeneration, 2);
+    } finally {
+      globalThis.crypto.subtle.digest = realDigest;
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test('an approved list takes no approval that leaves out the review it is waiting for', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    const authProvider = movingAccount(() => authGeneration);
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    await registry.approveList(item.id, registry.state().connectors[0].reviewId, { echo: { enabled: true, access: 'read' } });
+    const entry = registry.entries.get(item.id);
+    assert.equal(entry.approved, true);
+    assert.equal(entry.reviewId, '');
+
+    // The page asks for a review of the approved list, so it may change a
+    // switch of a tool.
+    const reviewId = await registry.reviewOf(item.id);
+    assert.equal(entry.reviewId, reviewId, 'the review it is waiting for');
+    const before = await readConnectors();
+
+    // An approval that leaves the id out is no way around that review.
+    await assert.rejects(
+      () => registry.approveList(item.id, null, { echo: { enabled: true, access: 'write' } }),
+      (error) => error.code === 'list-changed',
+    );
+    await assert.rejects(
+      () => registry.approveList(item.id, '', { echo: { enabled: true, access: 'write' } }),
+      (error) => error.code === 'list-changed',
+    );
+    await assert.rejects(
+      () => registry.approveList(item.id, 'rv_not_the_one', { echo: { enabled: true, access: 'write' } }),
+      (error) => error.code === 'list-changed',
+    );
+    const unchanged = await readConnectors();
+    assert.deepEqual(unchanged.items[0].pinned, before.items[0].pinned, 'nothing was written');
+
+    // The review it was given approves the same list again.
+    await registry.approveList(item.id, reviewId, { echo: { enabled: true, access: 'write' } });
+    const after = await readConnectors();
+    assert.deepEqual(after.items[0].pinned.tools.echo, { enabled: true, access: 'write' });
   } finally {
     await server.close();
   }
