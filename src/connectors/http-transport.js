@@ -347,12 +347,21 @@ export class HttpTransport {
 
   /** The headers of one request: the ones of the credential, the session and the version. */
   async #headers(extra = {}) {
+    return (await this.#headersAndSecrets(extra)).headers;
+  }
+
+  /**
+   * The headers of one request with the secrets that were sent in them: the
+   * pair belongs to that request, so a reply is scrubbed with what its own
+   * request carried even when another request refreshed the credential.
+   */
+  async #headersAndSecrets(extra = {}) {
     const headers = { ...extra };
     const credential = await this.credential();
     for (const { name, value } of credential.headers) headers[name] = value;
     if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
     if (this.protocolVersion) headers['MCP-Protocol-Version'] = this.protocolVersion;
-    return headers;
+    return { headers, secrets: [...this.#baseSecrets, ...credential.secrets] };
   }
 
   /**
@@ -470,10 +479,17 @@ export class HttpTransport {
    */
   async post(message, { signal, timeoutMs = 60_000, nonStreamMs = 0, idleMs = 60_000, maxBytes = MAX_RESPONSE_BYTES, onMessage } = {}) {
     const body = requestJson(message);
-    const headers = await this.#headers({
+    const { headers, secrets: sentSecrets } = await this.#headersAndSecrets({
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
     });
+    const scrubSent = (text) => {
+      let out = this.scrub(text);
+      for (const secret of sentSecrets) {
+        if (secret.length >= 3) out = out.split(secret).join('[redacted]');
+      }
+      return out;
+    };
     const id = message?.id;
     let reply = null;
     const read = async (response, ctx) => {
@@ -485,7 +501,7 @@ export class HttpTransport {
       if (status < 200 || status >= 300) {
         await response.body?.cancel?.().catch(() => {});
         if (status === 401) await this.#refused();
-        throw statusError(status, ctx.hadSession, status === 401 ? challengeReason(response.headers?.get?.('www-authenticate'), (text) => this.scrub(text)) : '');
+        throw statusError(status, ctx.hadSession, status === 401 ? challengeReason(response.headers?.get?.('www-authenticate'), (text) => scrubSent(text)) : '');
       }
       if (contentType(response).includes('text/event-stream')) {
         // The headers are in, so the quick limit no longer applies: a stream

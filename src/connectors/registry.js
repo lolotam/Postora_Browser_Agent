@@ -295,6 +295,7 @@ export class ConnectorRegistry {
       entry.skipped = [];
       entry.baseSkipped = [];
       entry.authGeneration = nextAuthGeneration;
+      entry.signInReason = '';
     }
     let resolvedEmail = Object.hasOwn(emails, item.id) ? emails[item.id] : null;
     if (resolvedEmail === null && readsSignIn) {
@@ -339,6 +340,9 @@ export class ConnectorRegistry {
       if (seq !== entry.loadSeq) return entry;
       entry.client = this.createClient(item, { authGeneration: entry.authGeneration });
       entry.signature = signature;
+      // The reason a server gave belongs to the endpoint and account that
+      // were refused: another client starts without it.
+      entry.signInReason = '';
       // A new client has not listed anything: what the old one listed is not
       // the list of this one.
       entry.changeSeq = (entry.changeSeq ?? 0) + 1;
