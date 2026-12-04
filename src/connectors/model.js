@@ -263,6 +263,9 @@ export function normalizeConnector(raw) {
   // one, so an item that never had a mode stays the shape it was.
   const toolModes = normalizeToolModes(raw.toolModes);
   if (Object.keys(toolModes).length) item.toolModes = toolModes;
+  if (raw.onboardingDraft === true && !item.enabled && !item.pinned.fingerprint) {
+    item.onboardingDraft = true;
+  }
   // A slug that is there but unusable makes the item malformed: it would
   // change the names of its tools. A missing one is derived.
   if (raw.slug !== undefined && !validSlug(raw.slug)) return null;

@@ -134,14 +134,9 @@ export function createConnectorsMenu({
     pruneAttached();
   }
 
-  /** A saved OAuth connector that never signed in is a draft, not a choice for the menu. */
+  /** A staged OAuth onboarding draft is hidden until sign-in completes or the user saves it. */
   function isUnconnectedOAuthDraft(connector) {
-    return connector?.enabled !== true
-      && connector?.authType === 'oauth'
-      && connector?.auth?.signedIn !== true
-      && connector?.auth?.signedOut !== true
-      && connector?.pinned !== true
-      && connector?.approved !== true;
+    return connector?.onboardingDraft === true && connector?.enabled !== true;
   }
 
   /**

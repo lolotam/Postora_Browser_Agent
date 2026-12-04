@@ -1618,3 +1618,83 @@ test('a cache-only refresh keeps a newer callback list, and a callback supersede
     await server.close();
   }
 });
+
+test('onlyOnboardingDraft guard protects non-draft connectors and clears onboardingDraft on sign-in or update', async () => {
+  const account = { signedIn: false, signedOut: false };
+  const authProvider = {
+    state: async () => ({
+      method: 'oauth',
+      signedIn: account.signedIn,
+      needsSignIn: !account.signedIn,
+      signedOut: account.signedOut,
+      issuer: 'https://auth.acme.test',
+      clientId: 'client-1',
+      expiresAt: 0,
+      email: 'token@acme.test',
+    }),
+    secretsFor: async () => [],
+    signIn: async (_item, { beforeCommit } = {}) => {
+      account.signedIn = true;
+      account.signedOut = false;
+      if (beforeCommit) await beforeCommit({ accountGeneration: 1 });
+      return { ok: true, authGeneration: 1 };
+    },
+    signOut: async () => { account.signedIn = false; account.signedOut = true; },
+  };
+  const registry = newRegistry({ authProvider });
+  const service = createConnectorService({ registry, authProvider });
+
+  // A manually added OAuth connector without onboardingDraft cannot be deleted by draft cleanup.
+  const manual = await service.add({
+    name: 'Manual Monday',
+    address: 'https://mcp.monday.com/sse',
+    authType: 'oauth',
+  });
+  const manualItem = manual.connectors.find((one) => one.name === 'Manual Monday');
+  assert.equal(manualItem.onboardingDraft, false);
+  assert.equal(manualItem.presetId, 'monday', 'legacy Monday /sse URL still resolves to monday preset');
+  await assert.rejects(
+    () => service.remove(manualItem.id, manual.revision, { onlyOnboardingDraft: true }),
+    (err) => err?.code === 'not-draft',
+  );
+
+  // Staged onboarding draft can be deleted under onlyOnboardingDraft, unless signed in or updated first.
+  const stagedA = await service.add({
+    name: 'Draft A',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    onboardingDraft: true,
+  });
+  const draftA = stagedA.connectors.find((one) => one.name === 'Draft A');
+  assert.equal(draftA.onboardingDraft, true);
+  await service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true });
+  assert.equal((await service.list()).connectors.some((one) => one.id === draftA.id), false);
+
+  const stagedB = await service.add({
+    name: 'Draft B',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    onboardingDraft: true,
+  });
+  const draftB = stagedB.connectors.find((one) => one.name === 'Draft B');
+  await service.signIn(draftB.id, { clientId: 'client-1' });
+  const afterSignIn = await service.list();
+  const signedItem = afterSignIn.connectors.find((one) => one.id === draftB.id);
+  assert.equal(signedItem.onboardingDraft, false, 'signIn promotes connector out of onboardingDraft');
+  await assert.rejects(
+    () => service.remove(draftB.id, afterSignIn.revision, { onlyOnboardingDraft: true }),
+    (err) => err?.code === 'not-draft',
+  );
+
+  // Explicit update (e.g. rename) also promotes out of onboardingDraft.
+  account.signedIn = false;
+  const stagedC = await service.add({
+    name: 'Draft C',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    onboardingDraft: true,
+  });
+  const draftC = stagedC.connectors.find((one) => one.name === 'Draft C');
+  const renamed = await service.update(draftC.id, { revision: stagedC.revision, name: 'Saved C' });
+  assert.equal(renamed.connectors.find((one) => one.id === draftC.id).onboardingDraft, false);
+});

@@ -13,6 +13,7 @@
 
 import {
   CONNECTOR_AUTH_PREFIX,
+  ConnectorStoreError,
   addConnector,
   readConnectors,
   removeConnector,
@@ -23,8 +24,8 @@ import { sharedAuthProvider } from '../connectors/auth.js';
 import { createConnectorRegistry } from '../connectors/registry.js';
 import { validateConnectorUrl, addressNeedsConfirmation } from '../connectors/http-transport.js';
 import { freeName, parseImport } from '../connectors/import.js';
-import { nameKey, secretIdentityHash } from '../connectors/model.js';
-import { REMOTE_PRESETS, canonicalPresetUrl } from '../connectors/remote-presets.js';
+import { nameKey, normalizeConnector, secretIdentityHash } from '../connectors/model.js';
+import { findRemotePresetByUrl } from '../connectors/remote-presets.js';
 
 /** The sign-in methods a connector can use. */
 const AUTH_TYPES = new Set(['none', 'bearer', 'headers', 'oauth']);
@@ -109,6 +110,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       // of them: an address that carries a query is never the address of a
       // catalog entry.
       presetId: presetIdOf(item),
+      onboardingDraft: item.onboardingDraft === true,
       authType: item.auth?.type ?? 'none',
       // The fact that a key is stored, never the key itself.
       hasKey: hasKeyOf(item),
@@ -239,6 +241,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       remote: { url, secretAddress: draft?.secretAddress === true },
       auth: authOf(draft),
       accountEmail,
+      ...(draft?.onboardingDraft === true ? { onboardingDraft: true } : {}),
     });
     const answer = await list();
     return { ...answer, id: item.id };
@@ -365,6 +368,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const nextAuth = authAfter(item, patch);
     if (nextAuth) next.auth = nextAuth;
     if (!Object.keys(next).length) return list();
+    if (item.onboardingDraft === true) next.onboardingDraft = false;
     if (next.auth || next.remote) {
       // A new destination or a new sign-in is a new server to the user: the
       // approval of the old tool list does not carry over, and the sign-in
@@ -445,9 +449,21 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
   }
 
   /** Removes a connector, and the sign-in that belonged to it. */
-  async function remove(id, revision) {
+  async function remove(id, revision, { onlyOnboardingDraft = false } = {}) {
     const wanted = connectorId(id);
-    await removeConnector(wanted, { revision });
+    const guard = onlyOnboardingDraft
+      ? async (raw) => {
+        const current = normalizeConnector(raw);
+        if (!current || current.onboardingDraft !== true || current.enabled === true || Boolean(current.pinned?.fingerprint) || Boolean(current.accountEmail)) {
+          throw new ConnectorStoreError('This connector is no longer an onboarding draft.', { code: 'not-draft' });
+        }
+        const liveAuth = await auth.state(current).catch(() => null);
+        if (liveAuth?.signedIn === true || liveAuth?.signedOut === true) {
+          throw new ConnectorStoreError('This connector already has a sign-in.', { code: 'not-draft' });
+        }
+      }
+      : undefined;
+    await removeConnector(wanted, { revision, guard });
     await dropSignIn(wanted);
     return list();
   }
@@ -511,6 +527,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       const buildPatch = (currentItem) => {
         const ownedByCommitted = committedAccountGen !== null && currentItem?.pinned?.authGeneration === committedAccountGen;
         const patch = ownedByCommitted ? {} : { pinned: {}, toolModes: {}, toolPrefs: {} };
+        if (currentItem?.onboardingDraft === true) patch.onboardingDraft = false;
         // The email of the previous account goes independently of who owns
         // the tool approval, unless the user already typed another one.
         if (replacingAccount && Object.hasOwn(currentItem ?? {}, 'accountEmail') && currentItem.accountEmail === priorEmail) {
@@ -898,10 +915,7 @@ function presetIdOf(item) {
   if (item?.kind === 'local' || item?.remote?.secretAddress === true) return '';
   const raw = String(item?.remote?.url ?? '').trim();
   if (!raw || /[?#]/.test(raw)) return '';
-  const target = canonicalPresetUrl(raw);
-  if (!target) return '';
-  const preset = REMOTE_PRESETS.find((one) => canonicalPresetUrl(one.url) === target);
-  return preset?.id ?? '';
+  return findRemotePresetByUrl(raw)?.id ?? '';
 }
 
 /** The state of a sign-in the page knows nothing about. */

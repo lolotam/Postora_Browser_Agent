@@ -175,6 +175,7 @@ const IDS = [
   'connectorWriteGroupBar', 'connectorWriteGroupToggle', 'connectorWriteGroupCount', 'connectorBulkWrite',
   'connectorTools', 'connectorToolsNote', 'connectorReview',
   'connectorDialog', 'connectorDialogTitle', 'connectorDialogError', 'connectorDialogCancel', 'connectorDialogSignIn',
+  'connectorDialogClientIdField', 'connectorDialogClientIdInput',
   'connectorDialogSave', 'connectorNameInput', 'connectorAddressInput', 'connectorEmailInput', 'connectorAuthType',
   'connectorTokenField', 'connectorTokenInput', 'connectorGetKeyLink', 'connectorHeadersField', 'connectorHeaderName',
   'connectorHeaderValue', 'connectorSecretAddress', 'connectorTabWebsite', 'connectorTabLocal',
@@ -215,6 +216,7 @@ function connector(over = {}) {
     enabled: false,
     address: 'https://acme.test/mcp',
     addressSecret: false,
+    onboardingDraft: false,
     authType: 'none',
     hasKey: false,
     hasHeaders: false,
@@ -306,6 +308,7 @@ function fakeWorker() {
         kind: isLocal ? 'local' : 'remote',
         address: isLocal ? '' : payload.connector?.address,
         accountEmail: payload.connector?.accountEmail ?? '',
+        onboardingDraft: payload.connector?.onboardingDraft === true,
         authType: payload.connector?.authType ?? 'none',
         hasKey: Boolean(payload.connector?.token),
         local: isLocal ? { ...payload.connector.local, hasEnv: Object.keys(payload.connector.local?.env ?? {}).length > 0 } : null,
@@ -325,12 +328,23 @@ function fakeWorker() {
           ...(payload.patch?.accountEmail !== undefined ? { accountEmail: payload.patch.accountEmail } : {}),
           ...(payload.patch?.authType ? { authType: payload.patch.authType } : {}),
           ...(payload.patch?.local ? { local: { ...payload.patch.local, hasEnv: Object.keys(payload.patch.local.env ?? {}).length > 0 } } : {}),
+          ...(payload.patch?.enabled === true || payload.patch?.name || payload.patch?.accountEmail !== undefined || payload.patch?.authType ? { onboardingDraft: false } : {}),
         }
         : one));
       state.revision += 1;
       return { revision: state.revision, connectors: state.connectors };
     }
     if (type === 'connectors-remove') {
+      if (payload.onlyOnboardingDraft) {
+        if (Number.isSafeInteger(payload.revision) && payload.revision !== state.revision) {
+          throw Object.assign(new Error('The connector list changed.'), { code: 'conflict' });
+        }
+        const target = state.connectors.find((one) => one.id === payload.id);
+        if (!target) throw Object.assign(new Error('This connector is gone.'), { code: 'not-found' });
+        if (target.onboardingDraft !== true || target.enabled === true || target.pinned || target.approved || target.accountEmail || target.auth?.signedIn || target.auth?.signedOut) {
+          throw Object.assign(new Error('This connector is no longer an onboarding draft.'), { code: 'not-draft' });
+        }
+      }
       state.connectors = state.connectors.filter((one) => one.id !== payload.id);
       state.revision += 1;
       return { revision: state.revision, connectors: state.connectors };
@@ -365,9 +379,9 @@ function fakeWorker() {
       if (typeof state.onSignIn === 'function') state.onSignIn(payload);
       const found = state.connectors.find((one) => one.id === payload.id);
       const auth = authState({ method: 'oauth', signedIn: true, issuerHost: 'auth.acme.test', clientId: payload.clientId ?? '' });
-      state.connectors = state.connectors.map((one) => (one.id === payload.id ? { ...one, auth } : one));
+      state.connectors = state.connectors.map((one) => (one.id === payload.id ? { ...one, onboardingDraft: false, auth } : one));
       state.revision += 1;
-      return { revision: state.revision, connectors: state.connectors, connector: { ...found, auth } };
+      return { revision: state.revision, connectors: state.connectors, connector: { ...found, onboardingDraft: false, auth } };
     }
     if (type === 'connectors-signout') {
       const found = state.connectors.find((one) => one.id === payload.id);
@@ -2401,7 +2415,7 @@ test('a sign-in that fails while the user reviews another connector never takes 
   assert.match(document.getElementById('connectorsError').textContent, /sign-in did not work/);
 });
 
-test('an OAuth preset click that cannot sign in removes the new connector and opens the service page', async () => {
+test('an OAuth preset click that cannot sign in marks onboardingDraft, removes it, and opens the service page', async () => {
   const worker = fakeWorker();
   const inner = worker.request;
   const request = async (type, payload = {}) => {
@@ -2423,8 +2437,11 @@ test('an OAuth preset click that cannot sign in removes the new connector and op
   port.send({ type: 'connectors-confirm-ready' });
   for (let i = 0; i < 6; i += 1) await tick();
 
+  const addCall = worker.calls.find((one) => one.type === 'connectors-add');
+  assert.equal(addCall?.payload?.connector?.onboardingDraft, true, 'preset click stages as an onboardingDraft');
+  const removeCall = worker.calls.find((one) => one.type === 'connectors-remove');
+  assert.equal(removeCall?.payload?.onlyOnboardingDraft, true, 'cleanup uses onlyOnboardingDraft guard');
   const preset = REMOTE_PRESETS.find((one) => one.id === 'postora');
-  assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove').length, 1, 'the failed attempt is removed');
   assert.equal(worker.state.connectors.length, 0, 'no connector is left behind');
   assert.equal(opened.length, 0, 'no connector page is opened');
   assert.deepEqual(created, [{ url: new URL(preset.docsUrl).href }], 'the service page is opened');
@@ -2474,13 +2491,92 @@ test('a rejected tabs.create promise or user-cancelled OAuth attempt leaves no c
   assert.equal(created.length, 1, 'user cancellation does not open external docs tab');
 });
 
-test('refresh removes orphaned unauthenticated OAuth preset records once and keeps backup-restored accounts with email', async () => {
+test('client-id-needed opens setup dialog with Client ID input and retries onboarding cleanly', async () => {
+  const worker = fakeWorker();
+  const inner = worker.request;
+  let failOnce = false;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-signin' && (!payload.clientId || failOnce)) {
+      failOnce = false;
+      worker.calls.push({ type, payload });
+      throw Object.assign(new Error('Need client id.'), { code: 'client-id-needed' });
+    }
+    return inner(type, payload);
+  };
+  const created = [];
+  const tabs = { create: (options) => created.push(options) };
+  const port = fakePort();
+  const { document, ui } = makePage({ ...worker, request }, { connectConfirmPort: () => port, tabs });
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  assert.equal(worker.state.connectors.length, 0, 'initial staged draft is removed');
+  assert.equal(created.length, 1, 'docsUrl tab opened for Client ID lookup');
+  assert.equal(document.getElementById('connectorDialog').open, true, 'setup dialog opens for Client ID entry');
+  assert.equal(document.getElementById('connectorDialogClientIdField').hidden, false, 'dialog Client ID field is visible');
+  assert.equal(document.getElementById('connectorDialogError').hidden, false);
+  assert.equal(document.getElementById('connectorDialogError').textContent, t('connector.errClientIdNeeded'));
+
+  // A failed retry removes the new staged draft and reopens the dialog keeping the typed clientId.
+  failOnce = true;
+  document.getElementById('connectorDialogClientIdInput').value = 'my-client-123';
+  document.getElementById('connectorDialogSignIn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  assert.equal(worker.state.connectors.length, 0, 'failed retry removes its staged draft too');
+  assert.equal(document.getElementById('connectorDialog').open, true, 'dialog reopens on retry failure');
+  assert.equal(document.getElementById('connectorDialogClientIdInput').value, 'my-client-123', 'typed clientId is preserved');
+
+  // Retrying with working sign-in completes onboarding.
+  document.getElementById('connectorDialogSignIn').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 8; i += 1) await tick();
+
+  const signInCalls = worker.calls.filter((one) => one.type === 'connectors-signin');
+  assert.equal(signInCalls.at(-1)?.payload?.clientId, 'my-client-123');
+  assert.equal(worker.state.connectors.length, 1);
+  assert.equal(worker.state.connectors[0].enabled, true);
+  assert.equal(worker.state.connectors[0].onboardingDraft, false);
+});
+
+test('refresh prunes onboardingDraft records once, protects manual/restored records without email, and rechecks after conflicts', async () => {
   const worker = fakeWorker();
   worker.state.connectors = [
     connector({
       id: 'c_orphan',
       name: 'Postora',
       address: 'https://api.postora.cloud/functions/v1/mcp',
+      onboardingDraft: true,
+      authType: 'oauth',
+      enabled: false,
+      pinned: false,
+      approved: false,
+      auth: authState({ method: 'oauth', signedIn: false, signedOut: false }),
+    }),
+    connector({
+      id: 'c_promoted',
+      name: 'Notion Draft',
+      address: 'https://mcp.notion.com/mcp',
+      onboardingDraft: true,
+      authType: 'oauth',
+      enabled: false,
+      pinned: false,
+      approved: false,
+      auth: authState({ method: 'oauth', signedIn: false, signedOut: false }),
+    }),
+    connector({
+      id: 'c_manual_no_email',
+      name: 'Manual Postora',
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      onboardingDraft: false,
       authType: 'oauth',
       enabled: false,
       pinned: false,
@@ -2499,11 +2595,74 @@ test('refresh removes orphaned unauthenticated OAuth preset records once and kee
       auth: authState({ method: 'oauth', signedIn: false, signedOut: false }),
     }),
   ];
-  const { document, ui } = makePage(worker);
+  // Simulate another panel enabling `c_promoted` right before its removal lands.
+  const inner = worker.request;
+  let injectedConflict = false;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-remove' && payload.id === 'c_promoted' && !injectedConflict) {
+      injectedConflict = true;
+      worker.calls.push({ type, payload });
+      worker.state.connectors = worker.state.connectors.map((one) => (one.id === 'c_promoted'
+        ? { ...one, enabled: true, onboardingDraft: false }
+        : one));
+      worker.state.revision += 1;
+      throw Object.assign(new Error('Conflict'), { code: 'conflict' });
+    }
+    return inner(type, payload);
+  };
+  const { document, ui } = makePage({ ...worker, request });
   await ui.refresh();
 
-  assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove').length, 1, 'only the orphan without accountEmail is removed');
-  assert.deepEqual(worker.state.connectors.map((one) => one.id), ['c_restored']);
-  assert.match(document.getElementById('sumConnectors').textContent, /0/);
-  assert.equal(document.getElementById('connectorsUnconnectedCount').textContent, String(REMOTE_PRESETS.length + 1));
+  assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove' && one.payload.id === 'c_orphan').length, 1);
+  assert.equal(worker.calls.filter((one) => one.type === 'connectors-remove' && one.payload.id === 'c_promoted').length, 1, 'conflict retry rechecks eligibility and skips promoted record');
+  assert.deepEqual(worker.state.connectors.map((one) => one.id), ['c_promoted', 'c_manual_no_email', 'c_restored']);
+  assert.match(document.getElementById('sumConnectors').textContent, /1/);
+  assert.equal(document.getElementById('connectorsUnconnectedCount').textContent, String(REMOTE_PRESETS.length + 2));
+});
+
+test('clicking an OAuth preset card does not mutate a disabled non-OAuth connector for the same URL on failure', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_bearer',
+      name: 'Postora Bearer',
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      authType: 'bearer',
+      enabled: false,
+      pinned: true,
+      approved: true,
+      hasKey: true,
+    }),
+  ];
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-signin') {
+      worker.calls.push({ type, payload });
+      throw Object.assign(new Error('Denied.'), { code: 'denied' });
+    }
+    return inner(type, payload);
+  };
+  const port = fakePort();
+  const { document, ui } = makePage({ ...worker, request }, { connectConfirmPort: () => port });
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-update'), false, 'never mutates non-OAuth saved connector');
+  assert.equal(worker.state.connectors.length, 1);
+  assert.equal(worker.state.connectors[0].id, 'c_bearer');
+  assert.equal(worker.state.connectors[0].authType, 'bearer');
+  assert.equal(worker.state.connectors[0].approved, true);
+  assert.equal(worker.state.connectors[0].pinned, true);
+});
+
+test('Monday.com preset uses /mcp while legacy /sse URLs still resolve to Monday.com', () => {
+  const monday = REMOTE_PRESETS.find((one) => one.id === 'monday');
+  assert.equal(monday?.url, 'https://mcp.monday.com/mcp');
+  assert.equal(findRemotePresetByUrl('https://mcp.monday.com/mcp')?.id, 'monday');
+  assert.equal(findRemotePresetByUrl('https://mcp.monday.com/sse')?.id, 'monday');
 });

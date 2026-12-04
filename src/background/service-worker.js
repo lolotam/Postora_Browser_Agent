@@ -576,7 +576,7 @@ async function handleRequest(msg, sender) {
       return answer;
     }
     case 'connectors-remove': {
-      const answer = await connectorService.remove(msg.id, msg.revision);
+      const answer = await connectorService.remove(msg.id, msg.revision, { onlyOnboardingDraft: msg.onlyOnboardingDraft === true });
       broadcastConnectors(answer);
       return answer;
     }
