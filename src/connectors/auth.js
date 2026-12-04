@@ -246,12 +246,12 @@ export function createAuthProvider({
   }
 
   /** The window the user signs in in. */
-  async function runFlow(url) {
+  async function runFlow(url, target) {
     const launch = launchWebAuthFlow ?? defaultLaunchWebAuthFlow;
     if (typeof launch !== 'function') {
       throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
     }
-    return launch({ url, interactive: true });
+    return launch({ url, interactive: true, redirectUri: target });
   }
 
   /** The address the sign-in server sends the user back to. */
@@ -377,6 +377,8 @@ export function createAuthProvider({
         tokenEndpoint: record.tokenEndpoint,
         refreshToken: record.tokens.refresh,
         clientId: record.clientId,
+        clientSecret: typeof record.clientSecret === 'string' ? record.clientSecret : '',
+        tokenAuthMethod: typeof record.tokenAuthMethod === 'string' ? record.tokenAuthMethod : '',
         resource: record.resource,
         fetch: fetchImpl,
         confirm: confirmFromRecord(record),
@@ -533,7 +535,7 @@ export function createAuthProvider({
     const currentAttempt = { state, verifier, redirectUri: target };
     pending.set(item.id, currentAttempt);
     try {
-      const callback = await runFlow(url);
+      const callback = await runFlow(url, target);
       const attempt = pending.get(item.id);
       if (attempt !== currentAttempt) {
         throw new McpError('The sign-in is not running any more, so it was cancelled.', { code: 'no-attempt' });
@@ -545,6 +547,8 @@ export function createAuthProvider({
         code,
         codeVerifier: attempt.verifier,
         clientId: client.clientId,
+        clientSecret: client.clientSecret ?? '',
+        tokenAuthMethod: client.tokenAuthMethod ?? '',
         redirectUri: attempt.redirectUri,
         resource: identifier.value,
         fetch: fetchImpl,
@@ -575,6 +579,8 @@ export function createAuthProvider({
         resourceConfirmed: identifier.confirmed,
         issuer: found.issuer,
         clientId: client.clientId,
+        ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
+        ...(client.tokenAuthMethod ? { tokenAuthMethod: client.tokenAuthMethod } : {}),
         endpointHash: await endpointHash(item),
         tokenEndpoint: server.token_endpoint,
         authorizationEndpoint: server.authorization_endpoint,
@@ -641,18 +647,141 @@ export function createAuthProvider({
   };
 }
 
-/** The window of the browser, when the extension has one. */
-function defaultLaunchWebAuthFlow(options) {
-  if (typeof chrome === 'undefined' || !chrome?.identity?.launchWebAuthFlow) {
+const TAB_AUTH_TIMEOUT_MS = 300_000;
+
+function canUseTabAuthFlow(options) {
+  return Boolean(
+    options?.interactive !== false
+    && options?.redirectUri
+    && typeof chrome !== 'undefined'
+    && typeof chrome?.tabs?.create === 'function'
+    && chrome?.tabs?.onUpdated?.addListener
+    && chrome?.tabs?.onRemoved?.addListener,
+  );
+}
+
+/** Tab-based OAuth fallback for Chromium forks where chrome.identity.launchWebAuthFlow is unsupported. */
+async function launchTabWebAuthFlow({ url, redirectUri, timeoutMs = TAB_AUTH_TIMEOUT_MS }) {
+  let expected;
+  try {
+    expected = new URL(String(redirectUri ?? ''));
+  } catch {
     throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
   }
-  return chrome.identity.launchWebAuthFlow(options);
+  let tabId = null;
+  let settled = false;
+  let timer = null;
+  const earlyUpdates = [];
+  const earlyRemoved = new Set();
+  let resolveFlow;
+  let rejectFlow;
+  const flowPromise = new Promise((resolve, reject) => {
+    resolveFlow = resolve;
+    rejectFlow = reject;
+  });
+  const cleanup = () => {
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+    chrome.tabs.onRemoved.removeListener(onRemoved);
+    if (timer) clearTimeout(timer);
+  };
+  const matchCallback = (candidateUrl) => {
+    if (settled || !candidateUrl) return false;
+    try {
+      const parsed = new URL(String(candidateUrl));
+      if (parsed.origin === expected.origin && parsed.pathname === expected.pathname) {
+        settled = true;
+        cleanup();
+        if (tabId !== null && tabId !== undefined) chrome.tabs.remove?.(tabId)?.catch?.(() => {});
+        resolveFlow(parsed.href);
+        return true;
+      }
+    } catch {
+      // Ignore non-URL transient values while the page navigates.
+    }
+    return false;
+  };
+  const onUpdated = (updatedTabId, changeInfo, updatedTab) => {
+    const candidate = changeInfo?.url || updatedTab?.pendingUrl || updatedTab?.url;
+    if (tabId === null) {
+      if (candidate) earlyUpdates.push({ tabId: updatedTabId, candidate });
+      return;
+    }
+    if (updatedTabId !== tabId) return;
+    matchCallback(candidate);
+  };
+  const onRemoved = (removedTabId) => {
+    if (tabId === null) {
+      earlyRemoved.add(removedTabId);
+      return;
+    }
+    if (settled || removedTabId !== tabId) return;
+    settled = true;
+    cleanup();
+    rejectFlow(new McpError('The sign-in was cancelled.', { code: 'cancelled' }));
+  };
+  chrome.tabs.onUpdated.addListener(onUpdated);
+  chrome.tabs.onRemoved.addListener(onRemoved);
+  let tab;
+  try {
+    tab = await chrome.tabs.create({ url, active: true });
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+  tabId = tab?.id ?? null;
+  if (tabId === null) {
+    cleanup();
+    throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
+  }
+  timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    chrome.tabs.remove?.(tabId)?.catch?.(() => {});
+    rejectFlow(new McpError('The sign-in timed out.', { code: 'timed-out' }));
+  }, timeoutMs);
+  timer?.unref?.();
+  for (const entry of earlyUpdates) {
+    if (entry.tabId === tabId && matchCallback(entry.candidate)) return flowPromise;
+  }
+  if (matchCallback(tab.pendingUrl || tab.url)) return flowPromise;
+  if (earlyRemoved.has(tabId)) {
+    settled = true;
+    cleanup();
+    rejectFlow(new McpError('The sign-in was cancelled.', { code: 'cancelled' }));
+  }
+  return flowPromise;
+}
+
+/** The window of the browser, when the extension has one. */
+export async function defaultLaunchWebAuthFlow(options) {
+  if (typeof chrome !== 'undefined' && typeof chrome?.identity?.launchWebAuthFlow === 'function') {
+    try {
+      return await chrome.identity.launchWebAuthFlow({
+        url: options.url,
+        interactive: options.interactive !== false,
+      });
+    } catch (error) {
+      const msg = String(error?.message ?? error ?? '');
+      if (!/unsupported|not supported|not implemented|not available/i.test(msg) || !canUseTabAuthFlow(options)) {
+        throw error;
+      }
+    }
+  }
+  if (canUseTabAuthFlow(options)) {
+    return launchTabWebAuthFlow(options);
+  }
+  throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
 }
 
 /** The address of the extension, when it has one. */
-function defaultRedirectUrl(path) {
-  if (typeof chrome === 'undefined' || !chrome?.identity?.getRedirectURL) {
-    throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
+export function defaultRedirectUrl(path) {
+  if (typeof chrome !== 'undefined' && typeof chrome?.identity?.getRedirectURL === 'function') {
+    return chrome.identity.getRedirectURL(path);
   }
-  return chrome.identity.getRedirectURL(path);
+  if (typeof chrome !== 'undefined' && typeof chrome?.runtime?.id === 'string' && chrome.runtime.id) {
+    const clean = String(path ?? '').replace(/^\/+/, '');
+    return `https://${chrome.runtime.id}.chromiumapp.org/${clean}`;
+  }
+  throw new McpError('This browser cannot open the sign-in window.', { code: 'no-window' });
 }

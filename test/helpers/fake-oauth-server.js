@@ -66,6 +66,10 @@ export async function startFakeOAuthServer(options = {}) {
     scopes: ['files:read'],
     /** True when the MCP server answers every call with an error. */
     callError: false,
+    /** Optional client secret issued by DCR and checked at /token. */
+    clientSecret: '',
+    /** Optional token endpoint auth method advertised by DCR. */
+    tokenAuthMethod: '',
     ...options,
   };
   config.tools = [...config.tools];
@@ -203,12 +207,14 @@ export async function startFakeOAuthServer(options = {}) {
         return;
       }
       state.registrations.push(form);
-      sendJson(res, 201, {
+      const regDoc = {
         client_id: 'client_of_the_test',
         client_id_issued_at: 1,
         redirect_uris: Array.isArray(form.redirect_uris) ? form.redirect_uris : [],
-        token_endpoint_auth_method: 'none',
-      });
+        token_endpoint_auth_method: config.tokenAuthMethod || 'none',
+      };
+      if (config.clientSecret) regDoc.client_secret = config.clientSecret;
+      sendJson(res, 201, regDoc);
       return;
     }
     // The page of the sign-in.
@@ -225,7 +231,20 @@ export async function startFakeOAuthServer(options = {}) {
     // The tokens.
     if (url.pathname === '/token' && req.method === 'POST') {
       const form = formOf(body);
+      if (req.headers.authorization) form._authorization = req.headers.authorization;
       state.tokens.push(form);
+      if (config.clientSecret) {
+        if (config.tokenAuthMethod === 'client_secret_basic') {
+          const expectedAuth = `Basic ${btoa(`${encodeURIComponent(form.client_id ?? 'client_of_the_test')}:${encodeURIComponent(config.clientSecret)}`)}`;
+          if (req.headers.authorization !== expectedAuth || Object.hasOwn(form, 'client_secret')) {
+            sendJson(res, 401, { error: 'invalid_client' });
+            return;
+          }
+        } else if (form.client_secret !== config.clientSecret) {
+          sendJson(res, 422, { error: 'invalid_client', message: 'Required parameter: client_secret' });
+          return;
+        }
+      }
       if (form.grant_type === 'refresh_token' && config.refreshFails) {
         sendJson(res, 400, { error: 'invalid_grant', error_description: 'The refresh token is not valid any more.' });
         return;

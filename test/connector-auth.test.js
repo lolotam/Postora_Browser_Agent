@@ -19,7 +19,7 @@ globalThis.chrome = {
   },
 };
 
-const { createAuthProvider } = await import('../src/connectors/auth.js');
+const { createAuthProvider, defaultLaunchWebAuthFlow, defaultRedirectUrl } = await import('../src/connectors/auth.js');
 const { deleteAuthRecord, invalidationOf, readAuthRecord, signOutAuth } = await import('../src/connectors/auth-store.js');
 const { canonicalUri, privateAddressKind } = await import('../src/connectors/oauth.js');
 const { endpointHash } = await import('../src/connectors/model.js');
@@ -1371,4 +1371,184 @@ test('a callback of a cancelled popup rejects as no-attempt even after a newer p
   const signedIn = await second;
   assert.equal(signedIn.signedIn, true, 'the second popup keeps its own attempt and completes');
   assert.equal(signedIn.authGeneration, 2);
+});
+
+test('DCR client_secret with token_endpoint_auth_method none is sent on exchange and refresh, included in secrets, and cleared on sign-out', async () => {
+  const clock = fakeClock();
+  const dcrCred = 'dcr-verifier-value-supabase';
+  const server = await fakeServer({ clientSecret: dcrCred, tokenAuthMethod: 'none', expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+
+  await provider.signIn(item);
+
+  assert.equal(server.state.tokens.length, 1);
+  assert.equal(server.state.tokens[0].client_secret, dcrCred);
+  assert.ok((await provider.secretsFor(item)).includes(dcrCred), 'secretsFor scrubs DCR client_secret');
+
+  clock.advance(3700 * 1000);
+  const refreshed = await provider.credential(item);
+  assert.equal(refreshed.signedIn, true, 'refresh passes DCR client_secret');
+  assert.equal(server.state.tokens.length, 2);
+  assert.equal(server.state.tokens[1].grant_type, 'refresh_token');
+  assert.equal(server.state.tokens[1].client_secret, dcrCred);
+
+  await provider.signOut(item);
+  assert.equal((await readAuthRecord(item.id)).clientSecret, '', 'signOut clears DCR clientSecret');
+});
+
+test('DCR client_secret_basic uses HTTP Basic auth on exchange and refresh', async () => {
+  const clock = fakeClock();
+  const dcrCred = 'dcr-basic-value-monday';
+  const server = await fakeServer({ clientSecret: dcrCred, tokenAuthMethod: 'client_secret_basic', expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+
+  await provider.signIn(item);
+
+  assert.equal(server.state.tokens[0].client_secret, undefined, 'does not duplicate client_secret in body for basic auth');
+  assert.ok(String(server.state.tokens[0]._authorization ?? '').startsWith('Basic '));
+
+  clock.advance(3700 * 1000);
+  const refreshed = await provider.credential(item);
+  assert.equal(refreshed.signedIn, true);
+  assert.equal(server.state.tokens[1].client_secret, undefined);
+  assert.ok(String(server.state.tokens[1]._authorization ?? '').startsWith('Basic '));
+});
+
+test('Streamable HTTP POST challenge discovers resource_metadata when GET returns 200 or 405', async () => {
+  const server = await fakeServer();
+  const stubFetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'mcp.streamable.test' && url.pathname === '/mcp') {
+      if ((init.method ?? 'GET') === 'GET') {
+        return new Response('', { status: 405 });
+      }
+      if (init.method === 'POST') {
+        return new Response('', {
+          status: 401,
+          headers: {
+            'www-authenticate': `Bearer resource_metadata="${server.issuer}/custom/pr-meta", scope="ads_read"`,
+          },
+        });
+      }
+    }
+    if (url.href === `${server.issuer}/custom/pr-meta`) {
+      return new Response(JSON.stringify({
+        resource: 'https://mcp.streamable.test/mcp',
+        authorization_servers: [server.issuer],
+        scopes_supported: ['ads_read'],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return fetch(input, init);
+  };
+  const { provider } = newProvider({ fetch: stubFetch });
+  const item = await oauthConnector('https://mcp.streamable.test/mcp');
+
+  await provider.signIn(item);
+
+  assert.equal(server.state.authorizations[0].scope, 'ads_read');
+  assert.equal(server.state.tokens[0].resource, 'https://mcp.streamable.test/mcp');
+});
+
+test('401 server without protected-resource metadata falls back to origin RFC 8414 metadata', async () => {
+  const server = await fakeServer({ metadataIssuer: 'https://mcp.rfc8414.test' });
+  const stubFetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'mcp.rfc8414.test') {
+      const proxied = new URL(url.pathname + url.search, server.issuer);
+      if (url.pathname.startsWith('/.well-known/oauth-protected-resource')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.pathname === '/v1/mcp') {
+        return new Response('', { status: 401 });
+      }
+      return fetch(proxied, init);
+    }
+    return fetch(input, init);
+  };
+  const { provider } = newProvider({ fetch: stubFetch });
+  const item = await oauthConnector('https://mcp.rfc8414.test/v1/mcp');
+
+  await provider.signIn(item);
+
+  const record = await readAuthRecord(item.id);
+  assert.equal(record.resource, 'https://mcp.rfc8414.test/v1/mcp');
+  assert.equal(server.state.authorizations.length, 1);
+});
+
+test('defaultLaunchWebAuthFlow falls back to tab auth when launchWebAuthFlow is unsupported or missing', async () => {
+  const prevChrome = globalThis.chrome;
+  try {
+    const makeTabs = ({ mode = 'complete' } = {}) => {
+      const updatedListeners = [];
+      const removedListeners = [];
+      const removedTabs = [];
+      return {
+        updatedListeners,
+        removedListeners,
+        removedTabs,
+        api: {
+          create: async () => {
+            queueMicrotask(() => {
+              if (mode === 'cancel') {
+                for (const fn of [...removedListeners]) fn(42);
+              } else {
+                for (const fn of [...updatedListeners]) {
+                  fn(42, { url: 'https://ext123.chromiumapp.org/mcp/callback?code=c1&state=s1' }, { id: 42 });
+                }
+              }
+            });
+            return { id: 42, url: 'https://auth.example/login' };
+          },
+          remove: async (tabId) => { removedTabs.push(tabId); },
+          onUpdated: {
+            addListener: (fn) => updatedListeners.push(fn),
+            removeListener: (fn) => {
+              const i = updatedListeners.indexOf(fn);
+              if (i >= 0) updatedListeners.splice(i, 1);
+            },
+          },
+          onRemoved: {
+            addListener: (fn) => removedListeners.push(fn),
+            removeListener: (fn) => {
+              const i = removedListeners.indexOf(fn);
+              if (i >= 0) removedListeners.splice(i, 1);
+            },
+          },
+        },
+      };
+    };
+
+    const unsupportedTabs = makeTabs({ mode: 'complete' });
+    globalThis.chrome = {
+      ...prevChrome,
+      runtime: { id: 'ext123' },
+      identity: {
+        launchWebAuthFlow: async () => { throw new Error('Function unsupported in this browser.'); },
+      },
+      tabs: unsupportedTabs.api,
+    };
+    const redirectUri = defaultRedirectUrl('mcp/callback');
+    assert.equal(redirectUri, 'https://ext123.chromiumapp.org/mcp/callback');
+    const callback = await defaultLaunchWebAuthFlow({ url: 'https://auth.example/authorize', redirectUri });
+    assert.equal(callback, 'https://ext123.chromiumapp.org/mcp/callback?code=c1&state=s1');
+    assert.deepEqual(unsupportedTabs.removedTabs, [42]);
+    assert.equal(unsupportedTabs.updatedListeners.length, 0);
+
+    // Tab closed by user rejects cleanly with cancelled, and missing API also uses tab flow.
+    const cancelTabs = makeTabs({ mode: 'cancel' });
+    globalThis.chrome = {
+      ...prevChrome,
+      runtime: { id: 'ext123' },
+      tabs: cancelTabs.api,
+    };
+    await assert.rejects(
+      () => defaultLaunchWebAuthFlow({ url: 'https://auth.example/authorize', redirectUri }),
+      (error) => error?.code === 'cancelled',
+    );
+    assert.equal(cancelTabs.removedListeners.length, 0);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
 });

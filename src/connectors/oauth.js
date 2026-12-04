@@ -324,9 +324,13 @@ export async function discoverProtectedResource({ resource, fetch: fetchImpl, co
   const wanted = [];
   // The address of the server is checked before it is asked anything.
   await checkDiscoveredAddress(resource, { confirm, reason: 'the server of the connector' });
+  // MCP 2025-03-26 fallback: a 401 server without RFC 9728 protected-resource metadata
+  // serves its RFC 8414 authorization-server metadata directly at its origin.
   const challenged = await challengeResource({ resource, fetch: fetchImpl, signal });
   if (challenged.url) wanted.push(challenged.url);
-  else wanted.push(...wellKnownResourceUrls(resource));
+  for (const wk of wellKnownResourceUrls(resource)) {
+    if (!wanted.includes(wk)) wanted.push(wk);
+  }
   const scopes = challenged.scopes ?? [];
   for (const candidate of wanted) {
     const url = await checkDiscoveredAddress(candidate, { confirm, reason: 'the metadata of the server' });
@@ -348,6 +352,14 @@ export async function discoverProtectedResource({ resource, fetch: fetchImpl, co
       scope: scopes.length ? scopes : supported,
     };
   }
+  if (challenged.unauthorized) {
+    return {
+      resource: canonicalUri(resource),
+      authorizationServers: [new URL(resource).origin],
+      scopesSupported: [],
+      scope: scopes,
+    };
+  }
   throw new McpError('This server did not say where its sign-in is.', { code: 'no-metadata' });
 }
 
@@ -360,7 +372,7 @@ async function challengeResource({ resource, fetch: fetchImpl, signal }) {
   try {
     url = new URL(resource);
   } catch {
-    return { url: '', scopes: [] };
+    return { unauthorized: false, url: '', scopes: [] };
   }
   const { response } = await request(url, {
     fetch: fetchImpl,
@@ -368,9 +380,29 @@ async function challengeResource({ resource, fetch: fetchImpl, signal }) {
     headers: { accept: 'application/json, text/event-stream' },
     signal,
   });
-  if (!response || response.status !== 401) return { url: '', scopes: [] };
-  const header = response.headers.get('www-authenticate') ?? '';
-  return { url: resourceMetadataFromChallenge(header), scopes: scopeFromChallenge(header) };
+  if (response?.status === 401) {
+    const header = response.headers.get('www-authenticate') ?? '';
+    return { unauthorized: true, url: resourceMetadataFromChallenge(header), scopes: scopeFromChallenge(header) };
+  }
+  // Streamable HTTP MCP servers may return 200 or 405 on GET and only issue the
+  // Bearer WWW-Authenticate challenge on a JSON-RPC POST request.
+  try {
+    const postResult = await request(url, {
+      fetch: fetchImpl,
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      signal,
+    });
+    if (postResult?.response?.status === 401) {
+      const header = postResult.response.headers.get('www-authenticate') ?? '';
+      return { unauthorized: true, url: resourceMetadataFromChallenge(header), scopes: scopeFromChallenge(header) };
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // Ignore POST probe redirect/network differences and continue with well-known paths.
+  }
+  return { unauthorized: false, url: '', scopes: [] };
 }
 
 /**
@@ -431,7 +463,13 @@ export async function registerClient({ endpoint, redirectUri, clientName = CLIEN
   if (!clientId) {
     throw new McpError('This sign-in server gave no client id.', { code: 'no-client-id' });
   }
-  return { clientId };
+  const clientSecret = typeof document.client_secret === 'string' ? document.client_secret : '';
+  const tokenAuthMethod = typeof document.token_endpoint_auth_method === 'string' ? document.token_endpoint_auth_method : '';
+  return {
+    clientId,
+    ...(clientSecret ? { clientSecret } : {}),
+    ...(tokenAuthMethod ? { tokenAuthMethod } : {}),
+  };
 }
 
 /** The address of the authorization request, with every parameter of it. */
@@ -562,8 +600,22 @@ function tokensFrom(document, { previous = null, now = () => Date.now() } = {}) 
   };
 }
 
+/** Applies confidential client credentials when the DCR response issued a client_secret. */
+function applyClientAuthentication(body, { clientId = '', clientSecret = '', tokenAuthMethod = '' }) {
+  const headers = {};
+  if (!clientSecret) return headers;
+  if (tokenAuthMethod === 'client_secret_basic') {
+    body.delete('client_id');
+    const encoded = `${encodeURIComponent(String(clientId ?? ''))}:${encodeURIComponent(String(clientSecret))}`;
+    headers.authorization = `Basic ${btoa(encoded)}`;
+  } else {
+    body.set('client_secret', String(clientSecret));
+  }
+  return headers;
+}
+
 /** The tokens of a new sign-in. */
-export async function exchangeCode({ tokenEndpoint, code, codeVerifier, clientId, redirectUri, resource, fetch: fetchImpl, confirm = null, now = () => Date.now() }) {
+export async function exchangeCode({ tokenEndpoint, code, codeVerifier, clientId, clientSecret = '', tokenAuthMethod = '', redirectUri, resource, fetch: fetchImpl, confirm = null, now = () => Date.now() }) {
   const url = await checkDiscoveredAddress(tokenEndpoint, { confirm, reason: 'the token endpoint' });
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
@@ -573,11 +625,12 @@ export async function exchangeCode({ tokenEndpoint, code, codeVerifier, clientId
     code_verifier: String(codeVerifier ?? ''),
     resource: String(resource ?? ''),
   });
-  return tokensFrom(await postForm(url, body, { fetch: fetchImpl }), { now });
+  const headers = applyClientAuthentication(body, { clientId, clientSecret, tokenAuthMethod });
+  return tokensFrom(await postForm(url, body, { fetch: fetchImpl, headers }), { now });
 }
 
 /** The tokens of a refresh. */
-export async function refreshAccessToken({ tokenEndpoint, refreshToken, clientId, resource, fetch: fetchImpl, confirm = null, now = () => Date.now(), previousEmail = '' }) {
+export async function refreshAccessToken({ tokenEndpoint, refreshToken, clientId, clientSecret = '', tokenAuthMethod = '', resource, fetch: fetchImpl, confirm = null, now = () => Date.now(), previousEmail = '' }) {
   const url = await checkDiscoveredAddress(tokenEndpoint, { confirm, reason: 'the token endpoint' });
   const body = new URLSearchParams({
     grant_type: 'refresh_token',
@@ -585,9 +638,10 @@ export async function refreshAccessToken({ tokenEndpoint, refreshToken, clientId
     client_id: String(clientId ?? ''),
     resource: String(resource ?? ''),
   });
+  const headers = applyClientAuthentication(body, { clientId, clientSecret, tokenAuthMethod });
   // A server may answer a refresh without a new refresh token, and without
   // saying who the sign-in belongs to: the old ones stay valid then.
-  return tokensFrom(await postForm(url, body, { fetch: fetchImpl }), {
+  return tokensFrom(await postForm(url, body, { fetch: fetchImpl, headers }), {
     now,
     previous: { refresh: String(refreshToken ?? ''), email: String(previousEmail ?? '') },
   });
@@ -598,11 +652,11 @@ export async function refreshAccessToken({ tokenEndpoint, refreshToken, clientId
  * refused with the error the server named, so a dead token is told from a
  * server that is only busy.
  */
-async function postForm(url, body, { fetch: fetchImpl }) {
+async function postForm(url, body, { fetch: fetchImpl, headers = {} }) {
   const { response, text } = await request(url, {
     fetch: fetchImpl,
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', ...headers },
     body: body.toString(),
     timeoutMs: TOKEN_TIMEOUT_MS,
   });

@@ -213,6 +213,7 @@ export async function signOutAuth(id, { expectedGeneration = null, expectedAccou
       accountGeneration,
       signedOut: true,
       tokens: null,
+      clientSecret: '',
       signedOutAt: Date.now(),
     };
     // The record is written first: a write that fails leaves the sign-in as
@@ -251,10 +252,11 @@ export function hasTokens(record) {
   return Boolean(tokens) && typeof tokens.access === 'string' && tokens.access.length > 0;
 }
 
-/** The secrets of a record: the token and the refresh token. */
+/** The secrets of a record: the token, refresh token, and optional DCR client secret. */
 export function secretsOfRecord(record) {
   const secrets = [];
   if (typeof record?.tokens?.access === 'string' && record.tokens.access) secrets.push(record.tokens.access);
   if (typeof record?.tokens?.refresh === 'string' && record.tokens.refresh) secrets.push(record.tokens.refresh);
+  if (typeof record?.clientSecret === 'string' && record.clientSecret) secrets.push(record.clientSecret);
   return secrets;
 }
