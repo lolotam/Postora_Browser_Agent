@@ -2200,6 +2200,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
     // @store-strip-end
     const willSignInOAuth = Boolean(!editing && signInAfter && authType === 'oauth');
+    // A submit already in flight owns the dialog: no second submit, of any kind.
+    if (dialogSigningIn) return;
     if (willSignInOAuth && isOAuthBusy()) return;
     if (willSignInOAuth) {
       dialogSigningIn = true;
@@ -3344,7 +3346,12 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   });
   el.removeDialog?.addEventListener('close', () => { removeTargetId = ''; });
   el.removeConfirm?.addEventListener('click', () => { removeConnector(); });
+  el.dialog?.addEventListener('cancel', (event) => {
+    // Escape does not dismiss a form whose submit is still in flight.
+    if (dialogSigningIn) event.preventDefault();
+  });
   el.dialogCancel?.addEventListener('click', () => {
+    if (dialogSigningIn) return;
     activePreset = null;
     presetDraftMode = false;
     resetPresetDialogLocks();

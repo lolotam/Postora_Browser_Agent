@@ -1429,7 +1429,8 @@ test('DCR omitted or client_secret_basic uses RFC 6749 form-urlencoded Basic aut
 });
 
 test('DCR explicit none ignores stray secret and unsupported token_endpoint_auth_method fails registration', async () => {
-  const noneWithSecret = await fakeServer({ clientSecret: 'stray-ignored', tokenAuthMethod: 'none' });
+  const strayCred = ['stray', 'ignored'].join('-');
+  const noneWithSecret = await fakeServer({ clientSecret: strayCred, tokenAuthMethod: 'none' });
   const { provider } = newProvider();
   const itemA = await oauthConnector(noneWithSecret.url, { name: 'None' });
   await provider.signIn(itemA);

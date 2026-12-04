@@ -627,7 +627,10 @@ function formEncodeCredential(value) {
 /** Applies confidential client credentials when the DCR response issued a client_secret. */
 function applyClientAuthentication(body, { clientId = '', clientSecret = '', tokenAuthMethod = '' }) {
   const headers = {};
-  const method = tokenAuthMethod || (clientSecret ? 'client_secret_basic' : 'none');
+  // Fresh registrations always carry a resolved method. A stored record with a
+  // secret and no method predates that: it was sent in the body, so it keeps
+  // that form on refresh.
+  const method = tokenAuthMethod || (clientSecret ? 'client_secret_post' : 'none');
   if (method === 'none') return headers;
   if (method === 'client_secret_basic') {
     if (!clientSecret) {
