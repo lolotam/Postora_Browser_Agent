@@ -20,8 +20,9 @@ globalThis.chrome = {
 };
 
 const { createAuthProvider } = await import('../src/connectors/auth.js');
-const { readAuthRecord } = await import('../src/connectors/auth-store.js');
-const { privateAddressKind } = await import('../src/connectors/oauth.js');
+const { deleteAuthRecord, invalidationOf, readAuthRecord, signOutAuth } = await import('../src/connectors/auth-store.js');
+const { canonicalUri, privateAddressKind } = await import('../src/connectors/oauth.js');
+const { endpointHash } = await import('../src/connectors/model.js');
 const {
   addConnector,
   readConnectors,
@@ -41,6 +42,15 @@ function fakeClock(start = 1_700_000_000_000) {
       value += ms;
     },
   };
+}
+
+/** A step a test holds open, and the function that lets it go. */
+function gate() {
+  let open;
+  const promise = new Promise((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
 }
 
 /**
@@ -555,4 +565,810 @@ test('a refresh in the background asks nobody and trusts only the sign-in server
   const allowed = async (info) => new URL(info.url).origin === 'http://127.0.0.1:9999';
   await assert.doesNotReject(checkDiscoveredAddress('http://127.0.0.1:9999/token', { confirm: allowed }));
   await assert.rejects(checkDiscoveredAddress('http://127.0.0.1:1111/token', { confirm: allowed }), { code: 'needs-approval' });
+});
+
+// --- the generation of the account ------------------------------------------
+
+test('the caller is asked once the code was exchanged and the record of the new account is stored', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  const seen = [];
+  const remember = async (next) => {
+    seen.push({ tokens: server.state.tokens.length, record: await readAuthRecord(item.id), next });
+  };
+
+  const first = await provider.signIn(item, { beforeCommit: remember });
+
+  assert.equal(seen.length, 1, 'the caller was asked once');
+  assert.equal(seen[0].tokens, 1, 'the code was exchanged for tokens before it');
+  assert.equal(seen[0].record.generation, 1, 'the record of the new account is stored when it is asked');
+  assert.equal(seen[0].record.accountGeneration, 1);
+  assert.equal(seen[0].next.accountGeneration, 1, 'and the stored record is the one it is given');
+  assert.equal(first.authGeneration, 1, 'the first account of a connector is generation 1');
+
+  // A second sign-in: the caller is asked with the record of the second
+  // account already stored, so a result that is refused never clears
+  // anything of the first one.
+  await provider.signIn(item, { beforeCommit: remember });
+
+  assert.equal(seen.length, 2, 'the caller was asked again');
+  assert.equal(seen[1].tokens, 2, 'the second code was exchanged before it');
+  assert.equal(seen[1].record.generation, 2);
+  assert.equal(seen[1].record.accountGeneration, 2, 'and the second account is the one that is stored');
+  assert.equal(seen[1].next.accountGeneration, 2);
+});
+
+test('a sign-in that fails is never asked to clear what the caller keeps for the old account', async () => {
+  const server = await fakeServer({ wrongState: true });
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  let asked = 0;
+
+  await assert.rejects(
+    provider.signIn(item, { beforeCommit: async () => { asked += 1; } }),
+    (error) => error.code === 'bad-state',
+  );
+
+  assert.equal(asked, 0, 'nothing was cleared for a flow that failed');
+  assert.equal(await readAuthRecord(item.id), null, 'and no record of a sign-in was left');
+});
+
+test('a sign-in and a sign-out move the generation of the account on', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  const plain = { id: 'c_plain000001', kind: 'remote', remote: { url: server.url }, auth: { type: 'none', token: '', headers: {}, env: {} } };
+  assert.equal((await provider.state(item)).authGeneration, 0, 'a connector that never signed in has no account');
+  assert.equal((await provider.state(plain)).authGeneration, 0, 'and neither has one that signs in with nothing');
+
+  const first = await provider.signIn(item);
+  assert.equal(first.authGeneration, 1, 'the first sign-in is the first account');
+  assert.equal((await provider.state(item)).authGeneration, 1);
+
+  await provider.signOut(item);
+  assert.equal((await provider.state(item)).authGeneration, 2, 'signing out ends that account');
+
+  const second = await provider.signIn(item);
+  assert.equal(second.authGeneration, 3, 'and the next sign-in is another account');
+  assert.equal((await provider.state(item)).authGeneration, 3);
+});
+
+test('a refresh in the background is the same account, so the generation does not move', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  const first = await provider.signIn(item);
+  const before = await provider.state(item);
+  assert.equal(before.authGeneration, first.authGeneration);
+
+  // The token is at the end of its life, so the next call refreshes it.
+  clock.advance(3700 * 1000);
+  const credential = await provider.credential(item);
+  assert.equal(credential.signedIn, true, 'the token was refreshed');
+  assert.equal(server.state.tokens.length, 2, 'the sign-in server was asked for a new token');
+
+  const after = await provider.state(item);
+  assert.equal(after.signedIn, true);
+  assert.equal(after.authGeneration, before.authGeneration, 'a refresh in the background is not another account');
+});
+
+test('a refresh that fails after another account signed in does not sign that account out', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const held = gate();
+  let reached;
+  const atToken = new Promise((resolve) => { reached = resolve; });
+  const { provider } = newProvider({
+    now: clock.now,
+    fetch: async (input, init) => {
+      if (String(init?.body ?? '').includes('grant_type=refresh_token')) {
+        reached();
+        await held.promise;
+        // The server refuses the refresh of the first account.
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+      return fetch(input, init);
+    },
+  });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  clock.advance(3700 * 1000);
+
+  // The refresh of the first account is on its way, and the second account
+  // signs in while it is.
+  const refreshing = provider.credential(item);
+  await atToken;
+  await provider.signIn(item);
+  const secondToken = server.state.issued.at(-1).access;
+
+  held.open();
+  const failed = await refreshing;
+  assert.equal(failed.signedIn, false, 'the refresh of the first account failed');
+
+  const state = await provider.state(item);
+  assert.equal(state.signedIn, true, 'the account that signed in meanwhile stays signed in');
+  assert.equal(state.authGeneration, 2, 'and it is the second account');
+  const credential = await provider.credential(item);
+  assert.equal(credential.signedIn, true);
+  assert.equal(credential.headers[0].value, `Bearer ${secondToken}`, 'with the token of the second account');
+  assert.ok((await readAuthRecord(item.id)).tokens?.access, 'the record still holds a token');
+});
+
+test('a refresh that comes back after another account signed in is dropped, and that account stays', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const held = gate();
+  let reached;
+  const atToken = new Promise((resolve) => { reached = resolve; });
+  const { provider } = newProvider({
+    now: clock.now,
+    fetch: async (input, init) => {
+      if (String(init?.body ?? '').includes('grant_type=refresh_token')) {
+        reached();
+        await held.promise;
+      }
+      return fetch(input, init);
+    },
+  });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  clock.advance(3700 * 1000);
+
+  const refreshing = provider.credential(item);
+  await atToken;
+  await provider.signIn(item);
+  const secondToken = server.state.issued.at(-1).access;
+
+  held.open();
+  const late = await refreshing;
+  assert.equal(late.signedIn, false, 'the answer of the refresh of the first account is dropped');
+
+  const state = await provider.state(item);
+  assert.equal(state.signedIn, true, 'the account that signed in meanwhile stays signed in');
+  assert.equal(state.authGeneration, 2);
+  const credential = await provider.credential(item);
+  assert.equal(credential.headers[0].value, `Bearer ${secondToken}`, 'with the token of the second account');
+});
+
+test('a refresh in the background while the sign-in window is open does not cost the user the sign-in', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const held = gate();
+  let opened;
+  const windowOpen = new Promise((resolve) => { opened = resolve; });
+  let holdWindow = false;
+  const { provider } = newProvider({
+    now: clock.now,
+    launchWebAuthFlow: async ({ url }) => {
+      if (holdWindow) {
+        opened();
+        await held.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  clock.advance(3700 * 1000);
+
+  // The window of the second sign-in is open.
+  holdWindow = true;
+  let asked = 0;
+  const signingIn = provider.signIn(item, { beforeCommit: async () => { asked += 1; } });
+  await windowOpen;
+
+  // The token of the first account is at the end of its life, and it is
+  // refreshed while the user is still signing in.
+  const refreshed = await provider.credential(item);
+  assert.equal(refreshed.signedIn, true, 'the token of the first account was refreshed');
+  const during = await readAuthRecord(item.id);
+  assert.equal(during.generation, 2, 'the record moved on');
+  assert.equal(during.accountGeneration, 1, 'but it is still the first account');
+
+  held.open();
+  const result = await signingIn;
+  assert.equal(result.signedIn, true, 'the sign-in went through');
+  assert.equal(result.authGeneration, 2);
+  assert.equal(asked, 1, 'and the caller was asked once, when the record was stored');
+  assert.equal((await readAuthRecord(item.id)).accountGeneration, 2);
+});
+
+test('a sign-out while the sign-in window is open refuses the result, and nothing is cleared', async () => {
+  const server = await fakeServer();
+  const held = gate();
+  let opened;
+  const windowOpen = new Promise((resolve) => { opened = resolve; });
+  let holdWindow = false;
+  const { provider } = newProvider({
+    launchWebAuthFlow: async ({ url }) => {
+      if (holdWindow) {
+        opened();
+        await held.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+
+  holdWindow = true;
+  let asked = 0;
+  const signingIn = provider.signIn(item, { beforeCommit: async () => { asked += 1; } });
+  await windowOpen;
+
+  // Another panel signs the connector out while the window is open: the
+  // record of the sign-in goes, and the attempt of this flow — which lives in
+  // the memory of this worker — is still there.
+  await signOutAuth(item.id);
+
+  held.open();
+  await assert.rejects(signingIn, (error) => error.code === 'generation-changed');
+  assert.equal(asked, 0, 'nothing was cleared for a result that was refused');
+  const record = await readAuthRecord(item.id);
+  assert.equal(record.tokens, null, 'the connector stays signed out');
+  assert.equal(record.accountGeneration, 2);
+  assert.equal((await provider.state(item)).signedIn, false);
+});
+
+test('a credential that was decided for one account is refused once another account signed in', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+
+  const first = await provider.credential(item, { expectedAuthGeneration: 1 });
+  assert.equal(first.signedIn, true, 'the credential of the first account is handed out for the first account');
+  assert.equal(first.headers[0].value, `Bearer ${server.state.issued[0].access}`);
+
+  await provider.signIn(item);
+
+  const stale = await provider.credential(item, { expectedAuthGeneration: 1 });
+  assert.equal(stale.signedIn, false, 'the credential of the second account is not handed out for the first');
+  assert.deepEqual(stale.headers, []);
+  assert.equal(stale.error, 'The sign-in of this connector changed.');
+
+  const second = await provider.credential(item, { expectedAuthGeneration: 2 });
+  assert.equal(second.signedIn, true);
+  assert.equal(second.headers[0].value, `Bearer ${server.state.issued[1].access}`, 'the second account gets its own');
+});
+
+test('a token that was refused for one account does not sign the next account out', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  await provider.signIn(item);
+
+  await provider.invalidate(item, { expectedAuthGeneration: 1 });
+
+  const state = await provider.state(item);
+  assert.equal(state.signedIn, true, 'the second account keeps its sign-in');
+  assert.equal(state.authGeneration, 2);
+
+  await provider.invalidate(item, { expectedAuthGeneration: 2 });
+  assert.equal((await provider.state(item)).signedIn, false, 'a refusal of the second account ends it');
+});
+
+// --- the upgrade, a dropped record and the refresh of another account -------
+
+test('a sign-in of the old shape keeps its approval across the upgrade and its refreshes, and the next account is reviewed from the start', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  const registry = createConnectorRegistry({ authProvider: provider, now: clock.now });
+  try {
+    // The record of a connector that signed in before the generation of the
+    // account existed: a generation of its own, and no account at all.
+    local[`connectorAuth.${item.id}`] = {
+      version: 1,
+      connectorId: item.id,
+      generation: 2,
+      resource: canonicalUri(item.remote.url),
+      resourceFull: canonicalUri(item.remote.url),
+      resourceConfirmed: true,
+      issuer: server.issuer,
+      clientId: 'client_of_the_test',
+      endpointHash: await endpointHash(item),
+      tokenEndpoint: `${server.issuer}/token`,
+      authorizationEndpoint: `${server.issuer}/authorize`,
+      scopes: 'files:read',
+      tokens: {
+        access: 'access_of_the_old_shape',
+        refresh: 'refresh_of_the_old_shape',
+        expiresAt: clock.now() + 3600 * 1000,
+        email: 'old@acme.test',
+      },
+      signedOut: false,
+    };
+    // The approval of that account, and the mode the user chose for its tool,
+    // carry no account either.
+    await registry.refresh({});
+    const shown = registry.state().connectors[0];
+    assert.equal(shown.status, 'review', 'nothing is approved in this worker yet');
+    const { revision } = await readConnectors();
+    await updateConnector(item.id, {
+      pinned: { fingerprint: shown.fingerprint, approvedAt: 1, tools: { echo: { enabled: true, access: 'write' } } },
+      toolPrefs: { echo: { enabled: true, access: 'write', reference: shown.fingerprint, mode: 'needs-approval' } },
+    }, { revision });
+
+    await registry.refresh({});
+    const ready = registry.state().connectors[0];
+    assert.equal(ready.approved, true, 'the approval of the old shape is still an approval');
+    assert.equal(ready.status, 'ready');
+    assert.equal(
+      ready.tools.find((tool) => tool.protocolName === 'echo')?.permission,
+      'needs-approval',
+      'and the mode the user chose for its tool is kept',
+    );
+
+    // A refresh in the background is not another account: nothing of the
+    // approval may go because the token was renewed.
+    clock.advance(3700 * 1000);
+    const refreshed = await provider.credential(item);
+    assert.equal(refreshed.signedIn, true, 'the token of the old record is refreshed');
+    const during = await readAuthRecord(item.id);
+    assert.equal(during.generation, 3, 'the record moved on');
+    assert.equal(during.accountGeneration, 0, 'but no account was invented for a record of the old shape');
+    assert.equal((await provider.state(item)).authGeneration, 0);
+    await registry.refresh({});
+    const afterRefresh = registry.state().connectors[0];
+    assert.equal(afterRefresh.approved, true, 'the approval is still there after the refresh');
+    assert.equal(afterRefresh.status, 'ready');
+
+    // The next account is numbered past everything the record of the old
+    // shape went through, and it is reviewed from the start.
+    const next = await provider.signIn(item);
+    assert.ok(next.authGeneration > 2, 'the next account is not the account of the old record');
+    assert.equal(next.authGeneration, 4, 'the refresh moved the record to generation 3, and the next account is past it');
+    await registry.refresh({});
+    const review = registry.state().connectors[0];
+    assert.equal(review.approved, false, 'the approval of the old account is no approval of the next one');
+    assert.equal(review.status, 'review');
+    assert.ok(review.reviewId, 'and the next account has a review of its own');
+  } finally {
+    await registry.close();
+  }
+});
+
+test('a sign-in whose record was dropped while the window was open is refused, and the next sign-in is not the first account again', async () => {
+  const server = await fakeServer();
+  const held = gate();
+  let opened;
+  const windowOpen = new Promise((resolve) => { opened = resolve; });
+  let holdWindow = false;
+  const { provider } = newProvider({
+    launchWebAuthFlow: async ({ url }) => {
+      if (holdWindow) {
+        opened();
+        await held.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+  let asked = 0;
+
+  // The first sign-in of the connector: there is no account yet.
+  holdWindow = true;
+  const signingIn = provider.signIn(item, { beforeCommit: async () => { asked += 1; } });
+  await windowOpen;
+
+  // The record of the connector goes while the window is open.
+  await deleteAuthRecord(item.id);
+
+  held.open();
+  await assert.rejects(signingIn, (error) => error.code === 'generation-changed');
+  assert.equal(asked, 0, 'the caller was never asked to clear anything');
+  assert.equal(await readAuthRecord(item.id), null, 'and no token was stored');
+
+  // The next sign-in is not the first account again: the account that was
+  // dropped keeps its number.
+  const second = await provider.signIn(item);
+  assert.ok(second.authGeneration >= 2, 'the generation of the account that is gone is not handed out again');
+  assert.equal(second.authGeneration, 2);
+  assert.equal((await provider.state(item)).authGeneration, 2);
+});
+
+test('a sign-in whose connector was edited while the window was open is refused', async () => {
+  const server = await fakeServer();
+  const held = gate();
+  let opened;
+  const windowOpen = new Promise((resolve) => { opened = resolve; });
+  let holdWindow = false;
+  const { provider } = newProvider({
+    launchWebAuthFlow: async ({ url }) => {
+      if (holdWindow) {
+        opened();
+        await held.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+  let asked = 0;
+
+  holdWindow = true;
+  const signingIn = provider.signIn(item, { beforeCommit: async () => { asked += 1; } });
+  await windowOpen;
+
+  // The address of the connector is edited while the window is open: the
+  // tokens that come back were made for the address that is gone.
+  const { revision } = await readConnectors();
+  await updateConnector(item.id, { remote: { url: 'https://other.example.com/mcp' } }, { revision });
+
+  held.open();
+  await assert.rejects(signingIn, (error) => error.code === 'generation-changed');
+  assert.equal(asked, 0, 'the caller was never asked to clear anything');
+  assert.equal(await readAuthRecord(item.id), null, 'and no token was stored for the address that is gone');
+  const { items } = await readConnectors();
+  assert.equal(items[0].remote.url, 'https://other.example.com/mcp', 'the connector is left as the edit made it');
+  assert.equal(items[0].enabled, true);
+});
+
+test('a sign-in never reuses the generation of an account whose record was dropped', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  const first = await provider.signIn(item);
+  assert.equal(first.authGeneration, 1, 'the first account of a connector is generation 1');
+
+  // The record goes: the connector was removed and added again, or its
+  // sign-in was dropped.
+  await deleteAuthRecord(item.id);
+  assert.equal(await readAuthRecord(item.id), null);
+
+  const second = await provider.signIn(item);
+  assert.ok(second.authGeneration >= 2, 'the next account is not the first one again');
+  assert.equal(second.authGeneration, 3);
+  assert.equal((await provider.state(item)).authGeneration, 3);
+});
+
+test('a refresh of one account never stands for the refresh of the next one', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const held = gate();
+  let reached;
+  const atToken = new Promise((resolve) => { reached = resolve; });
+  let heldOnce = false;
+  const { provider } = newProvider({
+    now: clock.now,
+    fetch: async (input, init) => {
+      if (!heldOnce && String(init?.body ?? '').includes('grant_type=refresh_token')) {
+        heldOnce = true;
+        reached();
+        await held.promise;
+        // The server refuses the refresh of the first account.
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+      return fetch(input, init);
+    },
+  });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  clock.advance(3700 * 1000);
+
+  // The refresh of the first account is on its way, and it stays there.
+  const refreshing = provider.credential(item);
+  await atToken;
+
+  // The second account signs in with a token that is at the end of its life.
+  server.config.expiresIn = 1;
+  const second = await provider.signIn(item);
+  assert.equal(second.authGeneration, 2);
+  const asked = server.state.tokens.length;
+
+  // Its own refresh is not the one of the first account: it goes through
+  // while that one is still waiting.
+  const credential = await provider.credential(item);
+  assert.equal(credential.signedIn, true, 'the second account refreshed its own token');
+  assert.equal(server.state.tokens.length, asked + 1, 'and the sign-in server was asked for it once');
+  assert.equal(credential.headers[0].value, `Bearer ${server.state.issued.at(-1).access}`);
+
+  // The refresh of the first account fails afterwards, and that is not the
+  // failure of the second one.
+  held.open();
+  const failed = await refreshing;
+  assert.equal(failed.signedIn, false, 'the refresh of the first account failed');
+  const state = await provider.state(item);
+  assert.equal(state.signedIn, true, 'the second account stays signed in');
+  assert.equal(state.authGeneration, 2);
+  assert.ok((await readAuthRecord(item.id)).tokens?.access, 'and its record still holds a token');
+});
+
+// --- a write that fails ------------------------------------------------------
+
+test('a refresh whose record cannot be stored leaves the connector asking to sign in again', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  const stored = await readAuthRecord(item.id);
+  assert.equal(stored.generation, 1);
+  assert.equal(stored.accountGeneration, 1);
+
+  // The token is at the end of its life, so the next call refreshes it, and
+  // the storage refuses the record of the refresh once.
+  clock.advance(3700 * 1000);
+  const realSet = globalThis.chrome.storage.local.set;
+  let failWrite = true;
+  globalThis.chrome.storage.local.set = async (obj) => {
+    if (failWrite) {
+      failWrite = false;
+      throw new Error('the storage is full');
+    }
+    return realSet(obj);
+  };
+  let credential;
+  try {
+    credential = await provider.credential(item);
+  } finally {
+    globalThis.chrome.storage.local.set = realSet;
+  }
+  assert.equal(server.state.tokens.length, 2, 'the sign-in server was asked for a new token');
+  assert.equal(credential.signedIn, false, 'a refresh that could not be stored is a refresh that failed');
+
+  // The sign-out that ends the failed refresh was decided for the record that
+  // is stored, so it reaches it: a floor that had moved past the record would
+  // have refused that sign-out and left an expired token in place for ever.
+  const record = await readAuthRecord(item.id);
+  assert.equal(record.tokens, null, 'the connector asks to sign in again');
+  assert.equal(record.generation, 2);
+  assert.equal(record.accountGeneration, 2);
+  const state = await provider.state(item);
+  assert.equal(state.signedIn, false);
+  assert.equal(state.needsSignIn, true);
+});
+
+test('a removal that fails leaves the record, the generations and the invalidation where they were', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  const before = invalidationOf(item.id);
+
+  const realRemove = globalThis.chrome.storage.local.remove;
+  globalThis.chrome.storage.local.remove = async () => { throw new Error('the storage is locked'); };
+  try {
+    await assert.rejects(deleteAuthRecord(item.id), /the storage is locked/);
+  } finally {
+    globalThis.chrome.storage.local.remove = realRemove;
+  }
+
+  // Nothing was dropped: a refresh that is running may still store its
+  // result, and the next write starts from the record that is there.
+  assert.equal(invalidationOf(item.id), before, 'no refresh was told that the sign-in ended');
+  const stored = await readAuthRecord(item.id);
+  assert.ok(stored.tokens?.access, 'the record is still there');
+  assert.equal(stored.generation, 1);
+  assert.equal(stored.accountGeneration, 1);
+
+  const signedOut = await signOutAuth(item.id, { expectedGeneration: 1 });
+  assert.equal(signedOut.tokens, null, 'a sign-out that was decided for the stored record still reaches it');
+  assert.equal(signedOut.generation, 2);
+  assert.equal(signedOut.accountGeneration, 2);
+});
+
+test('a sign-out whose record cannot be stored leaves the sign-in as it was', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+  const before = invalidationOf(item.id);
+
+  const realSet = globalThis.chrome.storage.local.set;
+  globalThis.chrome.storage.local.set = async () => { throw new Error('the storage is full'); };
+  try {
+    await assert.rejects(signOutAuth(item.id), /the storage is full/);
+  } finally {
+    globalThis.chrome.storage.local.set = realSet;
+  }
+
+  // The sign-out did not happen, so nothing of it may be remembered: a
+  // refresh that is running was not told that the sign-in ended, and the
+  // generations are the ones of the record that is stored.
+  assert.equal(invalidationOf(item.id), before, 'no refresh was told that the sign-in ended');
+  const stored = await readAuthRecord(item.id);
+  assert.ok(stored.tokens?.access, 'the connector is still signed in');
+  assert.equal(stored.generation, 1);
+  assert.equal(stored.accountGeneration, 1);
+  assert.equal((await provider.state(item)).signedIn, true);
+
+  const signedOut = await signOutAuth(item.id, { expectedGeneration: 1 });
+  assert.equal(signedOut.tokens, null, 'the sign-out that was asked for is not lost');
+  assert.equal(signedOut.generation, 2);
+  assert.equal(signedOut.accountGeneration, 2);
+});
+
+// --- the popup that opened meanwhile, and the account of a sign-out ----------
+
+test('a sign-in that is dropped after its callback never ends the popup that opened meanwhile', async () => {
+  const server = await fakeServer();
+  const atExchange = gate();
+  let exchanging;
+  const exchangeReached = new Promise((resolve) => { exchanging = resolve; });
+  let holdExchange = true;
+  const secondWindow = gate();
+  let opened;
+  const secondOpen = new Promise((resolve) => { opened = resolve; });
+  let windows = 0;
+  const { provider } = newProvider({
+    fetch: async (input, init) => {
+      if (holdExchange && String(init?.body ?? '').includes('grant_type=authorization_code')) {
+        holdExchange = false;
+        exchanging();
+        await atExchange.promise;
+      }
+      return fetch(input, init);
+    },
+    launchWebAuthFlow: async ({ url }) => {
+      windows += 1;
+      if (windows === 2) {
+        opened();
+        await secondWindow.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+
+  // The first sign-in is on its way: its callback came back, so its own
+  // attempt is used up, and the code is being exchanged for tokens.
+  const first = provider.signIn(item);
+  await exchangeReached;
+
+  // The record of the connector goes, so the result of the first sign-in is
+  // void, and a second popup opens for the next account while the exchange
+  // of the first one is still waiting.
+  await deleteAuthRecord(item.id);
+  const second = provider.signIn(item);
+  await secondOpen;
+
+  // The first sign-in is refused now. The attempt of the second popup is not
+  // its own, so it has to stay where it is.
+  atExchange.open();
+  await assert.rejects(first, (error) => error.code === 'generation-changed');
+
+  secondWindow.open();
+  const signedIn = await second;
+  assert.equal(signedIn.authGeneration, 2, 'the second sign-in went through, and it is the next account');
+  assert.equal((await provider.state(item)).authGeneration, 2);
+  assert.ok((await readAuthRecord(item.id)).tokens?.access, 'and its token is stored');
+});
+
+test('a sign-out that was decided for an account reaches it after its token was refreshed, and never the next account', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+
+  // The token of the account is refreshed in the background: the record
+  // moves on, the account stays.
+  clock.advance(3700 * 1000);
+  const refreshed = await provider.credential(item);
+  assert.equal(refreshed.signedIn, true, 'the token was refreshed');
+  const during = await readAuthRecord(item.id);
+  assert.equal(during.generation, 2, 'the record moved on');
+  assert.equal(during.accountGeneration, 1, 'and it is still the same account');
+
+  // A sign-out that was decided for the record of before the refresh reaches
+  // nothing any more: the record it was decided for is gone.
+  const stale = await signOutAuth(item.id, { expectedGeneration: 1 });
+  assert.equal(stale.generation, 2, 'the record is left as the refresh stored it');
+  assert.equal(stale.tokens?.access, during.tokens.access);
+
+  // The one that was decided for the account does reach it, whatever its
+  // token did in the meantime.
+  await provider.signOut(item, { expectedAccountGeneration: 1 });
+  const signedOut = await readAuthRecord(item.id);
+  assert.equal(signedOut.tokens, null, 'the account is signed out');
+  assert.equal(signedOut.generation, 3);
+  assert.equal(signedOut.accountGeneration, 2);
+  assert.equal((await provider.state(item)).signedIn, false);
+
+  // The next account signs in, and a sign-out that was decided for the
+  // account before it never reaches it.
+  const next = await provider.signIn(item);
+  assert.equal(next.authGeneration, 3);
+  await provider.signOut(item, { expectedAccountGeneration: 2 });
+  assert.ok((await readAuthRecord(item.id)).tokens?.access, 'the next account keeps its token');
+  assert.equal((await provider.state(item)).authGeneration, 3);
+});
+
+test('a sign-out whose storage write fails leaves an open popup running', async () => {
+  const server = await fakeServer();
+  const held = gate();
+  let opened;
+  const windowOpen = new Promise((resolve) => { opened = resolve; });
+  let holdWindow = false;
+  const { provider } = newProvider({
+    launchWebAuthFlow: async ({ url }) => {
+      if (holdWindow) {
+        holdWindow = false;
+        opened();
+        await held.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+
+  holdWindow = true;
+  const signingIn = provider.signIn(item);
+  await windowOpen;
+
+  const realSet = globalThis.chrome.storage.local.set;
+  let failSet = true;
+  globalThis.chrome.storage.local.set = async (obj) => {
+    if (failSet) {
+      failSet = false;
+      throw new Error('the storage is full');
+    }
+    return realSet(obj);
+  };
+  try {
+    await assert.rejects(provider.signOut(item), /the storage is full/);
+  } finally {
+    globalThis.chrome.storage.local.set = realSet;
+  }
+
+  held.open();
+  const result = await signingIn;
+  assert.equal(result.signedIn, true, 'the open popup still finishes after the failed sign-out');
+  assert.equal(result.authGeneration, 2);
+});
+
+test('a callback of a cancelled popup rejects as no-attempt even after a newer popup opened', async () => {
+  const server = await fakeServer();
+  const firstPopup = gate();
+  const secondPopup = gate();
+  let firstOpened;
+  const onFirstOpen = new Promise((resolve) => { firstOpened = resolve; });
+  let secondOpened;
+  const onSecondOpen = new Promise((resolve) => { secondOpened = resolve; });
+  let windows = 0;
+  const { provider } = newProvider({
+    launchWebAuthFlow: async ({ url }) => {
+      windows += 1;
+      if (windows === 1) {
+        firstOpened();
+        await firstPopup.promise;
+      } else if (windows === 2) {
+        secondOpened();
+        await secondPopup.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+
+  const first = provider.signIn(item);
+  await onFirstOpen;
+
+  // An explicit sign-out cancels the first popup and clears its attempt.
+  await provider.signOut(item);
+
+  // A second popup opens before the first window returns a callback.
+  const second = provider.signIn(item);
+  await onSecondOpen;
+
+  firstPopup.open();
+  await assert.rejects(first, (error) => error.code === 'no-attempt');
+
+  secondPopup.open();
+  const signedIn = await second;
+  assert.equal(signedIn.signedIn, true, 'the second popup keeps its own attempt and completes');
+  assert.equal(signedIn.authGeneration, 2);
 });
