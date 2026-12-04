@@ -174,8 +174,12 @@ function isRedirect(response) {
 export function challengeReason(header) {
   const text = String(header ?? '');
   const pick = (name) => {
-    const match = new RegExp(`${name}="([^"]*)"`, 'i').exec(text) ?? new RegExp(`${name}=([^,\\s]+)`, 'i').exec(text);
-    return match ? match[1] : '';
+    // Whitespace around the equals sign, and escaped quotes inside a quoted
+    // value, are both valid in an authentication parameter.
+    const quoted = new RegExp(`(?:^|[\\s,])${name}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`, 'i').exec(text);
+    if (quoted) return quoted[1].replace(/\\(.)/g, '$1');
+    const bare = new RegExp(`(?:^|[\\s,])${name}\\s*=\\s*([^,\\s"]+)`, 'i').exec(text);
+    return bare ? bare[1] : '';
   };
   const parts = [pick('error'), pick('error_description')].filter(Boolean);
   return parts.join(': ').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
@@ -479,7 +483,7 @@ export class HttpTransport {
       if (status < 200 || status >= 300) {
         await response.body?.cancel?.().catch(() => {});
         if (status === 401) await this.#refused();
-        throw statusError(status, ctx.hadSession, status === 401 ? challengeReason(response.headers?.get?.('www-authenticate')) : '');
+        throw statusError(status, ctx.hadSession, status === 401 ? this.scrub(challengeReason(response.headers?.get?.('www-authenticate'))) : '');
       }
       if (contentType(response).includes('text/event-stream')) {
         // The headers are in, so the quick limit no longer applies: a stream

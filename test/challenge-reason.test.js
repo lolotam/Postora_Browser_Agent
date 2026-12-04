@@ -12,3 +12,11 @@ test('challengeReason shows the error and the description a server gave, and not
   assert.equal(challengeReason('Bearer error=invalid_token').length > 0, true);
   assert.equal(challengeReason(`Bearer error_description="${'a'.repeat(500)}"`).length, 200);
 });
+
+test('challengeReason reads spaces around the equals sign and escaped quotes', () => {
+  assert.equal(
+    challengeReason('Bearer error = "invalid_token" , error_description = "say \\"no\\" now"'),
+    'invalid_token: say "no" now',
+  );
+  assert.equal(challengeReason('Bearer error_description="only this"'), 'only this');
+});

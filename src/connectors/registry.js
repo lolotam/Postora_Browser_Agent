@@ -390,6 +390,7 @@ export class ConnectorRegistry {
         entry.listedAt = this.now();
         entry.status = 'ready';
         entry.error = '';
+        entry.signInReason = '';
       } catch (error) {
         if (seq !== entry.loadSeq || entry.changeSeq !== changeSeq) return entry;
         entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
@@ -399,8 +400,11 @@ export class ConnectorRegistry {
         // A connector that signs in with OAuth and whose sign-in is over
         // asks for a sign-in, not for another try.
         if (error?.code === 'unauthorized' && item.auth?.type === 'oauth') {
+          // A retry that is stopped before the server is asked has no reason of
+          // its own: the one the server gave first stays until a call works.
+          if (error?.reason) entry.signInReason = error.reason;
           entry.status = 'sign-in';
-          entry.error = `This connector has to be signed in again.${error?.reason ? ` The server said: ${error.reason}` : ''}`;
+          entry.error = `This connector has to be signed in again.${entry.signInReason ? ` The server said: ${entry.signInReason}` : ''}`;
         } else {
           entry.status = 'error';
           entry.error = String(error?.message ?? 'The connector could not be reached.');
