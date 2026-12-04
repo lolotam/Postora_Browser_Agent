@@ -511,7 +511,9 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       const buildPatch = (currentItem) => {
         const ownedByCommitted = committedAccountGen !== null && currentItem?.pinned?.authGeneration === committedAccountGen;
         const patch = ownedByCommitted ? {} : { pinned: {}, toolModes: {}, toolPrefs: {} };
-        if (replacingAccount && !ownedByCommitted && Object.hasOwn(currentItem ?? {}, 'accountEmail') && currentItem.accountEmail === priorEmail) {
+        // The email of the previous account goes independently of who owns
+        // the tool approval, unless the user already typed another one.
+        if (replacingAccount && Object.hasOwn(currentItem ?? {}, 'accountEmail') && currentItem.accountEmail === priorEmail) {
           patch.accountEmail = undefined;
         }
         return patch;

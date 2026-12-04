@@ -535,12 +535,10 @@ export function createAuthProvider({
     try {
       const callback = await runFlow(url);
       const attempt = pending.get(item.id);
-      // Only the attempt of this flow goes: a popup that opened meanwhile
-      // keeps its own.
-      if (pending.get(item.id) === currentAttempt) pending.delete(item.id);
-      if (!attempt) {
+      if (attempt !== currentAttempt) {
         throw new McpError('The sign-in is not running any more, so it was cancelled.', { code: 'no-attempt' });
       }
+      pending.delete(item.id);
       const { code } = parseAuthorizationCallback(callback, { expectedState: attempt.state, redirectUri: attempt.redirectUri, expectedIssuer: found.issuer });
       const tokens = await exchangeCode({
         tokenEndpoint: server.token_endpoint,
@@ -609,8 +607,11 @@ export function createAuthProvider({
    * still open for it either.
    */
   async function signOut(item, { expectedGeneration = null, expectedAccountGeneration = null } = {}) {
-    if (expectedGeneration === null && expectedAccountGeneration === null) pending.delete(item.id);
+    const attempt = pending.get(item.id);
     await signOutAuth(item.id, { expectedGeneration, expectedAccountGeneration });
+    if (expectedGeneration === null && expectedAccountGeneration === null && attempt && pending.get(item.id) === attempt) {
+      pending.delete(item.id);
+    }
     return { signedIn: false, needsSignIn: true };
   }
 

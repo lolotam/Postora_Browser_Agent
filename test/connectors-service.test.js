@@ -1358,3 +1358,88 @@ test('an approved list takes no approval that leaves out the review it is waitin
     await server.close();
   }
 });
+
+test('a concurrent approval of the replacement account still drops the previous account email', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    const authProvider = {
+      ...movingAccount(() => authGeneration),
+      signIn: async (item, options) => {
+        authGeneration = 2;
+        await registry.refresh({});
+        await registry.approveList(item.id, registry.state().connectors[0].reviewId, { echo: { enabled: true, access: 'read' } });
+        await options.beforeCommit({ generation: 2, accountGeneration: 2 });
+        return { signedIn: true, authGeneration: 2 };
+      },
+      signOut: async () => { throw new Error('nothing may be signed out here'); },
+    };
+    const registry = newRegistry({ authProvider });
+    const service = createConnectorService({ registry, authProvider });
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const { revision } = await readConnectors();
+    await updateConnector(item.id, {
+      pinned: { fingerprint: 'sha256:old-list', approvedAt: 1, authGeneration: 1, tools: { echo: { enabled: true, access: 'write' } } },
+      toolModes: { echo: 'needs-approval' },
+      accountEmail: 'previous@acme.test',
+    }, { revision });
+
+    await service.signIn(item.id, { clientId: 'client-2' });
+
+    const after = await readConnectors();
+    assert.equal(after.items[0].pinned.authGeneration, 2, 'the approval of the new account stays');
+    assert.equal(after.items[0].toolModes.echo, 'always-allow');
+    assert.equal(after.items[0].accountEmail, undefined, 'and the previous account email is cleared');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a changed list clears the previous review id before the next review id is ready', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const authGeneration = 1;
+    const authProvider = movingAccount(() => authGeneration);
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    const oldReviewId = registry.state().connectors[0].reviewId;
+    assert.ok(oldReviewId);
+
+    server.config.tools = [...server.config.tools, { name: 'third', description: 'New tool.', inputSchema: { type: 'object', properties: {} } }];
+    const heldReview = gate();
+    let reviewReached;
+    const atReviewHash = new Promise((resolve) => { reviewReached = resolve; });
+    const realDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    let holdNextReviewHash = false;
+    globalThis.crypto.subtle.digest = async (...args) => {
+      if (holdNextReviewHash && new TextDecoder().decode(args[1]).includes(`${item.id}|`)) {
+        holdNextReviewHash = false;
+        reviewReached();
+        await heldReview.promise;
+      }
+      return realDigest(...args);
+    };
+    try {
+      holdNextReviewHash = true;
+      const refreshing = registry.refresh({ force: true });
+      await atReviewHash;
+
+      const entry = registry.entries.get(item.id);
+      assert.equal(entry.list.length, 3, 'the new list is published');
+      assert.equal(entry.reviewId, '', 'the previous review id is cleared right away');
+      await assert.rejects(
+        () => registry.approveList(item.id, oldReviewId, { echo: { enabled: true, access: 'read' } }),
+        (error) => error.code === 'list-changed',
+      );
+
+      heldReview.open();
+      await refreshing;
+      assert.ok(entry.reviewId && entry.reviewId !== oldReviewId);
+    } finally {
+      globalThis.crypto.subtle.digest = realDigest;
+    }
+  } finally {
+    await server.close();
+  }
+});

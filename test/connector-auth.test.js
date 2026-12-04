@@ -1283,3 +1283,92 @@ test('a sign-out that was decided for an account reaches it after its token was 
   assert.ok((await readAuthRecord(item.id)).tokens?.access, 'the next account keeps its token');
   assert.equal((await provider.state(item)).authGeneration, 3);
 });
+
+test('a sign-out whose storage write fails leaves an open popup running', async () => {
+  const server = await fakeServer();
+  const held = gate();
+  let opened;
+  const windowOpen = new Promise((resolve) => { opened = resolve; });
+  let holdWindow = false;
+  const { provider } = newProvider({
+    launchWebAuthFlow: async ({ url }) => {
+      if (holdWindow) {
+        holdWindow = false;
+        opened();
+        await held.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+
+  holdWindow = true;
+  const signingIn = provider.signIn(item);
+  await windowOpen;
+
+  const realSet = globalThis.chrome.storage.local.set;
+  let failSet = true;
+  globalThis.chrome.storage.local.set = async (obj) => {
+    if (failSet) {
+      failSet = false;
+      throw new Error('the storage is full');
+    }
+    return realSet(obj);
+  };
+  try {
+    await assert.rejects(provider.signOut(item), /the storage is full/);
+  } finally {
+    globalThis.chrome.storage.local.set = realSet;
+  }
+
+  held.open();
+  const result = await signingIn;
+  assert.equal(result.signedIn, true, 'the open popup still finishes after the failed sign-out');
+  assert.equal(result.authGeneration, 2);
+});
+
+test('a callback of a cancelled popup rejects as no-attempt even after a newer popup opened', async () => {
+  const server = await fakeServer();
+  const firstPopup = gate();
+  const secondPopup = gate();
+  let firstOpened;
+  const onFirstOpen = new Promise((resolve) => { firstOpened = resolve; });
+  let secondOpened;
+  const onSecondOpen = new Promise((resolve) => { secondOpened = resolve; });
+  let windows = 0;
+  const { provider } = newProvider({
+    launchWebAuthFlow: async ({ url }) => {
+      windows += 1;
+      if (windows === 1) {
+        firstOpened();
+        await firstPopup.promise;
+      } else if (windows === 2) {
+        secondOpened();
+        await secondPopup.promise;
+      }
+      const response = await fetch(url);
+      return (await response.json()).url;
+    },
+  });
+  const item = await oauthConnector(server.url);
+
+  const first = provider.signIn(item);
+  await onFirstOpen;
+
+  // An explicit sign-out cancels the first popup and clears its attempt.
+  await provider.signOut(item);
+
+  // A second popup opens before the first window returns a callback.
+  const second = provider.signIn(item);
+  await onSecondOpen;
+
+  firstPopup.open();
+  await assert.rejects(first, (error) => error.code === 'no-attempt');
+
+  secondPopup.open();
+  const signedIn = await second;
+  assert.equal(signedIn.signedIn, true, 'the second popup keeps its own attempt and completes');
+  assert.equal(signedIn.authGeneration, 2);
+});

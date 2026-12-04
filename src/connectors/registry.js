@@ -367,6 +367,7 @@ export class ConnectorRegistry {
         const nextList = Array.isArray(list) ? list : [];
         const nextFingerprint = await fingerprintTools(nextList);
         if (seq !== entry.loadSeq) return entry;
+        if (entry.listFingerprint !== nextFingerprint) entry.reviewId = '';
         entry.list = nextList;
         entry.listFingerprint = nextFingerprint;
         entry.listedAt = this.now();
@@ -376,6 +377,7 @@ export class ConnectorRegistry {
         if (seq !== entry.loadSeq) return entry;
         entry.list = [];
         entry.listFingerprint = '';
+        entry.reviewId = '';
         // A connector that signs in with OAuth and whose sign-in is over
         // asks for a sign-in, not for another try.
         if (error?.code === 'unauthorized' && item.auth?.type === 'oauth') {
@@ -530,6 +532,7 @@ export class ConnectorRegistry {
       // copy: the tools of this connector are off until the list is fetched
       // again and compared.
       entry.approved = false;
+      entry.reviewId = '';
       entry.listedAt = 0;
       entry.tools = [];
       this.build();
@@ -543,6 +546,7 @@ export class ConnectorRegistry {
     entry.listFingerprint = fingerprint;
     entry.listedAt = this.now();
     entry.approved = false;
+    entry.reviewId = '';
     entry.status = 'review';
     this.buildEntryTools(entry);
     const nextReviewId = await this.issueReviewId(entry);
