@@ -171,7 +171,7 @@ function isRedirect(response) {
  * header: the `error` and the `error_description` only, short, and with no
  * control characters. It holds no secret: the header is the server's words.
  */
-export function challengeReason(header) {
+export function challengeReason(header, scrub = (text) => text) {
   const text = String(header ?? '');
   const pick = (name) => {
     // Whitespace around the equals sign, and escaped quotes inside a quoted
@@ -181,7 +181,9 @@ export function challengeReason(header) {
     const bare = new RegExp(`(?:^|[\\s,])${name}\\s*=\\s*([^,\\s"]+)`, 'i').exec(text);
     return bare ? bare[1] : '';
   };
-  const parts = [pick('error'), pick('error_description')].filter(Boolean);
+  // The values are scrubbed whole, before they are cut: a token that was
+  // echoed is never left half in the text.
+  const parts = [pick('error'), pick('error_description')].filter(Boolean).map((part) => scrub(part));
   return parts.join(': ').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
 }
 
@@ -483,7 +485,7 @@ export class HttpTransport {
       if (status < 200 || status >= 300) {
         await response.body?.cancel?.().catch(() => {});
         if (status === 401) await this.#refused();
-        throw statusError(status, ctx.hadSession, status === 401 ? this.scrub(challengeReason(response.headers?.get?.('www-authenticate'))) : '');
+        throw statusError(status, ctx.hadSession, status === 401 ? challengeReason(response.headers?.get?.('www-authenticate'), (text) => this.scrub(text)) : '');
       }
       if (contentType(response).includes('text/event-stream')) {
         // The headers are in, so the quick limit no longer applies: a stream

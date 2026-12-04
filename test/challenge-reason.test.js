@@ -20,3 +20,9 @@ test('challengeReason reads spaces around the equals sign and escaped quotes', (
   );
   assert.equal(challengeReason('Bearer error_description="only this"'), 'only this');
 });
+
+test('challengeReason scrubs each value before it is cut', () => {
+  const secret = 'tok-' + 'z'.repeat(300);
+  const out = challengeReason(`Bearer error_description="rejected ${secret}"`, (text) => text.split(secret).join('[redacted]'));
+  assert.equal(out, 'rejected [redacted]');
+});
