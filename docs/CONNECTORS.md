@@ -127,8 +127,8 @@ run without a card.
 
 | Permission | Supervised | Auto | Full access |
 |---|---|---|---|
-| **Always allow (reads only)** — the mark you give a tool yourself | No card | No card | No card |
-| **Needs approval** | Card | Card | No card, up to 64 KB of arguments |
+| **Always allow (reads only)** — a remote tool you marked Reads only, from an approved list, with 2 KB of arguments or less, and **Ask before every call** off | No card | No card | No card |
+| **Needs approval** | Card | Card | No card, up to 64 KB of arguments, when **Ask before every call** is off |
 | **Always ask** | Card | Card | Card |
 | **Blocked** | Not offered | Not offered | Not offered |
 
@@ -142,10 +142,13 @@ run without a card.
   the destination, the tool and the arguments in full. Press **Allow once** or
   **Deny**. An answer covers one call. A different connector, address, tool,
   list or arguments needs a new card.
-- **Full access covers the browser, never a server you added.** A tool set to
-  **Always ask** still asks in Full access, and so does every local call.
-  (Full access still skips the card for the existing local tools of the private
-  build, such as PowerShell. That is a separate decision of the owner.)
+- **Full access never skips the card for a tool set to Always ask, or for any
+  local connector.** On a remote server you added, it skips the card only for
+  **Always allow (reads only)** (2 KB of arguments or less, **Ask before every
+  call** off) and for **Needs approval** (64 KB of arguments or less, **Ask
+  before every call** off). (Full access still skips the card for the existing
+  local tools of the private build, such as PowerShell. That is a separate
+  decision of the owner.)
 - Arguments over 64 KB (`CONNECTOR_ARGS_MAX_BYTES`) are refused before any
   permission is looked at, because a card never cuts what you approve. That
   holds for **Needs approval** in Full access as well.
@@ -426,8 +429,8 @@ These limits are known and open (see issue #99 on GitHub):
 
 | الصلاحية | إشراف | تلقائي | وصول كامل |
 |---|---|---|---|
-| **سماح دائماً (بيقرأ بس)** — العلامة اللي إنت اللي بتحطها | من غير بطاقة | من غير بطاقة | من غير بطاقة |
-| **يحتاج موافقة** | بطاقة | بطاقة | من غير بطاقة، لحد 64 كيلوبايت وسائط |
+| **سماح دائماً (بيقرأ بس)** — أداة بعيدة علّمتها «بيقرأ بس»، من قائمة معتمدة، ووسائطها 2 كيلوبايت أو أقل، و«اسأل قبل كل نداء» مقفول | من غير بطاقة | من غير بطاقة | من غير بطاقة |
+| **يحتاج موافقة** | بطاقة | بطاقة | من غير بطاقة، لحد 64 كيلوبايت وسائط، و«اسأل قبل كل نداء» مقفول |
 | **اسأل دائماً** | بطاقة | بطاقة | بطاقة |
 | **محظور** | مش متاحة | مش متاحة | مش متاحة |
 
@@ -440,10 +443,12 @@ These limits are known and open (see issue #99 on GitHub):
 - البطاقة بتقول **اسمح بهذا الإجراء؟** وبتعرض اسم الموصّل ونوعه، والوجهة،
   والأداة، والوسائط كاملة. اضغط **اسمح مرة واحدة** أو **ارفض**. الإجابة بتخص
   نداء واحد. موصّل أو عنوان أو أداة أو قائمة أو وسائط مختلفة محتاجة بطاقة جديدة.
-- **الوصول الكامل بيغطّي المتصفح، مش خادم إنت ضفته.** الأداة اللي متضبططة على
-  **اسأل دائماً** لسه بتسأل في الوصول الكامل، وكل نداء محلي كمان. (الوصول
-  الكامل لسه بيعدّي أدوات النسخة الخاصة الموجودة من قبل، زي PowerShell، من
-  غير بطاقة. دا قرار منفصل من المالك.)
+- **الوصول الكامل عمره ما بيعدّي البطاقة لأداة متضبططة على «اسأل دائماً»، ولا
+  لأي نداء لموصّل محلي.** على خادم بعيد إنت ضفته، بيعدّي البطاقة بس لـ
+  **سماح دائماً (بيقرأ بس)** (2 كيلوبايت وسائط أو أقل، و«اسأل قبل كل نداء»
+  مقفول) ولـ **يحتاج موافقة** (64 كيلوبايت وسائط أو أقل، و«اسأل قبل كل نداء»
+  مقفول). (الوصول الكامل لسه بيعدّي أدوات النسخة الخاصة الموجودة من قبل، زي
+  PowerShell، من غير بطاقة. دا قرار منفصل من المالك.)
 - الوسائط اللي فوق 64 كيلوبايت (`CONNECTOR_ARGS_MAX_BYTES`) بتترفض قبل ما
   أي صلاحية تتراجع، لأن البطاقة ما بتقصّش اللي بتوافق عليه. ده بيسري كمان على
   **يحتاج موافقة** في الوصول الكامل.

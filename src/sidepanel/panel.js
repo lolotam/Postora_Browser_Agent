@@ -1724,7 +1724,11 @@ function submitComposer(text, { tabId, signal, expectedSessionId } = {}) {
   const options = { signal, expectedSessionId };
   let sent;
   if (ui.question) {
-    sent = send({ type: 'answer', ...message }, options);
+    // The answer names the chat it was written for, and the question of
+    // the worker it answers: an answer that was made for a question that
+    // is over answers nothing.
+    options.expectedSessionId = expectedSessionId || ui.questionSessionId || ui.currentSessionId || undefined;
+    sent = send({ type: 'answer', ...message, ...(ui.workerAskId ? { askId: ui.workerAskId } : {}) }, options);
   } else if (ui.running) {
     sent = send({ type: 'steer', ...message, mode: settings?.steerMode ?? 'next-step' }, options);
   } else {
@@ -1766,7 +1770,11 @@ function sendVoiceMessage(text, { tabId, signal, expectedSessionId } = {}) {
   if (answering && ui.answering === questionId) return Promise.resolve(false);
   if (answering) ui.answering = questionId;
   if (ui.question) {
-    sent = send({ type: 'answer', ...message }, options);
+    // The answer names the chat it was spoken for, and the question of
+    // the worker it answers: an answer that was made for a question that
+    // is over answers nothing.
+    options.expectedSessionId = expectedSessionId || ui.questionSessionId || ui.currentSessionId || undefined;
+    sent = send({ type: 'answer', ...message, ...(ui.workerAskId ? { askId: ui.workerAskId } : {}) }, options);
   } else if (ui.running) {
     sent = send({ type: 'steer', ...message, mode: settings?.steerMode ?? 'next-step' }, options);
   } else {

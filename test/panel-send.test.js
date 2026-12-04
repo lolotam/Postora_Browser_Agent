@@ -687,6 +687,34 @@ test('an option of a chat the user moved on from answers nothing', async () => {
   assert.equal(context.ui.question, 'Pick an account', 'and the question it was drawn for stays');
 });
 
+test('an answer written in the composer names the question of the worker it answers', async () => {
+  const posted = [];
+  const app = panel({ postMessage: (message) => posted.push(message) });
+  app.ui.question = 'Which one do you mean?';
+  app.ui.questionId = 1;
+  app.ui.workerAskId = 'ask_9';
+
+  await app.submitComposer('the first one');
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'answer');
+  assert.equal(posted[0].text, 'the first one');
+  assert.equal(posted[0].askId, 'ask_9', 'the answer names the question it was written for');
+});
+
+test('an answer written for a question the worker did not number carries no id', async () => {
+  const posted = [];
+  const app = panel({ postMessage: (message) => posted.push(message) });
+  app.ui.question = 'Which one do you mean?';
+  app.ui.questionId = 1;
+
+  await app.submitComposer('the first one');
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'answer');
+  assert.equal('askId' in posted[0], false, 'a question without an id of the worker is answered without one');
+});
+
 // The question and its answer of the worker session, with the runner mocked.
 const runnerSource = fs.readFileSync(new URL('../src/background/session-runner.js', import.meta.url), 'utf8');
 // The two methods are put side by side in one object literal, so they need a

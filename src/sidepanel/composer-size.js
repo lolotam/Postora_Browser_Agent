@@ -9,6 +9,15 @@ export function bindComposerSize(input) {
     // A wrapped placeholder must not make an empty draft taller than its
     // minimum. Measure actual text only; CSS owns the empty-state height.
     const height = input.value === '' ? 0 : input.scrollHeight;
+    // A tab that is in the background is throttled: a transition that
+    // starts there never settles in time, so the height is written at
+    // once and nothing is left to animate.
+    if (input.ownerDocument?.hidden) {
+      input.style.height = `${height}px`;
+      void input.offsetHeight;
+      input.style.transition = transition;
+      return;
+    }
     input.style.height = `${previous}px`;
     // Commit the old height before the CSS transition to the content height.
     void input.offsetHeight;

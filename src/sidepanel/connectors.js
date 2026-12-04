@@ -890,16 +890,29 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       renderList();
     } catch (error) {
       await refresh();
-      if (createdId) {
+      if (createdId && canTakeFocus(createdId)) {
         await openConnector(createdId);
         show(el.detailError, messageOf(error));
       } else {
+        // The page of another connector, and a review the user is looking
+        // at or is approving, are never taken over: the failure is said on
+        // the list, and the connector that failed stays saved.
         show(el.error, messageOf(error));
       }
     } finally {
       connectingPreset = '';
       renderList();
     }
+  }
+
+  /**
+   * Whether the page may be brought to this connector now.
+   *
+   * The page of another connector, and a review the user is looking at or
+   * is approving, are never taken over.
+   */
+  function canTakeFocus(id) {
+    return !approvingReview && !reviewing && (!state.current || state.current === id);
   }
 
   /**
@@ -924,12 +937,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const entry = reviewByConnector.get(id);
     const tools = entry?.tools ?? [];
     if (!tools.length || !entry?.reviewId) return;
-    // The page of another connector, and a review the user is looking at or
-    // is approving, are never taken over: the connector that was just set up
-    // stays saved with its list waiting, and the user opens it when they are
-    // ready. Only a list that waits for the user and has the page to itself
-    // brings the page to this connector.
-    if (approvingReview || reviewing || (state.current && state.current !== id)) return;
+    // The connector that was just set up stays saved with its list waiting,
+    // and the user opens it when they are ready. Only a list that waits for
+    // the user and has the page to itself brings the page to this connector.
+    if (!canTakeFocus(id)) return;
     state.current = id;
     state.review = entry;
     state.choices = { ...choicesOf(tools), ...dirtyChoicesOf(id, tools) };
@@ -2033,8 +2044,16 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
           showCatalogTab('connected');
         } catch (error) {
           await refresh();
-          await openConnector(createdId);
-          show(el.detailError, messageOf(error));
+          if (canTakeFocus(createdId)) {
+            await openConnector(createdId);
+            show(el.detailError, messageOf(error));
+          } else {
+            // The page of another connector, and a review the user is
+            // looking at or is approving, are never taken over: the
+            // failure is said on the list, and the connector that failed
+            // stays saved.
+            show(el.error, messageOf(error));
+          }
           return;
         }
       } else if (!editing && createdId && presetSetup && token) {
@@ -2043,8 +2062,16 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
           showCatalogTab('connected');
         } catch (error) {
           await refresh();
-          await openConnector(createdId);
-          show(el.detailError, messageOf(error));
+          if (canTakeFocus(createdId)) {
+            await openConnector(createdId);
+            show(el.detailError, messageOf(error));
+          } else {
+            // The page of another connector, and a review the user is
+            // looking at or is approving, are never taken over: the
+            // failure is said on the list, and the connector that failed
+            // stays saved.
+            show(el.error, messageOf(error));
+          }
           return;
         }
       }

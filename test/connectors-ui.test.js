@@ -2347,3 +2347,55 @@ test('an edit made for a list is gone when a tool changes its hint or the destin
   await ui.openConnector('c_1');
   assert.equal(ui.state.choices.echo.enabled, true, 'an edit for another destination is gone');
 });
+
+test('a sign-in that fails while the user reviews another connector never takes the page over', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_b', name: 'Beta', enabled: true, approved: false, status: 'review' }),
+    connector({ id: 'c_a', name: 'Postora Work', address: 'https://api.postora.cloud/functions/v1/mcp', enabled: false, approved: false, status: 'off' }),
+  ];
+  worker.state.toolsBy = {
+    c_a: [tool({ name: 'list_posts', protocolName: 'list_posts', hint: true })],
+    c_b: [tool({ name: 'search', protocolName: 'search' })],
+  };
+  worker.state.reviewIdBy = { c_a: 'rv_a', c_b: 'rv_b' };
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    // The worker writes every call down before it answers, and this one
+    // fails.
+    if (type === 'connectors-signin') {
+      worker.calls.push({ type, payload });
+      throw new Error('The sign-in did not work.');
+    }
+    return inner(type, payload);
+  };
+  const port = fakePort();
+  const { document, ui } = makePage({ ...worker, request }, { connectConfirmPort: () => port });
+  await ui.refresh();
+  await ui.openConnector('c_b');
+  document.getElementById('connectorReview').dispatch('click');
+  assert.equal(document.getElementById('connectorReviewDialog').open, true, 'the review of Beta is open');
+
+  // Alpha is set up from the catalog while the user looks at Beta, and
+  // its sign-in fails.
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+  await tick();
+  await tick();
+
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-signin'), true, 'Alpha was asked to sign in');
+  assert.equal(ui.state.current, 'c_b', 'the page stays on the connector the user is reviewing');
+  assert.equal(ui.state.review.id, 'c_b', 'the list of Beta is still the list of the page');
+  assert.equal(ui.state.review.reviewId, 'rv_b', 'and it is still the list that was reviewed');
+  assert.equal(document.getElementById('connectorReviewDialog').open, true, 'the review of Beta is still open');
+  assert.deepEqual(
+    document.getElementById('connectorReviewTools').children.map((one) => one.dataset.tool),
+    ['search'],
+    'the review still shows the tools of Beta',
+  );
+  assert.equal(document.getElementById('connectorsError').hidden, false, 'the failure is said on the list');
+  assert.match(document.getElementById('connectorsError').textContent, /sign-in did not work/);
+});

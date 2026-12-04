@@ -270,6 +270,9 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
           pinned: {},
           toolModes: {},
           toolPrefs: {},
+          // An email the user typed belonged to the account that is gone:
+          // the next account shows its own.
+          accountEmail: undefined,
         }, { revision: patch.revision });
       } else {
         // A connector that signs in with nothing keeps what the user chose:
@@ -458,13 +461,41 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       throw error;
     }
     const result = await auth.signIn(item, { clientId: client });
+    // An authorization that replaces another one may be another account of
+    // the same server, and it may answer with the very same list: the
+    // approval, the modes and the preferences of the tools of the account
+    // that was signed in before never carry over to it. An email the user
+    // typed stays: it was typed before this sign-in, and it is not the
+    // email of an account.
+    const { revision } = await readConnectors();
+    await updateConnector(wanted, { pinned: {}, toolModes: {}, toolPrefs: {} }, { revision });
     return { ...(await withConnector(wanted)), signIn: result };
   }
 
-  /** Signs a connector out: the token goes, and the page says so. */
+  /**
+   * Signs a connector out: the token goes, and the page says so.
+   *
+   * The sign-in that is gone is not the sign-in the approval was given
+   * to: the next sign-in may be another account of the same server, and it
+   * may answer with the very same list. The approval, the modes and the
+   * preferences of the tools go with the sign-in, and so does an email the
+   * user typed for that account — the next account shows its own.
+   */
   async function signOut(id) {
     const wanted = connectorId(id);
     const item = await connectorOf(wanted);
+    const { revision } = await readConnectors();
+    await updateConnector(wanted, {
+      enabled: false,
+      pinned: {},
+      toolModes: {},
+      toolPrefs: {},
+      accountEmail: undefined,
+    }, { revision });
+    // The connector is off, so the registry lets go of what it held: no
+    // session stays open for a connector that is signed out.
+    await registry.refreshOne(wanted, { force: false, connect: false });
+    await registry.closeClient(wanted);
     await auth.signOut(item);
     return withConnector(wanted);
   }

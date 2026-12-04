@@ -274,6 +274,9 @@ async function updateItem(id, patch, revision, guard) {
     // The modes of the tools belonged to the tools of the old destination:
     // a tool of the new one is not the tool the user chose a mode for.
     delete next.toolModes;
+    // And so do the preferences: a choice that was made for the tools of
+    // the old destination is no choice for the tools of the new one.
+    next.toolPrefs = {};
     // New credentials in the same change are the user's own and stay; only
     // the old ones are blanked.
   }
@@ -296,8 +299,9 @@ async function updateItem(id, patch, revision, guard) {
   }
   // The alias of a tool is derived again, so one that came from a file is
   // never trusted. The list a preference came from is kept, so a change of
-  // one tool does not drop the mark of the others.
-  if (patch.toolPrefs !== undefined) next.toolPrefs = normalizeToolPrefs(patch.toolPrefs, current.slug, current.toolPrefs);
+  // one tool does not drop the mark of the others. A new destination is no
+  // change of one tool: nothing of the old destination is kept.
+  if (patch.toolPrefs !== undefined) next.toolPrefs = normalizeToolPrefs(patch.toolPrefs, current.slug, destinationChanged ? {} : current.toolPrefs);
   // A change that leaves the connector incomplete is refused, so a broken
   // item never reaches the list.
   const clean = normalizeConnector(next);

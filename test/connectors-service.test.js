@@ -348,6 +348,7 @@ test('accountEmail persists across add/update and an OAuth disconnect clears the
   assert.equal(items[0].pinned.fingerprint, '', 'the approval of the old account is gone');
   assert.equal(items[0].toolModes, undefined, 'the modes of the tools are gone');
   assert.deepEqual(items[0].toolPrefs, {}, 'the preferences of the tools are gone');
+  assert.equal(items[0].accountEmail, undefined, 'and so is the email the user typed for that account');
 });
 
 test('a disconnect of a connector that signs in with nothing keeps its approval', async () => {
@@ -403,13 +404,13 @@ test('a new key on the same address takes the approval and the modes of the tool
   const server = await startFakeMcpServer();
   try {
     const service = newService();
-    const { connectors } = await service.add({ name: 'Acme', address: server.url, authType: 'bearer', token: 'first-key', confirmed: true });
+    const { connectors } = await service.add({ name: 'Acme', address: server.url, authType: 'bearer', token: 'alpha', confirmed: true });
     const id = connectors[0].id;
     const review = await service.review(id);
     await service.approve(id, review.reviewId, { echo: { enabled: true, access: 'write', permission: 'needs-approval' } });
 
     const list = await service.list();
-    await service.update(id, { revision: list.revision, token: 'second-key' });
+    await service.update(id, { revision: list.revision, token: 'beta' });
 
     const { items } = await readConnectors();
     assert.equal(items[0].pinned.fingerprint, '', 'the approval of the old key is gone');
@@ -418,6 +419,59 @@ test('a new key on the same address takes the approval and the modes of the tool
   } finally {
     await server.close();
   }
+});
+
+test('a sign-out, and a sign-in that replaces it, take the approval and the modes of the tools away', async () => {
+  const authProvider = {
+    state: async () => ({
+      method: 'oauth',
+      signedIn: true,
+      needsSignIn: false,
+      signedOut: false,
+      issuer: 'https://auth.acme.test',
+      clientId: 'client-1',
+      expiresAt: 0,
+      email: 'token@acme.test',
+    }),
+    secretsFor: async () => [],
+    signIn: async () => ({ ok: true }),
+    signOut: async () => {},
+  };
+  const registry = newRegistry({ authProvider });
+  const service = createConnectorService({ registry, authProvider });
+  const { connectors, revision } = await service.add({
+    name: 'Acme',
+    address: 'https://acme.test/mcp',
+    authType: 'oauth',
+    accountEmail: 'typed@acme.test',
+  });
+  const id = connectors[0].id;
+  // The account that is signed in now was given the list: it is pinned, and
+  // a tool of it runs without a card in Full access.
+  const given = {
+    enabled: true,
+    pinned: { fingerprint: 'sha256:list', approvedAt: 1, tools: { echo: { enabled: true, access: 'write' } } },
+    toolPrefs: { echo: { enabled: true, access: 'write', reference: 'sha256:list', mode: 'needs-approval' } },
+    toolModes: { echo: 'needs-approval' },
+  };
+  await updateConnector(id, given, { revision });
+
+  await service.signOut(id);
+  const afterOut = await readConnectors();
+  assert.equal(afterOut.items[0].enabled, false, 'the connector is switched off');
+  assert.equal(afterOut.items[0].pinned.fingerprint, '', 'the approval of the account that signed out is gone');
+  assert.equal(afterOut.items[0].toolModes, undefined, 'the modes of the tools are gone');
+  assert.deepEqual(afterOut.items[0].toolPrefs, {}, 'the preferences of the tools are gone');
+  assert.equal(afterOut.items[0].accountEmail, undefined, 'and so is the email the user typed for that account');
+
+  // The next account is given the very same list, and the user signs in.
+  await updateConnector(id, given, { revision: afterOut.revision });
+  await service.signIn(id, { clientId: 'client-2' });
+
+  const afterIn = await readConnectors();
+  assert.equal(afterIn.items[0].pinned.fingerprint, '', 'a sign-in that replaces another never keeps its approval');
+  assert.equal(afterIn.items[0].toolModes, undefined, 'nor the modes of its tools');
+  assert.deepEqual(afterIn.items[0].toolPrefs, {}, 'nor the preferences of its tools');
 });
 
 test('the email of an OAuth sign-in is shown until the user types or clears one', async () => {
