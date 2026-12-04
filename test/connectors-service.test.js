@@ -1493,3 +1493,62 @@ test('an older tools-changed update never overwrites a newer review id on the sa
     await server.close();
   }
 });
+
+test('two tools-changed updates whose fingerprints finish out of order keep the newer list and review', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const authGeneration = 1;
+    const authProvider = movingAccount(() => authGeneration);
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    const entry = registry.entries.get(item.id);
+    const client = entry.client;
+
+    const heldAlpha = gate();
+    const heldBeta = gate();
+    let alphaReached;
+    const onAlphaHash = new Promise((resolve) => { alphaReached = resolve; });
+    let betaReached;
+    const onBetaHash = new Promise((resolve) => { betaReached = resolve; });
+    const realDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    globalThis.crypto.subtle.digest = async (...args) => {
+      const payload = new TextDecoder().decode(args[1]);
+      if (payload.includes('"alpha"')) {
+        alphaReached();
+        await heldAlpha.promise;
+      } else if (payload.includes('"beta"')) {
+        betaReached();
+        await heldBeta.promise;
+      }
+      return realDigest(...args);
+    };
+    try {
+      const firstList = [{ name: 'alpha', description: 'First list.', inputSchema: { type: 'object', properties: {} } }];
+      const secondList = [{ name: 'beta', description: 'Second list.', inputSchema: { type: 'object', properties: {} } }];
+
+      // The first update arrives and pauses while hashing "alpha".
+      const firstUpdate = registry.handleToolsChanged(entry, firstList, 'changed', { client, authGeneration });
+      await onAlphaHash;
+
+      // The second update arrives later and pauses while hashing "beta".
+      const secondUpdate = registry.handleToolsChanged(entry, secondList, 'changed', { client, authGeneration });
+      await onBetaHash;
+
+      // The older fingerprint resolves FIRST; it must not drop or preempt
+      // the newer "beta" update still hashing.
+      heldAlpha.open();
+      await firstUpdate;
+      assert.notEqual(entry.list[0]?.name, 'alpha', 'the older update did not publish over the newer one');
+
+      heldBeta.open();
+      await secondUpdate;
+      assert.equal(entry.list[0]?.name, 'beta', 'the newer update publishes its list');
+      assert.ok(entry.reviewId, 'and its own review id');
+    } finally {
+      globalThis.crypto.subtle.digest = realDigest;
+    }
+  } finally {
+    await server.close();
+  }
+});

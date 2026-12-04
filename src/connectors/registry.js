@@ -162,9 +162,11 @@ export class ConnectorRegistry {
             // A connector that did not answer is not trusted with the old
             // state: its tools are off until it answers.
             entry.loadSeq += 1;
+            entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
             entry.status = 'error';
             entry.error = 'The connector did not answer in time.';
             entry.approved = false;
+            entry.reviewId = '';
             entry.list = [];
             entry.listFingerprint = '';
             entry.listedAt = 0;
@@ -240,6 +242,8 @@ export class ConnectorRegistry {
         skipped: [],
         baseSkipped: [],
         loadSeq: 0,
+        changeSeq: 0,
+        reviewSeq: 0,
         // The channel of a local connector, when there is one.
         localTransport: null,
         // @store-strip-start
@@ -279,6 +283,7 @@ export class ConnectorRegistry {
       // stands for the new one. It is cleared here, before anything else is
       // awaited, so a review of the old account can never be approved while
       // this load is still running.
+      entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.approved = false;
       entry.reviewId = '';
       entry.list = [];
@@ -312,6 +317,7 @@ export class ConnectorRegistry {
       // A program of a local connector stops with the switch.
       if (item.kind === 'local') await this.stopLocal(item.id);
       // @store-strip-end
+      entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.list = [];
       entry.listFingerprint = '';
       entry.approved = false;
@@ -332,9 +338,12 @@ export class ConnectorRegistry {
       entry.signature = signature;
       // A new client has not listed anything: what the old one listed is not
       // the list of this one.
+      entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.listedAt = 0;
       entry.list = [];
       entry.listFingerprint = '';
+      entry.approved = false;
+      entry.reviewId = '';
     }
     // The secrets of the connector are read again: a token that was refreshed
     // or signed out since the last time has to be taken out of the results.
@@ -346,6 +355,7 @@ export class ConnectorRegistry {
     // never starts a program: a connector whose program does not run offers
     // no tools at all, and the agent is told that it is not running.
     if (item.kind === 'local' && !this.localRuns.has(item.id)) {
+      entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.list = [];
       entry.listFingerprint = '';
       entry.listedAt = 0;
@@ -368,6 +378,7 @@ export class ConnectorRegistry {
         const nextFingerprint = await fingerprintTools(nextList);
         if (seq !== entry.loadSeq) return entry;
         if (entry.listFingerprint !== nextFingerprint) entry.reviewId = '';
+        entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
         entry.list = nextList;
         entry.listFingerprint = nextFingerprint;
         entry.listedAt = this.now();
@@ -375,6 +386,7 @@ export class ConnectorRegistry {
         entry.error = '';
       } catch (error) {
         if (seq !== entry.loadSeq) return entry;
+        entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
         entry.list = [];
         entry.listFingerprint = '';
         entry.reviewId = '';
@@ -401,10 +413,9 @@ export class ConnectorRegistry {
     // The review id covers the hints of the tools that are shown, so it is
     // issued after the tools were built.
     if (!entry.approved && entry.list.length) {
-      const reviewedList = entry.list;
-      const reviewedFingerprint = entry.listFingerprint;
+      const reviewSeq = entry.reviewSeq;
       const nextReviewId = await this.issueReviewId(entry);
-      if (seq !== entry.loadSeq || entry.list !== reviewedList || entry.listFingerprint !== reviewedFingerprint) {
+      if (seq !== entry.loadSeq || entry.reviewSeq !== reviewSeq) {
         return entry;
       }
       entry.status = 'review';
@@ -531,11 +542,16 @@ export class ConnectorRegistry {
     const stale = () => (client !== null && entry.client !== client)
       || (authGeneration !== null && entry.authGeneration !== authGeneration);
     if (stale()) return;
+    // The newest update to arrive wins: reserving changeSeq before anything is
+    // awaited prevents an older hash that finishes first from cancelling a
+    // newer update whose hash is still running, without blocking loadEntry.
+    const changeSeq = (entry.changeSeq = (entry.changeSeq ?? 0) + 1);
+    const seenLoadSeq = entry.loadSeq;
     if (reason === 'notification') {
       // The server says its list changed, and the client has only its old
       // copy: the tools of this connector are off until the list is fetched
       // again and compared.
-      entry.loadSeq += 1;
+      entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
       entry.approved = false;
       entry.reviewId = '';
       entry.listedAt = 0;
@@ -544,12 +560,11 @@ export class ConnectorRegistry {
       void this.refresh({ attached: this.attached, force: true }).catch(() => {});
       return;
     }
-    const startSeq = entry.loadSeq;
     const nextList = Array.isArray(tools) ? tools : [];
     const fingerprint = await fingerprintTools(nextList);
-    if (stale() || entry.loadSeq !== startSeq) return;
+    if (stale() || entry.changeSeq !== changeSeq || entry.loadSeq !== seenLoadSeq) return;
     if (fingerprint === entry.listFingerprint) return;
-    const seq = ++entry.loadSeq;
+    const reviewSeq = (entry.reviewSeq = (entry.reviewSeq ?? 0) + 1);
     entry.list = nextList;
     entry.listFingerprint = fingerprint;
     entry.listedAt = this.now();
@@ -558,7 +573,9 @@ export class ConnectorRegistry {
     entry.status = 'review';
     this.buildEntryTools(entry);
     const nextReviewId = await this.issueReviewId(entry);
-    if (stale() || entry.loadSeq !== seq || entry.list !== nextList || entry.listFingerprint !== fingerprint) return;
+    if (stale() || entry.changeSeq !== changeSeq || entry.loadSeq !== seenLoadSeq || entry.reviewSeq !== reviewSeq) {
+      return;
+    }
     entry.reviewId = nextReviewId;
     this.build();
   }
