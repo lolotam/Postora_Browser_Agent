@@ -14,7 +14,8 @@
 //   resource named, and never the address of the MCP server,
 // - a refresh uses the token endpoint that was stored, and a rediscovery that
 //   names another one is refused,
-// - one refresh at a time: two calls that arrive together share it,
+// - one refresh at a time for an account: two calls that arrive together
+//   share it, and another account of the same connector never waits for it,
 // - a refresh that fails does not try again and leaves the connector asking
 //   to sign in again,
 // - the state and the verifier of a flow live in memory only and are used
@@ -22,9 +23,11 @@
 
 import { buildAuth, McpError } from './http-transport.js';
 import { endpointHash } from './model.js';
+import { readConnectors } from './store.js';
 import {
   CONNECTOR_AUTH_VERSION,
   authRecordMatches,
+  currentGenerations,
   deleteAuthRecord,
   hasTokens,
   invalidationOf,
@@ -118,12 +121,23 @@ function needsRefresh(record, now) {
 }
 
 /**
- * The generation of the account of a record: the one the record carries, or
- * the generation of the record itself for a record of an older shape.
+ * The generation of the account of a record: the one the record carries.
+ *
+ * A record of an older shape carries none: it stays 0 until a sign-in, a
+ * sign-out or a removal moves the account on, so the approvals and the
+ * choices of the tools that were made before the upgrade stay theirs.
  */
 function accountGenerationOf(record) {
-  if (Number.isSafeInteger(record?.accountGeneration) && record.accountGeneration > 0) return record.accountGeneration;
-  return Number.isSafeInteger(record?.generation) ? record.generation : 0;
+  return Number.isSafeInteger(record?.accountGeneration) && record.accountGeneration > 0
+    ? record.accountGeneration
+    : 0;
+}
+
+/** The failure of a sign-in whose result lost to a newer one. */
+function droppedSignIn() {
+  const error = new Error('The sign-in changed while it was being made, so the result was dropped.');
+  error.code = 'generation-changed';
+  return error;
 }
 
 /** True when the record is not the one of the account the caller decided for. */
@@ -329,12 +343,19 @@ export function createAuthProvider({
     return refreshed;
   }
 
-  /** The refresh of a connector. One at a time: a second caller waits. */
+  /**
+   * The refresh of a connector. One at a time for an account: a second caller
+   * of the same account waits for it. Another account of the same connector
+   * never waits for the refresh of the one before it — its token is its own.
+   */
   function refresh(item, record) {
-    const running = refreshes.get(item.id);
+    const key = `${item.id}:${accountGenerationOf(record)}`;
+    const running = refreshes.get(key);
     if (running) return running;
-    const run = doRefresh(item, record).finally(() => refreshes.delete(item.id));
-    refreshes.set(item.id, run);
+    const run = doRefresh(item, record).finally(() => {
+      if (refreshes.get(key) === run) refreshes.delete(key);
+    });
+    refreshes.set(key, run);
     return run;
   }
 
@@ -446,11 +467,18 @@ export function createAuthProvider({
    */
   async function signIn(item, { clientId: given = '', beforeCommit = null } = {}) {
     // The account this sign-in replaces, read before the user is asked for
-    // anything: a sign-out or another sign-in that comes first makes the
-    // result void. A refresh in the background does not — it is the same
-    // account — so it never costs the user their sign-in.
-    const startRecord = await readAuthRecord(item.id);
-    const startAccountGeneration = accountGenerationOf(startRecord);
+    // anything: a sign-out, a removal or another sign-in that comes first
+    // makes the result void. A refresh in the background does not — it is the
+    // same account — so it never costs the user their sign-in. The
+    // generations are the ones a write starts from, so a record that was
+    // dropped in the meantime is seen for what it was.
+    const startInvalidation = invalidationOf(item.id);
+    const { previousAccountGen: startAccountGeneration } = await currentGenerations(item.id);
+    // The connector this sign-in was started for, and whether it is in the
+    // list at all: a connector that was edited or removed while the window
+    // was open is not the connector the tokens were made for.
+    const startBinding = await bindingOf(item);
+    const startExisted = (await readConnectors()).items.some((one) => one.id === item.id);
     // The sign-in server is known first: the consent of a secret address has
     // to name the server that would get that address.
     const found = await discover(item);
@@ -522,6 +550,20 @@ export function createAuthProvider({
         confirm: ask,
         now,
       });
+      // The result is good for the sign-in this flow started with only: a
+      // sign-out or a removal that came first, and a connector that was
+      // edited or removed while the window was open, make it void, and
+      // nothing of it may be stored.
+      if (invalidationOf(item.id) !== startInvalidation) throw droppedSignIn();
+      if (startExisted) {
+        const { items } = await readConnectors();
+        const currentItem = items.find((one) => one.id === item.id);
+        if (!currentItem
+          || (currentItem.auth?.type ?? 'none') !== 'oauth'
+          || !authRecordMatches({ version: CONNECTOR_AUTH_VERSION, ...startBinding }, await bindingOf(currentItem))) {
+          throw droppedSignIn();
+        }
+      }
       // The record is written for the account this sign-in started with, and
       // the caller is told once it is stored: what belonged to the account
       // before goes only when the new one is really there.
@@ -539,7 +581,7 @@ export function createAuthProvider({
         tokens,
         signedOut: false,
         version: CONNECTOR_AUTH_VERSION,
-      }, { expectedAccountGeneration: startAccountGeneration, onCommit: beforeCommit });
+      }, { expectedAccountGeneration: startAccountGeneration, expectedInvalidation: startInvalidation, onCommit: beforeCommit });
       return {
         signedIn: true,
         issuer: record.issuer,
@@ -554,10 +596,17 @@ export function createAuthProvider({
     }
   }
 
-  /** Signs a connector out and drops the sign-in it had. */
-  async function signOut(item) {
-    pending.delete(item.id);
-    await signOutAuth(item.id);
+  /**
+   * Signs a connector out and drops the sign-in it had.
+   *
+   * `expectedGeneration` and `expectedAccountGeneration` name the record and
+   * the account the caller decided for: a sign-out that lost to a newer
+   * sign-in leaves that one as it is, and it does not end a flow that is
+   * still open for it either.
+   */
+  async function signOut(item, { expectedGeneration = null, expectedAccountGeneration = null } = {}) {
+    if (expectedGeneration === null && expectedAccountGeneration === null) pending.delete(item.id);
+    await signOutAuth(item.id, { expectedGeneration, expectedAccountGeneration });
     return { signedIn: false, needsSignIn: true };
   }
 

@@ -268,6 +268,9 @@ export class ConnectorRegistry {
     // cannot be read says nothing about the account.
     const readsSignIn = (item.auth?.type ?? 'none') === 'oauth' && typeof this.authProvider?.state === 'function';
     const authState = readsSignIn ? await this.authProvider.state(item).catch(() => null) : null;
+    // A later load took over while the sign-in was read: this one may not
+    // write over the state of that one.
+    if (seq !== entry.loadSeq) return entry;
     // A connector that does not sign in with a server has no account, and its
     // generation stays 0.
     const nextAuthGeneration = Number.isSafeInteger(authState?.authGeneration) ? authState.authGeneration : 0;
@@ -290,10 +293,13 @@ export class ConnectorRegistry {
     if (resolvedEmail === null && readsSignIn) {
       resolvedEmail = typeof authState?.email === 'string' ? authState.email.trim() : '';
     }
+    const nextEndpointHash = await endpointHash(item);
+    const nextPinRevision = await pinRevisionOf(item.pinned);
+    if (seq !== entry.loadSeq) return entry;
     entry.accountEmail = resolvedEmail ?? '';
     entry.toolModes = allModes[item.id] ?? {};
-    entry.endpointHash = await endpointHash(item);
-    entry.pinRevision = await pinRevisionOf(item.pinned);
+    entry.endpointHash = nextEndpointHash;
+    entry.pinRevision = nextPinRevision;
     entry.destination = destinationOf(item);
     entry.pinned = item.pinned;
     entry.toolPrefs = item.toolPrefs;
@@ -301,6 +307,7 @@ export class ConnectorRegistry {
     if (!entry.enabled && !connect) {
       // The connector is off: its session is closed and its tools are gone.
       await this.closeEntry(entry);
+      if (seq !== entry.loadSeq) return entry;
       // @store-strip-start
       // A program of a local connector stops with the switch.
       if (item.kind === 'local') await this.stopLocal(item.id);
@@ -320,6 +327,7 @@ export class ConnectorRegistry {
     const signature = clientSignature(item, entry.endpointHash, entry.authGeneration);
     if (!entry.client || entry.signature !== signature) {
       await this.closeEntry(entry);
+      if (seq !== entry.loadSeq) return entry;
       entry.client = this.createClient(item, { authGeneration: entry.authGeneration });
       entry.signature = signature;
       // A new client has not listed anything: what the old one listed is not
@@ -330,7 +338,9 @@ export class ConnectorRegistry {
     }
     // The secrets of the connector are read again: a token that was refreshed
     // or signed out since the last time has to be taken out of the results.
-    entry.secrets = await this.secretsFor(item);
+    const secrets = await this.secretsFor(item);
+    if (seq !== entry.loadSeq) return entry;
+    entry.secrets = secrets;
 
     // A local connector is started by the user, from Settings. The registry
     // never starts a program: a connector whose program does not run offers
@@ -386,8 +396,10 @@ export class ConnectorRegistry {
     // The review id covers the hints of the tools that are shown, so it is
     // issued after the tools were built.
     if (!entry.approved && entry.list.length) {
+      const nextReviewId = await this.issueReviewId(entry);
+      if (seq !== entry.loadSeq) return entry;
       entry.status = 'review';
-      entry.reviewId = await this.issueReviewId(entry);
+      entry.reviewId = nextReviewId;
     }
     return entry;
   }
@@ -442,7 +454,7 @@ export class ConnectorRegistry {
           },
         }
       : this.authProvider;
-    return createClient({
+    const client = createClient({
       url: item.remote?.url ?? '',
       auth: item.auth ?? {},
       fetch: this.fetch,
@@ -450,10 +462,13 @@ export class ConnectorRegistry {
       connector: item,
       onToolsChanged: ({ tools, reason }) => {
         // The server says its list changed: every tool of this connector is
-        // disabled until the user approves the new list.
-        void this.handleToolsChanged(entry, tools, reason);
+        // disabled until the user approves the new list. The client and the
+        // account it was built for go with the announcement, so one that
+        // comes late from a client that was replaced is not heard.
+        void this.handleToolsChanged(entry, tools, reason, { client, authGeneration });
       },
     });
+    return client;
   }
 
   /**
@@ -493,9 +508,20 @@ export class ConnectorRegistry {
     }
   }
 
-  /** The list of a connector changed under the registry. */
-  async handleToolsChanged(entry, tools, reason = 'changed') {
+  /**
+   * The list of a connector changed under the registry.
+   *
+   * `client` and `authGeneration` name the client that announced it and the
+   * account that client was built for: an announcement that comes late from a
+   * client that was replaced, or from the account that is gone, is not heard
+   * — it may never take away what the account that is signed in now was
+   * given.
+   */
+  async handleToolsChanged(entry, tools, reason = 'changed', { client = null, authGeneration = null } = {}) {
     if (!entry) return;
+    const stale = () => (client !== null && entry.client !== client)
+      || (authGeneration !== null && entry.authGeneration !== authGeneration);
+    if (stale()) return;
     if (reason === 'notification') {
       // The server says its list changed, and the client has only its old
       // copy: the tools of this connector are off until the list is fetched
@@ -508,6 +534,7 @@ export class ConnectorRegistry {
       return;
     }
     const fingerprint = await fingerprintTools(Array.isArray(tools) ? tools : []);
+    if (stale()) return;
     if (fingerprint === entry.listFingerprint) return;
     entry.list = Array.isArray(tools) ? tools : [];
     entry.listFingerprint = fingerprint;
@@ -515,7 +542,9 @@ export class ConnectorRegistry {
     entry.approved = false;
     entry.status = 'review';
     this.buildEntryTools(entry);
-    entry.reviewId = await this.issueReviewId(entry);
+    const nextReviewId = await this.issueReviewId(entry);
+    if (stale()) return;
+    entry.reviewId = nextReviewId;
     this.build();
   }
 
@@ -837,11 +866,11 @@ export class ConnectorRegistry {
     const entry = this.entries.get(connectorId);
     if (!entry) throw new Error('This connector is gone.');
     if (!entry.client) throw new Error('This connector is not connected.');
-    // What the call is sent with has to be what the permission was decided on:
-    // the destination, the sign-in, the pin, the choice for this tool and the
-    // "ask every call" switch are read again now, and a change since the table
-    // was built means the call is refused and the next task starts clean.
-    const now = await this.liveState(item, toolName);
+    // The client the call was decided for, and the state of the table it was
+    // decided on, are taken before anything is awaited: a load that runs
+    // meanwhile may replace the client, and the call may never go out with
+    // the one that replaced it.
+    const client = entry.client;
     const builtTool = (entry.tools ?? []).find((tool) => tool.protocolName === toolName);
     const built = {
       signature: entry.signature,
@@ -851,20 +880,33 @@ export class ConnectorRegistry {
       permission: builtTool?.permission ?? 'blocked',
       askEveryCall: entry.askEveryCall === true,
     };
-    if (JSON.stringify(now) !== JSON.stringify(built)) {
+    // What the call is sent with has to be what the permission was decided on:
+    // the destination, the sign-in, the pin, the choice for this tool and the
+    // "ask every call" switch are read again now, and a change since the table
+    // was built means the call is refused and the next task starts clean.
+    const now = await this.liveState(item, toolName);
+    if (JSON.stringify(now) !== JSON.stringify(built)
+      || entry.client !== client
+      || entry.signature !== built.signature
+      || entry.pinRevision !== built.pinRevision) {
       throw new Error('This connector changed since the task started, so nothing was called; start the call again.');
     }
     entry.lastUsedAt = this.now();
     // The secrets are read again now: a token that was rotated while the
     // task ran is still taken out of the result.
     const secrets = await this.secretsFor(item);
+    // A client that was replaced while the secrets were read is not the
+    // client the call was decided for: the call stays here.
+    if (entry.client !== client || entry.signature !== built.signature || entry.pinRevision !== built.pinRevision) {
+      throw new Error('This connector changed since the task started, so nothing was called; start the call again.');
+    }
     // @store-strip-start
     // A program of a local connector runs while it is used. The call keeps it
     // alive for a while longer.
     if (item.kind === 'local') this.touchLocal(item.id);
     // @store-strip-end
     try {
-      const result = await entry.client.callTool(toolName, args ?? {}, { signal });
+      const result = await client.callTool(toolName, args ?? {}, { signal });
       // The call may have refreshed the token: the secrets are read once more
       // so the new token is taken out of the answer too.
       const after = await this.secretsFor(item);
@@ -1089,11 +1131,13 @@ export class ConnectorRegistry {
     // the same list, which the guard below checks. The id of a list that is
     // gone — another account signed in, and everything of the old one was
     // cleared — is refused as a list that changed, before the list is looked
-    // at.
+    // at. An approved list takes no id that is not its own either: a review
+    // of the account that is gone comes back late, and it may never change
+    // the choices of the account that is signed in now.
     if (!entry.approved && (!reviewId || reviewId !== entry.reviewId)) {
       throw listChanged('The tool list changed since it was shown; look at it again.');
     }
-    if (entry.approved && entry.reviewId && reviewId !== entry.reviewId) {
+    if (entry.approved && reviewId && reviewId !== entry.reviewId) {
       throw listChanged('The tool list changed since it was shown; look at it again.');
     }
     if (!entry.list.length) throw new Error('This connector has no tool list to approve.');
@@ -1167,7 +1211,7 @@ export class ConnectorRegistry {
         if (!entry.approved && (!reviewId || entry.reviewId !== reviewId)) {
           throw listChanged('The tool list changed since it was shown; look at it again.');
         }
-        if (entry.approved && entry.reviewId && entry.reviewId !== reviewId) {
+        if (entry.approved && reviewId && entry.reviewId !== reviewId) {
           throw listChanged('The tool list changed since it was shown; look at it again.');
         }
         if (reviewId && entry.usedReviewId === reviewId) {

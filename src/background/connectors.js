@@ -494,17 +494,42 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     // registry binds its client, its review and its pin to the generation of
     // the account they were made for.
     let resetRan = false;
-    const reset = async () => {
+    let committedRecord = null;
+    const reset = async (committed = null) => {
       resetRan = true;
-      await resetConnectorState(wanted, resetPatch);
+      committedRecord = committed;
+      // What is cleared is what belonged to the account this sign-in stored,
+      // and to no other: an account that signed in meanwhile keeps its own
+      // approval and its own choices.
+      const committedAccountGen = Number.isSafeInteger(committed?.accountGeneration) && committed.accountGeneration > 0
+        ? committed.accountGeneration
+        : null;
+      const guard = committedAccountGen !== null && typeof auth.state === 'function'
+        ? async () => {
+            const live = await auth.state(item);
+            if (Number.isSafeInteger(live?.authGeneration) && live.authGeneration !== committedAccountGen) {
+              const error = new Error('The sign-in changed while it was being updated.');
+              error.code = 'generation-changed';
+              throw error;
+            }
+          }
+        : null;
+      await resetConnectorState(wanted, resetPatch, { guard });
     };
     let result;
     try {
       result = await auth.signIn(item, { clientId: client, beforeCommit: reset });
     } catch (err) {
-      // The reset ran and failed, so the new token is stored without the
-      // state of its account: it goes again.
-      if (resetRan) await auth.signOut(item).catch(() => {});
+      // The reset ran and failed, so the token this sign-in stored is there
+      // without the state of its account: it goes again. Only the record this
+      // sign-in committed goes — an account that came first stays signed in,
+      // and so does everything it was given.
+      if (resetRan && err?.code !== 'generation-changed') {
+        const scope = committedRecord
+          ? { expectedGeneration: committedRecord.generation, expectedAccountGeneration: committedRecord.accountGeneration }
+          : {};
+        await auth.signOut(item, scope).catch(() => {});
+      }
       throw err;
     }
     // A sign-in that does not run the hook — an older provider, a test double
@@ -513,9 +538,14 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     // when the reset fails, the sign-in goes again.
     if (!resetRan) {
       try {
-        await reset();
+        await reset({ accountGeneration: result?.authGeneration });
       } catch (err) {
-        await auth.signOut(item).catch(() => {});
+        if (err?.code !== 'generation-changed') {
+          const scope = Number.isSafeInteger(result?.authGeneration) && result.authGeneration > 0
+            ? { expectedAccountGeneration: result.authGeneration }
+            : {};
+          await auth.signOut(item, scope).catch(() => {});
+        }
         throw err;
       }
     }
@@ -578,14 +608,16 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    *
    * The revision is read again before every attempt, so a change another
    * panel made in between is never undone; only a write that lost the race
-   * is tried again.
+   * is tried again. `guard` is checked while the lock of the list is held,
+   * right before the write: a caller uses it to be sure that what it is
+   * about to clear is still what it decided for.
    */
-  async function resetConnectorState(id, patch) {
+  async function resetConnectorState(id, patch, { guard = null } = {}) {
     let lastError = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const { revision } = await readConnectors();
       try {
-        return await updateConnector(id, patch, { revision });
+        return await updateConnector(id, patch, { revision, ...(typeof guard === 'function' ? { guard } : {}) });
       } catch (error) {
         if (error?.code !== 'conflict') throw error;
         lastError = error;

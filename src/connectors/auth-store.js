@@ -27,6 +27,10 @@ const queues = new Map();
 // moves it on, so a refresh that is still running cannot put the sign-in
 // back.
 const invalidated = new Map();
+// The generations a connector may not go back to. A record that was removed
+// leaves nothing behind in the storage, so this is what keeps the next
+// sign-in from being given a generation an earlier account already had.
+const generationFloors = new Map();
 
 /** The storage key of the sign-in of a connector. */
 export function connectorAuthKey(id) {
@@ -52,16 +56,51 @@ export async function readAuthRecord(id) {
 }
 
 /**
- * The generation of a record and the generation of its account, as they are
- * stored now. A record of an older shape carries no generation of the
- * account: the generation of the record itself stands for it.
+ * The generation of a record and the generation of its account, as a write
+ * for this connector starts from them.
+ *
+ * A record of an older shape carries no generation of the account: it stays
+ * 0 until a sign-in, a sign-out or a removal moves the account on, so the
+ * approvals and the choices of the tools that were made before the upgrade
+ * are not thrown away by a refresh in the background. The floors keep both
+ * numbers from going back to a value an earlier account already had, whatever
+ * was removed in between.
  */
-function generationPair(current) {
-  const previousGen = Number.isSafeInteger(current?.generation) ? current.generation : 0;
-  const previousAccountGen = Number.isSafeInteger(current?.accountGeneration) && current.accountGeneration > 0
+function generationPair(current, id) {
+  const floor = generationFloors.get(id) ?? { generation: 0, accountGeneration: 0 };
+  const storedGen = Number.isSafeInteger(current?.generation) ? current.generation : 0;
+  const storedAccountGen = Number.isSafeInteger(current?.accountGeneration) && current.accountGeneration > 0
     ? current.accountGeneration
-    : previousGen;
-  return { previousGen, previousAccountGen };
+    : 0;
+  return {
+    previousGen: Math.max(storedGen, floor.generation),
+    previousAccountGen: Math.max(storedAccountGen, floor.accountGeneration),
+    storedAccountGen,
+  };
+}
+
+/**
+ * The generation the next account of a connector gets.
+ *
+ * A record of the current shape knows its account, and a refresh in the
+ * background leaves it alone: the account is the same one, whatever the
+ * record itself moved to. A record of an older shape carries none: the
+ * generation of the record itself stands for the accounts it went through, so
+ * the next account is numbered past it.
+ */
+function nextAccountGeneration({ previousGen, previousAccountGen, storedAccountGen }) {
+  return Math.max(previousAccountGen, storedAccountGen === 0 ? previousGen : 0) + 1;
+}
+
+/**
+ * The generations a write for a connector would start from, as they are now.
+ *
+ * A caller that decides something for an account reads them here, so what it
+ * expects is what the write compares against: a removal that came first moved
+ * them on, and the record alone does not say so any more.
+ */
+export async function currentGenerations(id) {
+  return enqueue(id, async () => generationPair(await readAuthRecord(id), id));
 }
 
 /** The failure of a write that lost to a newer record, or to another account. */
@@ -81,24 +120,36 @@ function generationChanged() {
  * alone — the account is the same one — when `bumpAccountGeneration` is false.
  *
  * `expectedAccountGeneration` refuses a result that was made for another
- * account, and `onCommit` runs once the record is stored, never before: a
+ * account, `expectedInvalidation` one whose sign-in was dropped in the
+ * meantime, and `onCommit` runs once the record is stored, never before: a
  * caller clears there what belonged to the account that was signed in
  * before, so a result that is refused leaves that account exactly as it was.
  */
-export async function writeAuthRecord(id, record, { expectedGeneration = null, expectedAccountGeneration = null, bumpAccountGeneration = true, onCommit = null } = {}) {
+export async function writeAuthRecord(id, record, { expectedGeneration = null, expectedAccountGeneration = null, expectedInvalidation = null, bumpAccountGeneration = true, onCommit = null } = {}) {
   const next = await enqueue(id, async () => {
     const current = await readAuthRecord(id);
-    const { previousGen, previousAccountGen } = generationPair(current);
-    // A result made from an older record, or for another account, is refused:
-    // a sign-out, a removal or another sign-in that came first wins.
+    const { previousGen, previousAccountGen, storedAccountGen } = generationPair(current, id);
+    // A result made from an older record, for another account, or for a
+    // sign-in that was dropped in the meantime, is refused: a sign-out, a
+    // removal or another sign-in that came first wins.
+    if (expectedInvalidation !== null && invalidationOf(id) !== expectedInvalidation) throw generationChanged();
     if (expectedGeneration !== null && previousGen !== expectedGeneration) throw generationChanged();
     if (expectedAccountGeneration !== null && previousAccountGen !== expectedAccountGeneration) throw generationChanged();
     const generation = previousGen + 1;
+    // A sign-in moves the account past everything it may have been before: a
+    // record that was removed, or one of an older shape, never hands its
+    // number to the next account. A refresh in the background keeps the
+    // account of the record as it is — nothing at all when the record is of
+    // an older shape.
+    const accountGeneration = bumpAccountGeneration
+      ? nextAccountGeneration({ previousGen, previousAccountGen, storedAccountGen })
+      : storedAccountGen;
+    generationFloors.set(id, { generation, accountGeneration: Math.max(accountGeneration, previousAccountGen) });
     const written = {
       ...record,
       version: CONNECTOR_AUTH_VERSION,
       generation,
-      accountGeneration: bumpAccountGeneration ? previousAccountGen + 1 : (previousAccountGen || generation),
+      accountGeneration,
     };
     await chrome.storage.local.set({ [connectorAuthKey(id)]: written });
     return written;
@@ -119,6 +170,15 @@ export async function writeAuthRecord(id, record, { expectedGeneration = null, e
  */
 export async function deleteAuthRecord(id) {
   return enqueue(id, async () => {
+    const current = await readAuthRecord(id);
+    const { previousGen, previousAccountGen, storedAccountGen } = generationPair(current, id);
+    // The record is gone, so nothing in the storage says what it was: the
+    // floor is what keeps the next sign-in from being given a generation the
+    // account that was dropped already had.
+    generationFloors.set(id, {
+      generation: previousGen + 1,
+      accountGeneration: nextAccountGeneration({ previousGen, previousAccountGen, storedAccountGen }),
+    });
     invalidated.set(id, (invalidated.get(id) ?? 0) + 1);
     await chrome.storage.local.remove(connectorAuthKey(id));
     return null;
@@ -137,15 +197,18 @@ export async function deleteAuthRecord(id) {
 export async function signOutAuth(id, { expectedGeneration = null, expectedAccountGeneration = null } = {}) {
   return enqueue(id, async () => {
     const current = await readAuthRecord(id);
-    const { previousGen, previousAccountGen } = generationPair(current);
+    const { previousGen, previousAccountGen, storedAccountGen } = generationPair(current, id);
     if (expectedGeneration !== null && previousGen !== expectedGeneration) return current;
     if (expectedAccountGeneration !== null && previousAccountGen !== expectedAccountGeneration) return current;
     invalidated.set(id, (invalidated.get(id) ?? 0) + 1);
+    const generation = previousGen + 1;
+    const accountGeneration = nextAccountGeneration({ previousGen, previousAccountGen, storedAccountGen });
+    generationFloors.set(id, { generation, accountGeneration });
     const next = {
       ...(current ?? {}),
       version: CONNECTOR_AUTH_VERSION,
-      generation: previousGen + 1,
-      accountGeneration: previousAccountGen + 1,
+      generation,
+      accountGeneration,
       signedOut: true,
       tokens: null,
       signedOutAt: Date.now(),
