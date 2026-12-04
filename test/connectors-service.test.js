@@ -376,3 +376,18 @@ test('the email of an OAuth sign-in is shown until the user types or clears one'
   await registry.refresh({});
   assert.equal(registry.sessionState().connectors[0].accountEmail, '');
 });
+
+test('an address with a bare ? or # is never the address of an entry of the catalog', async () => {
+  const service = newService();
+  await service.add({ name: 'Postora Query', address: 'https://api.postora.cloud/functions/v1/mcp?' });
+  await service.add({ name: 'Postora Fragment', address: 'https://api.postora.cloud/functions/v1/mcp#' });
+  await service.add({ name: 'Postora', address: 'https://api.postora.cloud/functions/v1/mcp' });
+
+  const answer = await service.list();
+  const presetOf = (name) => answer.connectors.find((one) => one.name === name)?.presetId;
+  // `new URL('https://api.postora.cloud/functions/v1/mcp?')` has no query and
+  // no fragment, and still the stored address is not the address of the entry.
+  assert.equal(presetOf('Postora Query'), '', 'an empty query is still a query');
+  assert.equal(presetOf('Postora Fragment'), '', 'an empty fragment is still a fragment');
+  assert.equal(presetOf('Postora'), 'postora', 'the clean address is the entry of the catalog');
+});

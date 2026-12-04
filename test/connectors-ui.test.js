@@ -1666,3 +1666,401 @@ test('an address of the catalog keeps its trailing slash, and a query or a fragm
   assert.equal(canonicalPresetUrl('HTTPS://MCP.NOTION.COM/mcp'), 'https://mcp.notion.com/mcp');
   assert.equal(findRemotePresetByUrl('https://mcp.notion.com/mcp')?.id, 'notion');
 });
+
+test('a bare query or fragment delimiter is never an address of the catalog', () => {
+  // `new URL('https://mcp.notion.com/mcp?')` has no query and no fragment,
+  // and still the address is not the clean address of the entry.
+  assert.equal(canonicalPresetUrl('https://mcp.notion.com/mcp?'), '', 'an empty query is still a query');
+  assert.equal(canonicalPresetUrl('https://mcp.notion.com/mcp#'), '', 'an empty fragment is still a fragment');
+  assert.equal(findRemotePresetByUrl('https://mcp.notion.com/mcp?'), null);
+  assert.equal(findRemotePresetByUrl('https://mcp.notion.com/mcp#'), null);
+  assert.equal(canonicalPresetUrl('https://mcp.notion.com/mcp'), 'https://mcp.notion.com/mcp', 'the clean address is the entry');
+  assert.equal(findRemotePresetByUrl('https://mcp.notion.com/mcp')?.id, 'notion');
+});
+
+test('the onboarding of one connector never draws over the connector the user opened', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({
+      id: 'c_a',
+      name: 'Postora',
+      address: 'https://api.postora.cloud/functions/v1/mcp',
+      authType: 'oauth',
+      enabled: false,
+      approved: true,
+      pinned: true,
+      status: 'off',
+    }),
+    connector({ id: 'c_b', name: 'Beta', enabled: true, approved: false, status: 'review' }),
+  ];
+  worker.state.toolsBy = {
+    c_a: [tool({ name: 'list_posts', protocolName: 'list_posts', chosen: true, enabled: true, access: 'read', permission: 'always-allow' })],
+    c_b: [tool({ name: 'search', protocolName: 'search' })],
+  };
+  worker.state.reviewIdBy = { c_a: 'rv_a', c_b: 'rv_b' };
+  const port = fakePort();
+  const { document, ui } = makePage(worker, { connectConfirmPort: () => port });
+  await ui.refresh();
+  await ui.openConnector('c_b');
+
+  // The user says what a tool of Beta may do: the list of Beta waits for the
+  // button that approves it.
+  const searchBox = document.getElementById('connectorTools').children
+    .find((one) => one.dataset.tool === 'search').inputs().find((one) => one.dataset.field === 'enabled');
+  searchBox.checked = false;
+  searchBox.dispatch('change');
+  assert.equal(document.getElementById('connectorReviewDialog').open, true, 'the review of Beta waits for the user');
+
+  // The entry of the catalog that is already approved is signed in again while
+  // the user is on Beta.
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+  await tick();
+  await tick();
+
+  const flow = worker.calls.map((one) => one.type);
+  assert.equal(flow.includes('connectors-add'), false, 'the connector that is there is signed in again');
+  assert.deepEqual(
+    flow.slice(flow.indexOf('connectors-signin')),
+    ['connectors-signin', 'connectors-update', 'connectors-test', 'connectors-review'],
+  );
+  assert.equal(worker.calls.some((one) => one.type === 'connectors-approve'), false, 'nothing was approved');
+  // Beta is the connector the user is on: its list and its choices are its own.
+  assert.equal(ui.state.current, 'c_b');
+  assert.equal(ui.state.review.id, 'c_b', 'the tools of the onboarding are not drawn under the name of Beta');
+  assert.equal(ui.state.review.reviewId, 'rv_b');
+  assert.deepEqual(ui.state.choices, { search: { enabled: false, access: 'write' } }, 'the choice of Beta is untouched');
+  assert.equal(document.getElementById('connectorReviewDialog').open, true, 'the review of Beta is still open');
+  assert.deepEqual(
+    document.getElementById('connectorReviewTools').children.map((one) => one.dataset.tool),
+    ['search'],
+    'the review shows the tools of Beta',
+  );
+});
+
+test('a queued save whose edits are gone never approves a list the user did not review', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_a', name: 'Alpha', enabled: true, approved: true }),
+    connector({ id: 'c_b', name: 'Beta', enabled: true, approved: true }),
+  ];
+  worker.state.toolsBy = {
+    c_a: [tool({ name: 'echo', chosen: true, enabled: true, access: 'write', permission: 'always-ask' })],
+    c_b: [tool({ name: 'search', protocolName: 'search', chosen: true, enabled: true, access: 'read', permission: 'always-allow' })],
+  };
+  worker.state.reviewIdBy = { c_a: 'rv_a', c_b: 'rv_b' };
+  // The answer of the worker to the save of Alpha is held back until the test
+  // lets it go: the save of Alpha is on its way while the user works on Beta.
+  let openAlpha;
+  const held = new Promise((resolve) => { openAlpha = resolve; });
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    const answer = await inner(type, payload);
+    if (type === 'connectors-approve' && payload.id === 'c_a') await held;
+    return answer;
+  };
+  const { document, ui } = makePage({ ...worker, request });
+  const saves = () => worker.calls.filter((one) => one.type === 'connectors-approve');
+  await ui.refresh();
+  await ui.openConnector('c_a');
+
+  const alphaBox = document.getElementById('connectorTools').children[0].inputs().find((one) => one.dataset.field === 'enabled');
+  alphaBox.checked = false;
+  alphaBox.dispatch('change');
+  await tick();
+  assert.equal(saves().length, 1, 'the save of Alpha is on its way');
+
+  // While it is on its way the user opens Beta and changes a tool of Beta.
+  await ui.openConnector('c_b');
+  const betaBox = document.getElementById('connectorTools').children
+    .find((one) => one.dataset.tool === 'search').inputs().find((one) => one.dataset.field === 'enabled');
+  betaBox.checked = false;
+  betaBox.dispatch('change');
+  await tick();
+  assert.equal(saves().length, 1, 'the save of Beta waits for the one that is on its way');
+
+  // The server shows another list for Beta: the edit was made for a list that
+  // is gone, and the list that is there now was never reviewed.
+  worker.state.toolsBy = {
+    ...worker.state.toolsBy,
+    c_b: [
+      tool({ name: 'search', protocolName: 'search', chosen: true, enabled: true, access: 'read', permission: 'always-allow' }),
+      tool({ name: 'delete_all', protocolName: 'delete_all', description: 'Deletes everything.' }),
+    ],
+  };
+  worker.state.reviewIdBy = { ...worker.state.reviewIdBy, c_b: 'rv_b_second' };
+  await ui.openConnector('c_b');
+
+  openAlpha();
+  await tick();
+  await tick();
+
+  assert.deepEqual(saves().map((one) => one.payload.id), ['c_a'], 'the new list of Beta is not approved behind the back of the user');
+  assert.equal(ui.state.review.reviewId, 'rv_b_second');
+  assert.deepEqual(
+    document.getElementById('connectorTools').children.map((one) => one.dataset.tool),
+    ['search', 'delete_all'],
+    'the page shows the list that is there now',
+  );
+  assert.deepEqual(
+    ui.state.choices.search,
+    { enabled: true, access: 'read', permission: 'always-allow' },
+    'the edit that was made for the list that is gone is dropped',
+  );
+});
+
+test('a queued save of a connector that is not approved any more waits for the review', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_a', name: 'Alpha', enabled: true, approved: true }),
+    connector({ id: 'c_b', name: 'Beta', enabled: true, approved: true }),
+  ];
+  worker.state.toolsBy = {
+    c_a: [tool({ name: 'echo', chosen: true, enabled: true, access: 'write', permission: 'always-ask' })],
+    c_b: [tool({ name: 'search', protocolName: 'search', chosen: true, enabled: true, access: 'read', permission: 'always-allow' })],
+  };
+  worker.state.reviewIdBy = { c_a: 'rv_a', c_b: 'rv_b' };
+  let openAlpha;
+  const held = new Promise((resolve) => { openAlpha = resolve; });
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    const answer = await inner(type, payload);
+    if (type === 'connectors-approve' && payload.id === 'c_a') await held;
+    return answer;
+  };
+  const { document, ui } = makePage({ ...worker, request });
+  const saves = () => worker.calls.filter((one) => one.type === 'connectors-approve');
+  await ui.refresh();
+  await ui.openConnector('c_a');
+
+  const alphaBox = document.getElementById('connectorTools').children[0].inputs().find((one) => one.dataset.field === 'enabled');
+  alphaBox.checked = false;
+  alphaBox.dispatch('change');
+  await tick();
+
+  await ui.openConnector('c_b');
+  const betaBox = document.getElementById('connectorTools').children
+    .find((one) => one.dataset.tool === 'search').inputs().find((one) => one.dataset.field === 'enabled');
+  betaBox.checked = false;
+  betaBox.dispatch('change');
+  await tick();
+  assert.equal(saves().length, 1, 'the save of Beta waits for the one that is on its way');
+
+  // Another panel changed Beta: its list is not approved any more.
+  worker.state.connectors = worker.state.connectors.map((one) => (one.id === 'c_b' ? { ...one, approved: false } : one));
+  worker.state.revision += 1;
+  await ui.refresh();
+
+  openAlpha();
+  await tick();
+  await tick();
+
+  assert.deepEqual(saves().map((one) => one.payload.id), ['c_a'], 'the list of Beta is not approved behind the back of the user');
+  assert.equal(document.getElementById('connectorReviewDialog').open, true, 'the list of Beta waits for the review');
+  assert.deepEqual(document.getElementById('connectorReviewTools').children.map((one) => one.dataset.tool), ['search']);
+  assert.equal(ui.state.choices.search.enabled, false, 'the edit of the user is still there');
+});
+
+test('a failed approval of a connector that is off keeps the choices of the user for another try', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, approved: false, status: 'review' })];
+  worker.state.tools = [
+    tool({ name: 'echo' }),
+    tool({ name: 'add', protocolName: 'add', description: 'Adds two numbers.' }),
+  ];
+  const { document, ui } = makePage(worker);
+  const reviewRow = (name) => document.getElementById('connectorReviewTools').children.find((one) => one.dataset.tool === name);
+  const enabledBoxOf = (name) => reviewRow(name).inputs().find((one) => one.dataset.field === 'enabled');
+  await ui.refresh();
+  await ui.openConnector('c_1');
+  document.getElementById('connectorReview').dispatch('click');
+
+  // The user says what a tool may do in the review.
+  const echoBox = enabledBoxOf('echo');
+  echoBox.checked = false;
+  echoBox.dispatch('change');
+  assert.deepEqual(ui.state.choices.echo, { enabled: false, access: 'write' });
+
+  // The approval fails, and the worker says the connector is switched off now.
+  worker.state.connectors = [connector({ id: 'c_1', enabled: false, approved: false, status: 'off' })];
+  worker.state.failure = new Error('The worker is gone.');
+  document.getElementById('connectorReviewApprove').dispatch('click');
+  await tick();
+  await tick();
+
+  assert.equal(document.getElementById('connectorReviewError').hidden, false, 'the page says what went wrong');
+  assert.deepEqual(ui.state.choices.echo, { enabled: false, access: 'write' }, 'the choice of the user is kept for another try');
+  assert.equal(enabledBoxOf('echo').checked, false, 'the review still shows the choice of the user');
+
+  // The second try sends the choices of the user.
+  document.getElementById('connectorReviewApprove').dispatch('click');
+  await tick();
+  await tick();
+  const calls = worker.calls.filter((one) => one.type === 'connectors-approve');
+  assert.equal(calls.length, 2, 'the click went to the worker again');
+  assert.deepEqual(calls[1].payload.choices, { echo: { enabled: false, access: 'write' } });
+});
+
+test('a Disconnect that failed keeps its retry while the user opens other connectors', async () => {
+  const worker = fakeWorker();
+  const oauth = (id, name, over = {}) => connector({
+    id,
+    name,
+    authType: 'oauth',
+    enabled: true,
+    approved: true,
+    status: 'ready',
+    auth: authState({ method: 'oauth', signedIn: true, issuerHost: 'auth.acme.test' }),
+    ...over,
+  });
+  // What the worker says of a connector whose sign-in it failed to clear: off,
+  // and not signed in.
+  const off = { enabled: false, status: 'off', auth: authState({ method: 'oauth', signedIn: false, needsSignIn: true }) };
+  worker.state.connectors = [oauth('c_a', 'Alpha'), oauth('c_c', 'Gamma'), oauth('c_b', 'Beta', off)];
+  const failing = new Set(['c_a', 'c_c']);
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-update' && payload.patch?.disconnect && failing.has(payload.id)) {
+      failing.delete(payload.id);
+      worker.calls.push({ type, payload });
+      worker.state.connectors = worker.state.connectors.map((one) => (one.id === payload.id ? { ...one, ...off } : one));
+      worker.state.revision += 1;
+      throw new Error('The sign-out did not work.');
+    }
+    return inner(type, payload);
+  };
+  const { document, ui } = makePage({ ...worker, request });
+  await ui.refresh();
+  const disconnect = document.getElementById('connectorDisconnect');
+  const disconnects = () => worker.calls.filter((one) => one.type === 'connectors-update' && one.payload.patch.disconnect === true);
+  const switchOf = (id, checked) => {
+    const rows = [...document.getElementById('connectorsList').children, ...document.getElementById('connectorsUnconnectedList').children];
+    const row = rows.find((node) => node.dataset.connector === id);
+    const box = row.inputs()[0];
+    box.checked = checked;
+    box.dispatch('change');
+  };
+
+  // Both Disconnects fail: every connector keeps a retry of its own.
+  await ui.openConnector('c_a');
+  disconnect.dispatch('click');
+  await tick();
+  await tick();
+  assert.equal(disconnect.hidden, false, 'the retry of Alpha is offered');
+  await ui.openConnector('c_c');
+  disconnect.dispatch('click');
+  await tick();
+  await tick();
+  assert.equal(disconnect.hidden, false, 'the retry of Gamma is offered');
+  assert.equal(disconnects().length, 2, 'both clicks went to the worker');
+
+  // The user opens another connector and comes back.
+  await ui.openConnector('c_b');
+  assert.equal(disconnect.hidden, true, 'Beta never failed to disconnect');
+  await ui.openConnector('c_a');
+  assert.equal(disconnect.hidden, false, 'the retry of Alpha is still offered');
+  await ui.openConnector('c_c');
+  assert.equal(disconnect.hidden, false, 'the retry of Gamma is still offered');
+  await ui.openConnector('c_b');
+  assert.equal(disconnect.hidden, true, 'Beta still has nothing to retry');
+
+  // The second try of Alpha works: its retry is over, the one of Gamma stays.
+  await ui.openConnector('c_a');
+  disconnect.dispatch('click');
+  await tick();
+  await tick();
+  assert.equal(disconnects().length, 3, 'the second click of Alpha went to the worker');
+  assert.equal(document.getElementById('connectorsUnconnectedPanel').hidden, false, 'the page goes back to Unconnected');
+  await ui.openConnector('c_a');
+  assert.equal(disconnect.hidden, true, 'nothing is left to retry for Alpha');
+  await ui.openConnector('c_c');
+  assert.equal(disconnect.hidden, false, 'the retry of Gamma is untouched');
+
+  // A connector that is switched on again is disconnected like any other one
+  // that is on: the retry of Gamma is over.
+  switchOf('c_c', true);
+  await tick();
+  switchOf('c_c', false);
+  await tick();
+  await ui.openConnector('c_c');
+  assert.equal(disconnect.hidden, true, 'the retry is not offered any more');
+});
+
+test('an approval that is on its way locks the review and ignores the choices made meanwhile', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true, approved: false, status: 'review' })];
+  worker.state.tools = [
+    tool({ name: 'echo' }),
+    tool({ name: 'add', protocolName: 'add', description: 'Adds two numbers.' }),
+  ];
+  // The answer of the worker to the approval is held back until the test lets
+  // it go, and it is a failure the first time.
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let refuse = true;
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-approve' && refuse) {
+      worker.calls.push({ type, payload });
+      await held;
+      throw new Error('The worker is gone.');
+    }
+    return inner(type, payload);
+  };
+  const { document, ui } = makePage({ ...worker, request });
+  const reviewTools = document.getElementById('connectorReviewTools');
+  // The real page answers querySelectorAll: the controls of the review are
+  // locked with the button.
+  reviewTools.querySelectorAll = () => reviewTools.all().filter((node) => node.tagName === 'INPUT' || node.tagName === 'SELECT');
+  const controls = () => reviewTools.all().filter((node) => node.tagName === 'INPUT' || node.tagName === 'SELECT');
+  const approveButton = document.getElementById('connectorReviewApprove');
+  const approvals = () => worker.calls.filter((one) => one.type === 'connectors-approve');
+  await ui.refresh();
+  await ui.openConnector('c_1');
+  document.getElementById('connectorReview').dispatch('click');
+
+  // The user says what a tool may do, then approves.
+  const echoBox = reviewTools.children.find((one) => one.dataset.tool === 'echo').inputs().find((one) => one.dataset.field === 'enabled');
+  echoBox.checked = false;
+  echoBox.dispatch('change');
+  approveButton.dispatch('click');
+  await tick();
+
+  assert.equal(approvals().length, 1, 'the approval is on its way');
+  assert.equal(approveButton.disabled, true, 'the button of the approval is locked');
+  assert.ok(controls().length > 0, 'the review has controls');
+  assert.ok(controls().every((one) => one.disabled === true), 'the controls of the review are locked');
+
+  // A control that changes while the answer is on its way changes nothing.
+  const addMark = reviewTools.children.find((one) => one.dataset.tool === 'add').inputs().find((one) => one.dataset.field === 'access');
+  addMark.checked = true;
+  addMark.dispatch('change');
+  assert.deepEqual(ui.state.choices, { echo: { enabled: false, access: 'write' } }, 'the choice made meanwhile is ignored');
+  assert.equal(addMark.checked, false, 'the control goes back to the choice that is sent');
+  // A second click on the button sends nothing.
+  approveButton.dispatch('click');
+  await tick();
+  assert.equal(approvals().length, 1, 'one approval is on its way at a time');
+
+  // The answer is a failure: the review is unlocked, and the choice the user
+  // made before is still there.
+  release();
+  await tick();
+  await tick();
+  assert.equal(document.getElementById('connectorReviewError').hidden, false, 'the page says what went wrong');
+  assert.equal(approveButton.disabled, false, 'the button of the approval is unlocked');
+  assert.ok(controls().every((one) => one.disabled === false), 'the controls of the review are unlocked');
+  assert.deepEqual(ui.state.choices, { echo: { enabled: false, access: 'write' } });
+
+  // The second try sends the choice the user made before, not the one that was
+  // ignored.
+  refuse = false;
+  approveButton.dispatch('click');
+  await tick();
+  await tick();
+  assert.equal(approvals().length, 2, 'the click went to the worker again');
+  assert.deepEqual(approvals()[1].payload.choices, { echo: { enabled: false, access: 'write' } });
+});

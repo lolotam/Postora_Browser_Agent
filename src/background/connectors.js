@@ -672,14 +672,9 @@ function hostOf(value) {
  */
 function presetIdOf(item) {
   if (item?.kind === 'local' || item?.remote?.secretAddress === true) return '';
-  let parsed = null;
-  try {
-    parsed = new URL(String(item?.remote?.url ?? ''));
-  } catch {
-    return '';
-  }
-  if (!parsed || parsed.search) return '';
-  const target = canonicalPresetUrl(item.remote.url);
+  const raw = String(item?.remote?.url ?? '').trim();
+  if (!raw || /[?#]/.test(raw)) return '';
+  const target = canonicalPresetUrl(raw);
   if (!target) return '';
   const preset = REMOTE_PRESETS.find((one) => canonicalPresetUrl(one.url) === target);
   return preset?.id ?? '';

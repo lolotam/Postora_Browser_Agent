@@ -283,10 +283,12 @@ export const REMOTE_PRESETS = Object.freeze([
 
 /** Canonical origin + pathname comparison key for matching a connector address to a preset. */
 export function canonicalPresetUrl(value) {
+  const raw = String(value ?? '').trim();
+  // A query or a fragment delimiter (`?` or `#`, even when empty) points at
+  // another resource or distinguishes the raw address from a clean entry.
+  if (!raw || /[?#]/.test(raw)) return '';
   try {
-    const parsed = new URL(String(value ?? '').trim());
-    // A query or a fragment addresses another resource of the same server: it
-    // is never the address of an entry of the catalog.
+    const parsed = new URL(raw);
     if (parsed.search || parsed.hash) return '';
     // Only the root slash is dropped. A trailing slash elsewhere is part of
     // the path: `/mcp` and `/mcp/` are two different addresses.
