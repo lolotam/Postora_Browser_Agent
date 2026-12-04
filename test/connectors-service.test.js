@@ -421,7 +421,72 @@ test('a new key on the same address takes the approval and the modes of the tool
   }
 });
 
-test('a sign-out, and a sign-in that replaces it, take the approval and the modes of the tools away', async () => {
+test('a sign-in over an existing account takes the approval, the modes and the typed email away, and a first sign-in keeps the typed email', async () => {
+  const account = { signedIn: false, signedOut: false };
+  const authProvider = {
+    state: async () => ({
+      method: 'oauth',
+      signedIn: account.signedIn,
+      needsSignIn: !account.signedIn,
+      signedOut: account.signedOut,
+      issuer: 'https://auth.acme.test',
+      clientId: 'client-1',
+      expiresAt: 0,
+      email: 'token@acme.test',
+    }),
+    secretsFor: async () => [],
+    signIn: async () => { account.signedIn = true; account.signedOut = false; return { ok: true }; },
+    signOut: async () => { account.signedIn = false; account.signedOut = true; },
+  };
+  const registry = newRegistry({ authProvider });
+  const service = createConnectorService({ registry, authProvider });
+  const { connectors } = await service.add({
+    name: 'Acme',
+    address: 'https://acme.test/mcp',
+    authType: 'oauth',
+    accountEmail: 'typed@acme.test',
+  });
+  const id = connectors[0].id;
+
+  // Nothing was signed in before: an email the user typed before the first
+  // sign-in is their own, and it stays.
+  await service.signIn(id, { clientId: 'client-1' });
+  const first = await readConnectors();
+  assert.equal(first.items[0].accountEmail, 'typed@acme.test', 'an email typed before the first sign-in is kept');
+
+  // The account that is signed in now was given the list: it is pinned, and
+  // a tool of it runs without a card in Full access. The user types an
+  // email for that account.
+  const given = {
+    enabled: true,
+    pinned: { fingerprint: 'sha256:list', approvedAt: 1, tools: { echo: { enabled: true, access: 'write' } } },
+    toolPrefs: { echo: { enabled: true, access: 'write', reference: 'sha256:list', mode: 'needs-approval' } },
+    toolModes: { echo: 'needs-approval' },
+    accountEmail: 'typed@acme.test',
+  };
+  await updateConnector(id, given, { revision: first.revision });
+
+  // Signing in again replaces that account: nothing of it may be left.
+  await service.signIn(id, { clientId: 'client-2' });
+  const afterIn = await readConnectors();
+  assert.equal(afterIn.items[0].pinned.fingerprint, '', 'a sign-in that replaces another never keeps its approval');
+  assert.equal(afterIn.items[0].toolModes, undefined, 'nor the modes of its tools');
+  assert.deepEqual(afterIn.items[0].toolPrefs, {}, 'nor the preferences of its tools');
+  assert.equal(afterIn.items[0].accountEmail, undefined, 'nor the email the user typed for that account');
+
+  // Signing out takes the rest.
+  await updateConnector(id, given, { revision: afterIn.revision });
+  await service.signOut(id);
+  const afterOut = await readConnectors();
+  assert.equal(afterOut.items[0].enabled, false, 'the connector is switched off');
+  assert.equal(afterOut.items[0].pinned.fingerprint, '', 'the approval of the account that signed out is gone');
+  assert.equal(afterOut.items[0].toolModes, undefined, 'the modes of the tools are gone');
+  assert.deepEqual(afterOut.items[0].toolPrefs, {}, 'the preferences of the tools are gone');
+  assert.equal(afterOut.items[0].accountEmail, undefined, 'and so is the email the user typed for that account');
+});
+
+test('a registry that cannot let go of a connector still lets the credential of the user go', async () => {
+  const signedOut = [];
   const authProvider = {
     state: async () => ({
       method: 'oauth',
@@ -434,44 +499,16 @@ test('a sign-out, and a sign-in that replaces it, take the approval and the mode
       email: 'token@acme.test',
     }),
     secretsFor: async () => [],
-    signIn: async () => ({ ok: true }),
-    signOut: async () => {},
+    signOut: async (item) => { signedOut.push(item.id); },
   };
   const registry = newRegistry({ authProvider });
+  registry.refreshOne = async () => { throw new Error('The registry is stuck.'); };
   const service = createConnectorService({ registry, authProvider });
-  const { connectors, revision } = await service.add({
-    name: 'Acme',
-    address: 'https://acme.test/mcp',
-    authType: 'oauth',
-    accountEmail: 'typed@acme.test',
-  });
+  const { connectors } = await service.add({ name: 'Acme', address: 'https://acme.test/mcp', authType: 'oauth' });
   const id = connectors[0].id;
-  // The account that is signed in now was given the list: it is pinned, and
-  // a tool of it runs without a card in Full access.
-  const given = {
-    enabled: true,
-    pinned: { fingerprint: 'sha256:list', approvedAt: 1, tools: { echo: { enabled: true, access: 'write' } } },
-    toolPrefs: { echo: { enabled: true, access: 'write', reference: 'sha256:list', mode: 'needs-approval' } },
-    toolModes: { echo: 'needs-approval' },
-  };
-  await updateConnector(id, given, { revision });
 
-  await service.signOut(id);
-  const afterOut = await readConnectors();
-  assert.equal(afterOut.items[0].enabled, false, 'the connector is switched off');
-  assert.equal(afterOut.items[0].pinned.fingerprint, '', 'the approval of the account that signed out is gone');
-  assert.equal(afterOut.items[0].toolModes, undefined, 'the modes of the tools are gone');
-  assert.deepEqual(afterOut.items[0].toolPrefs, {}, 'the preferences of the tools are gone');
-  assert.equal(afterOut.items[0].accountEmail, undefined, 'and so is the email the user typed for that account');
-
-  // The next account is given the very same list, and the user signs in.
-  await updateConnector(id, given, { revision: afterOut.revision });
-  await service.signIn(id, { clientId: 'client-2' });
-
-  const afterIn = await readConnectors();
-  assert.equal(afterIn.items[0].pinned.fingerprint, '', 'a sign-in that replaces another never keeps its approval');
-  assert.equal(afterIn.items[0].toolModes, undefined, 'nor the modes of its tools');
-  assert.deepEqual(afterIn.items[0].toolPrefs, {}, 'nor the preferences of its tools');
+  await assert.rejects(service.signOut(id), /The registry is stuck/);
+  assert.deepEqual(signedOut, [id], 'the credential of the user is gone all the same');
 });
 
 test('the email of an OAuth sign-in is shown until the user types or clears one', async () => {

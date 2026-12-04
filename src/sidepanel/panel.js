@@ -2432,6 +2432,14 @@ async function runVoiceCommand(text, { signal, entry }) {
         resolve();
         return;
       }
+      // A task or a question that arrived while the target was being read
+      // owns the chat now: this command must not start a second one, and
+      // it must not keep the screen busy either.
+      if (ui.running || ui.question) {
+        entry.setErr(t('voice.busy'));
+        if (voiceTask === task) finishVoiceTask();
+        return;
+      }
       return sendVoiceMessage(text, { tabId: target?.id, signal, expectedSessionId: task.sessionId }).then((sent) => {
         if (!sent) {
           entry.setErr(t('voice.failed'));

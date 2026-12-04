@@ -892,7 +892,10 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
       await refresh();
       if (createdId && canTakeFocus(createdId)) {
         await openConnector(createdId);
-        show(el.detailError, messageOf(error));
+        // The page may have moved on while the connector was opened: the
+        // failure belongs to the page only while the page still shows it.
+        if (state.current === createdId && canTakeFocus(createdId)) show(el.detailError, messageOf(error));
+        else show(el.error, messageOf(error));
       } else {
         // The page of another connector, and a review the user is looking
         // at or is approving, are never taken over: the failure is said on
@@ -2046,7 +2049,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
           await refresh();
           if (canTakeFocus(createdId)) {
             await openConnector(createdId);
-            show(el.detailError, messageOf(error));
+            // The page may have moved on while the connector was opened:
+            // the failure belongs to the page only while the page still
+            // shows it.
+            if (state.current === createdId && canTakeFocus(createdId)) show(el.detailError, messageOf(error));
+            else show(el.error, messageOf(error));
           } else {
             // The page of another connector, and a review the user is
             // looking at or is approving, are never taken over: the
@@ -2064,7 +2071,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
           await refresh();
           if (canTakeFocus(createdId)) {
             await openConnector(createdId);
-            show(el.detailError, messageOf(error));
+            // The page may have moved on while the connector was opened:
+            // the failure belongs to the page only while the page still
+            // shows it.
+            if (state.current === createdId && canTakeFocus(createdId)) show(el.detailError, messageOf(error));
+            else show(el.error, messageOf(error));
           } else {
             // The page of another connector, and a review the user is
             // looking at or is approving, are never taken over: the

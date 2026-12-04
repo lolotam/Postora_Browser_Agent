@@ -318,12 +318,19 @@ test('a new address takes the preferences of the tools away, modes included', as
   const moved = await updateConnector(item.id, { remote: { url: 'https://other.example.com/mcp' } }, { revision: chosen.revision });
   assert.deepEqual(moved.item.toolPrefs, {}, 'the preferences of the old address are gone');
 
+  // The preferences of an address are written again, so the change that
+  // follows is really made while the connector holds some.
+  const reseeded = await updateConnector(item.id, {
+    toolPrefs: { echo: { enabled: true, access: 'write', reference: 'sha256:x', mode: 'needs-approval' } },
+  }, { revision: moved.revision });
+  assert.equal(reseeded.item.toolPrefs.echo.mode, 'needs-approval', 'the old address holds its preferences again');
+
   // A preference that comes with the change is written from nothing: it
   // never inherits the mode or the list of the old address.
   const again = await updateConnector(item.id, {
     remote: { url: 'https://third.example.com/mcp' },
     toolPrefs: { echo: { enabled: true, access: 'write' } },
-  }, { revision: moved.revision });
+  }, { revision: reseeded.revision });
   assert.equal(again.item.toolPrefs.echo.mode, undefined, 'the mode of the old address is not inherited');
   assert.equal(again.item.toolPrefs.echo.reference, '', 'nor the list it was chosen for');
 });

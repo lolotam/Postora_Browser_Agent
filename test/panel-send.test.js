@@ -376,6 +376,27 @@ test('a voice command is refused while the task works and no question waits', as
   assert.deepEqual(posted, [], 'nothing was sent');
 });
 
+test('a voice command does not start a task that arrived while its target was being read', async () => {
+  const errors = [];
+  const { context, posted } = voicePanel();
+  let releaseTarget;
+  const target = new Promise((resolve) => { releaseTarget = resolve; });
+  context.voiceTarget = () => target;
+  const pending = context.runVoiceCommand('scroll down', {
+    signal: new AbortController().signal,
+    entry: { setErr: (text) => errors.push(text), setOk() {}, addNote() {} },
+  });
+
+  // The session starts working while the target is still being read.
+  context.ui.running = true;
+  releaseTarget({ id: 5, windowId: 1, url: 'https://example.test/', title: 'Example' });
+  await pending;
+
+  assert.deepEqual(errors, ['voice.busy'], 'the command is refused as busy');
+  assert.deepEqual(posted, [], 'nothing was sent');
+  assert.equal(context.voiceTask, null, 'and the command does not keep the screen busy');
+});
+
 test('a voice command that was cancelled never reaches the port', async () => {
   const { context, posted } = voicePanel();
   const controller = new AbortController();

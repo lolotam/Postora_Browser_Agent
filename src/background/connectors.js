@@ -280,12 +280,21 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
         await setConnectorEnabled(wanted, false, { revision: patch.revision });
       }
       // The connector is off, so the registry lets go of what it held: no
-      // session stays open for a connector the user disconnected.
-      await registry.refreshOne(wanted, { force: false, connect: false });
-      await registry.closeClient(wanted);
+      // session stays open for a connector the user disconnected. A
+      // registry that cannot let go must never keep the credential of the
+      // user: the sign-out goes through all the same, and the failure is
+      // reported afterwards.
+      let cleanupError = null;
+      try {
+        await registry.refreshOne(wanted, { force: false, connect: false });
+        await registry.closeClient(wanted);
+      } catch (err) {
+        cleanupError = err;
+      }
       if (oauth) {
         await auth.signOut(item);
       }
+      if (cleanupError) throw cleanupError;
       return list();
     }
     if (patch.enabled !== undefined) {
@@ -460,15 +469,28 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       error.code = 'client-id-too-long';
       throw error;
     }
-    const result = await auth.signIn(item, { clientId: client });
     // An authorization that replaces another one may be another account of
     // the same server, and it may answer with the very same list: the
     // approval, the modes and the preferences of the tools of the account
-    // that was signed in before never carry over to it. An email the user
-    // typed stays: it was typed before this sign-in, and it is not the
-    // email of an account.
-    const { revision } = await readConnectors();
-    await updateConnector(wanted, { pinned: {}, toolModes: {}, toolPrefs: {} }, { revision });
+    // that was signed in before never carry over to it, and neither does an
+    // email the user typed for that account. An email typed before the very
+    // first sign-in stays: there was no account to replace.
+    const priorAuth = await auth.state(item).catch(() => null);
+    const replacingAccount = Boolean(priorAuth?.signedIn || priorAuth?.signedOut || item.pinned?.fingerprint);
+    const resetPatch = { pinned: {}, toolModes: {}, toolPrefs: {}, ...(replacingAccount ? { accountEmail: undefined } : {}) };
+    // Nothing of the old account may still be there while the sign-in runs:
+    // a token of another account must never meet an approval of this one.
+    await resetConnectorState(wanted, resetPatch);
+    const result = await auth.signIn(item, { clientId: client });
+    // The same reset once more, now that the new sign-in is there. A token
+    // that stays usable without the state of the connector is never left
+    // behind: when the reset fails, the sign-in goes again.
+    try {
+      await resetConnectorState(wanted, resetPatch);
+    } catch (err) {
+      await auth.signOut(item).catch(() => {});
+      throw err;
+    }
     return { ...(await withConnector(wanted)), signIn: result };
   }
 
@@ -484,19 +506,27 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
   async function signOut(id) {
     const wanted = connectorId(id);
     const item = await connectorOf(wanted);
-    const { revision } = await readConnectors();
-    await updateConnector(wanted, {
+    await resetConnectorState(wanted, {
       enabled: false,
       pinned: {},
       toolModes: {},
       toolPrefs: {},
       accountEmail: undefined,
-    }, { revision });
+    });
     // The connector is off, so the registry lets go of what it held: no
-    // session stays open for a connector that is signed out.
-    await registry.refreshOne(wanted, { force: false, connect: false });
-    await registry.closeClient(wanted);
+    // session stays open for a connector that is signed out. A registry
+    // that cannot let go must never keep the credential of the user: the
+    // sign-out goes through all the same, and the failure is reported
+    // afterwards.
+    let cleanupError = null;
+    try {
+      await registry.refreshOne(wanted, { force: false, connect: false });
+      await registry.closeClient(wanted);
+    } catch (err) {
+      cleanupError = err;
+    }
     await auth.signOut(item);
+    if (cleanupError) throw cleanupError;
     return withConnector(wanted);
   }
 
@@ -506,6 +536,28 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const item = items.find((one) => one.id === id);
     if (!item) throw new Error('This connector is gone.');
     return item;
+  }
+
+  /**
+   * Writes a change that has to land, whatever another panel wrote in the
+   * meantime.
+   *
+   * The revision is read again before every attempt, so a change another
+   * panel made in between is never undone; only a write that lost the race
+   * is tried again.
+   */
+  async function resetConnectorState(id, patch) {
+    let lastError = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const { revision } = await readConnectors();
+      try {
+        return await updateConnector(id, patch, { revision });
+      } catch (error) {
+        if (error?.code !== 'conflict') throw error;
+        lastError = error;
+      }
+    }
+    throw lastError ?? new Error('This connector changed too often to be reset.');
   }
 
   /**
