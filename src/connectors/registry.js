@@ -295,7 +295,9 @@ export class ConnectorRegistry {
       entry.skipped = [];
       entry.baseSkipped = [];
       entry.authGeneration = nextAuthGeneration;
-      entry.signInReason = '';
+      // A replacement sign-in starts without the old reason; the sign-out the
+      // refusal itself caused keeps it, because it is what explains that state.
+      if (authState?.signedIn === true) entry.signInReason = '';
     }
     let resolvedEmail = Object.hasOwn(emails, item.id) ? emails[item.id] : null;
     if (resolvedEmail === null && readsSignIn) {
@@ -304,6 +306,8 @@ export class ConnectorRegistry {
     const nextEndpointHash = await endpointHash(item);
     const nextPinRevision = await pinRevisionOf(item.pinned);
     if (seq !== entry.loadSeq) return entry;
+    // Another endpoint is not the server that gave the reason.
+    if (entry.endpointHash && entry.endpointHash !== nextEndpointHash) entry.signInReason = '';
     entry.accountEmail = resolvedEmail ?? '';
     entry.toolModes = allModes[item.id] ?? {};
     entry.endpointHash = nextEndpointHash;
@@ -341,8 +345,8 @@ export class ConnectorRegistry {
       entry.client = this.createClient(item, { authGeneration: entry.authGeneration });
       entry.signature = signature;
       // The reason a server gave belongs to the endpoint and account that
-      // were refused: another client starts without it.
-      entry.signInReason = '';
+      // were refused: a replacement sign-in starts without it.
+      if (authState?.signedIn === true) entry.signInReason = '';
       // A new client has not listed anything: what the old one listed is not
       // the list of this one.
       entry.changeSeq = (entry.changeSeq ?? 0) + 1;

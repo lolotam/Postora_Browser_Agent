@@ -181,10 +181,11 @@ export function challengeReason(header, scrub = (text) => text) {
     const bare = new RegExp(`(?:^|[\\s,])${name}\\s*=\\s*([^,\\s"]+)`, 'i').exec(text);
     return bare ? bare[1] : '';
   };
-  // The values are scrubbed whole, before they are cut: a token that was
-  // echoed is never left half in the text.
-  const parts = [pick('error'), pick('error_description')].filter(Boolean).map((part) => scrub(part));
-  return parts.join(': ').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+  // The two values are joined first and scrubbed as one text, so a secret
+  // that was split across them is found, and scrubbed before it is cut, so a
+  // token that was echoed is never left half in the text.
+  const joined = [pick('error'), pick('error_description')].filter(Boolean).join(': ');
+  return scrub(joined).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
 }
 
 function statusError(status, hadSession, reason = '') {
@@ -483,12 +484,29 @@ export class HttpTransport {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
     });
+    // One pass over the original text: the secrets this request sent, the
+    // session it carried and the ones the transport holds now are all found
+    // there, overlapping matches are merged, and nothing a replacement
+    // changed can hide another match.
     const scrubSent = (text) => {
-      let out = this.scrub(text);
-      for (const secret of sentSecrets) {
-        if (secret.length >= 3) out = out.split(secret).join('[redacted]');
+      const source = String(text ?? '');
+      const needles = [...sentSecrets, ...this.#secrets, headers['Mcp-Session-Id'] ?? '']
+        .filter((secret) => typeof secret === 'string' && secret.length >= 3);
+      const ranges = [];
+      for (const needle of needles) {
+        for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + 1)) {
+          ranges.push([at, at + needle.length]);
+        }
       }
-      return out;
+      ranges.sort((a, b) => a[0] - b[0]);
+      let out = '';
+      let cursor = 0;
+      for (const [start, end] of ranges) {
+        if (end <= cursor) continue;
+        out += source.slice(cursor, Math.max(start, cursor)) + '[redacted]';
+        cursor = end;
+      }
+      return this.scrub(out + source.slice(cursor));
     };
     const id = message?.id;
     let reply = null;

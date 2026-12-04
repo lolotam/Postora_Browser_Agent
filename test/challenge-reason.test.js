@@ -26,3 +26,9 @@ test('challengeReason scrubs each value before it is cut', () => {
   const out = challengeReason(`Bearer error_description="rejected ${secret}"`, (text) => text.split(secret).join('[redacted]'));
   assert.equal(out, 'rejected [redacted]');
 });
+
+test('challengeReason finds a secret that is split across the two values', () => {
+  const secret = 'abc: def-ghi';
+  const out = challengeReason('Bearer error="abc", error_description="def-ghi"', (text) => text.split(secret).join('[redacted]'));
+  assert.equal(out, '[redacted]');
+});
