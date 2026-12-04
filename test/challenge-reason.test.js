@@ -1,0 +1,14 @@
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import { challengeReason } from '../src/connectors/http-transport.js';
+
+test('challengeReason shows the error and the description a server gave, and nothing else', () => {
+  assert.equal(
+    challengeReason('Bearer error="invalid_token", error_description="JWT could not be decoded", resource_metadata="https://x.test/m"'),
+    'invalid_token: JWT could not be decoded',
+  );
+  assert.equal(challengeReason('Bearer realm="x", resource_metadata="https://x.test/m"'), '');
+  assert.equal(challengeReason(null), '');
+  assert.equal(challengeReason('Bearer error=invalid_token').length > 0, true);
+  assert.equal(challengeReason(`Bearer error_description="${'a'.repeat(500)}"`).length, 200);
+});

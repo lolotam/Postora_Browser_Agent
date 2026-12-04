@@ -400,7 +400,7 @@ export class ConnectorRegistry {
         // asks for a sign-in, not for another try.
         if (error?.code === 'unauthorized' && item.auth?.type === 'oauth') {
           entry.status = 'sign-in';
-          entry.error = 'This connector has to be signed in again.';
+          entry.error = `This connector has to be signed in again.${error?.reason ? ` The server said: ${error.reason}` : ''}`;
         } else {
           entry.status = 'error';
           entry.error = String(error?.message ?? 'The connector could not be reached.');

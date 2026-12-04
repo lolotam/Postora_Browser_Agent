@@ -166,11 +166,30 @@ function isRedirect(response) {
 }
 
 /** The failure of a reply that is not a good one. */
-function statusError(status, hadSession) {
+/**
+ * The reason a server gave for refusing a token, from its WWW-Authenticate
+ * header: the `error` and the `error_description` only, short, and with no
+ * control characters. It holds no secret: the header is the server's words.
+ */
+export function challengeReason(header) {
+  const text = String(header ?? '');
+  const pick = (name) => {
+    const match = new RegExp(`${name}="([^"]*)"`, 'i').exec(text) ?? new RegExp(`${name}=([^,\\s]+)`, 'i').exec(text);
+    return match ? match[1] : '';
+  };
+  const parts = [pick('error'), pick('error_description')].filter(Boolean);
+  return parts.join(': ').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+}
+
+function statusError(status, hadSession, reason = '') {
   if (status === 404 && hadSession) {
     return new McpError('The session of this connector expired.', { code: 'session-expired' });
   }
-  if (status === 401) return new McpError('The connector refused the key of this connector.', { code: 'unauthorized' });
+  if (status === 401) {
+    const error = new McpError(`The connector refused the key of this connector.${reason ? ` (${reason})` : ''}`, { code: 'unauthorized' });
+    if (reason) error.reason = reason;
+    return error;
+  }
   if (status === 403) return new McpError('The connector refused the request.', { code: 'forbidden' });
   return new McpError(`The connector answered with ${status}.`, { code: 'http' });
 }
@@ -460,7 +479,7 @@ export class HttpTransport {
       if (status < 200 || status >= 300) {
         await response.body?.cancel?.().catch(() => {});
         if (status === 401) await this.#refused();
-        throw statusError(status, ctx.hadSession);
+        throw statusError(status, ctx.hadSession, status === 401 ? challengeReason(response.headers?.get?.('www-authenticate')) : '');
       }
       if (contentType(response).includes('text/event-stream')) {
         // The headers are in, so the quick limit no longer applies: a stream
