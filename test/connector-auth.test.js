@@ -556,3 +556,92 @@ test('a refresh in the background asks nobody and trusts only the sign-in server
   await assert.doesNotReject(checkDiscoveredAddress('http://127.0.0.1:9999/token', { confirm: allowed }));
   await assert.rejects(checkDiscoveredAddress('http://127.0.0.1:1111/token', { confirm: allowed }), { code: 'needs-approval' });
 });
+
+// --- the generation of the account ------------------------------------------
+
+test('the caller is asked once the code was exchanged and before the record of the new account is written', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  const seen = [];
+
+  const first = await provider.signIn(item, {
+    beforeCommit: async () => {
+      seen.push({ tokens: server.state.tokens.length, record: await readAuthRecord(item.id) });
+    },
+  });
+
+  assert.equal(seen.length, 1, 'the caller was asked once');
+  assert.equal(seen[0].tokens, 1, 'the code was exchanged for tokens before it');
+  assert.equal(seen[0].record, null, 'and the record of the new account was not written yet');
+  assert.equal(first.authGeneration, 1, 'the first account of a connector is generation 1');
+
+  // A second sign-in: the record of the first account is still the one that
+  // is stored when the caller is asked.
+  await provider.signIn(item, {
+    beforeCommit: async () => {
+      seen.push({ tokens: server.state.tokens.length, record: await readAuthRecord(item.id) });
+    },
+  });
+
+  assert.equal(seen.length, 2, 'the caller was asked again');
+  assert.equal(seen[1].tokens, 2, 'the second code was exchanged before it');
+  assert.equal(seen[1].record.generation, 1, 'the record of the first account is still the one that is stored');
+  assert.equal(seen[1].record.accountGeneration, 1);
+  assert.equal((await readAuthRecord(item.id)).accountGeneration, 2, 'and the second account is generation 2');
+});
+
+test('a sign-in that fails is never asked to clear what the caller keeps for the old account', async () => {
+  const server = await fakeServer({ wrongState: true });
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  let asked = 0;
+
+  await assert.rejects(
+    provider.signIn(item, { beforeCommit: async () => { asked += 1; } }),
+    (error) => error.code === 'bad-state',
+  );
+
+  assert.equal(asked, 0, 'nothing was cleared for a flow that failed');
+  assert.equal(await readAuthRecord(item.id), null, 'and no record of a sign-in was left');
+});
+
+test('a sign-in and a sign-out move the generation of the account on', async () => {
+  const server = await fakeServer();
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+  const plain = { id: 'c_plain000001', kind: 'remote', remote: { url: server.url }, auth: { type: 'none', token: '', headers: {}, env: {} } };
+  assert.equal((await provider.state(item)).authGeneration, 0, 'a connector that never signed in has no account');
+  assert.equal((await provider.state(plain)).authGeneration, 0, 'and neither has one that signs in with nothing');
+
+  const first = await provider.signIn(item);
+  assert.equal(first.authGeneration, 1, 'the first sign-in is the first account');
+  assert.equal((await provider.state(item)).authGeneration, 1);
+
+  await provider.signOut(item);
+  assert.equal((await provider.state(item)).authGeneration, 2, 'signing out ends that account');
+
+  const second = await provider.signIn(item);
+  assert.equal(second.authGeneration, 3, 'and the next sign-in is another account');
+  assert.equal((await provider.state(item)).authGeneration, 3);
+});
+
+test('a refresh in the background is the same account, so the generation does not move', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  const first = await provider.signIn(item);
+  const before = await provider.state(item);
+  assert.equal(before.authGeneration, first.authGeneration);
+
+  // The token is at the end of its life, so the next call refreshes it.
+  clock.advance(3700 * 1000);
+  const credential = await provider.credential(item);
+  assert.equal(credential.signedIn, true, 'the token was refreshed');
+  assert.equal(server.state.tokens.length, 2, 'the sign-in server was asked for a new token');
+
+  const after = await provider.state(item);
+  assert.equal(after.signedIn, true);
+  assert.equal(after.authGeneration, before.authGeneration, 'a refresh in the background is not another account');
+});

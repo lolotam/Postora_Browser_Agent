@@ -283,13 +283,19 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       // session stays open for a connector the user disconnected. A
       // registry that cannot let go must never keep the credential of the
       // user: the sign-out goes through all the same, and the failure is
-      // reported afterwards.
+      // reported afterwards. Reading the connector again and closing its
+      // client are two steps of their own: a read that fails may never leave
+      // a session open behind it.
       let cleanupError = null;
       try {
         await registry.refreshOne(wanted, { force: false, connect: false });
-        await registry.closeClient(wanted);
       } catch (err) {
         cleanupError = err;
+      }
+      try {
+        await registry.closeClient(wanted);
+      } catch (err) {
+        if (!cleanupError) cleanupError = err;
       }
       if (oauth) {
         await auth.signOut(item);
@@ -478,13 +484,21 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const priorAuth = await auth.state(item).catch(() => null);
     const replacingAccount = Boolean(priorAuth?.signedIn || priorAuth?.signedOut || item.pinned?.fingerprint);
     const resetPatch = { pinned: {}, toolModes: {}, toolPrefs: {}, ...(replacingAccount ? { accountEmail: undefined } : {}) };
-    // Nothing of the old account may still be there while the sign-in runs:
-    // a token of another account must never meet an approval of this one.
-    await resetConnectorState(wanted, resetPatch);
-    const result = await auth.signIn(item, { clientId: client });
-    // The same reset once more, now that the new sign-in is there. A token
-    // that stays usable without the state of the connector is never left
-    // behind: when the reset fails, the sign-in goes again.
+    // Nothing of the old account is touched while the sign-in runs: a flow
+    // that is cancelled, or that fails at the discovery, at the question of
+    // the user or at the exchange of the code, leaves the account that is
+    // signed in now exactly as it was. The reset is handed to the sign-in, so
+    // it runs once the new account is sure and right before its record is
+    // written: a token of another account never meets an approval of this one.
+    const result = await auth.signIn(item, {
+      clientId: client,
+      beforeCommit: () => resetConnectorState(wanted, resetPatch),
+    });
+    // The same reset once more, now that the new sign-in is there: a sign-in
+    // that does not run `beforeCommit`, and an approval another panel made
+    // between the reset and the record, are both covered. A token that stays
+    // usable without the state of the connector is never left behind: when
+    // the reset fails, the sign-in goes again.
     try {
       await resetConnectorState(wanted, resetPatch);
     } catch (err) {
@@ -517,13 +531,19 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     // session stays open for a connector that is signed out. A registry
     // that cannot let go must never keep the credential of the user: the
     // sign-out goes through all the same, and the failure is reported
-    // afterwards.
+    // afterwards. Reading the connector again and closing its client are two
+    // steps of their own: a read that fails may never leave a session open
+    // behind it.
     let cleanupError = null;
     try {
       await registry.refreshOne(wanted, { force: false, connect: false });
-      await registry.closeClient(wanted);
     } catch (err) {
       cleanupError = err;
+    }
+    try {
+      await registry.closeClient(wanted);
+    } catch (err) {
+      if (!cleanupError) cleanupError = err;
     }
     await auth.signOut(item);
     if (cleanupError) throw cleanupError;

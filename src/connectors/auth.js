@@ -334,7 +334,10 @@ export function createAuthProvider({
         // A sign-out or a removal happened while the refresh was running.
         return { headers: [], secrets: [], signedIn: false, error: 'This sign-in was ended while it was refreshed.' };
       }
-      const next = await writeAuthRecord(item.id, { ...record, tokens, signedOut: false }, { expectedGeneration: Number.isSafeInteger(record?.generation) ? record.generation : 0 });
+      // A refresh in the background is the same account: the generation of
+      // the account stays, so the review and the client that were made for it
+      // keep standing.
+      const next = await writeAuthRecord(item.id, { ...record, tokens, signedOut: false }, { expectedGeneration: Number.isSafeInteger(record?.generation) ? record.generation : 0, bumpAccountGeneration: false });
       return { headers: bearerHeaders(next), secrets: secretsOfRecord(next), signedIn: true };
     } catch (error) {
       // A refresh that fails does not try again: the connector asks to sign
@@ -349,15 +352,23 @@ export function createAuthProvider({
     }
   }
 
-  /** The state of the sign-in of a connector, for the pages that show it. */
+  /**
+   * The state of the sign-in of a connector, for the pages that show it.
+   *
+   * It also carries `authGeneration`, the generation of the account: the
+   * registry binds its client and its review to it, so a token of another
+   * account never goes out with what was approved for this one. A connector
+   * that does not sign in with a server has no account, and its generation
+   * is 0.
+   */
   async function state(item) {
     const type = item?.auth?.type ?? 'none';
     if (type !== 'oauth') {
       const built = buildAuth(item?.auth ?? {});
-      return { method: type, signedIn: type === 'none' || built.headers.length > 0, needsSignIn: false, issuer: '', clientId: '', expiresAt: 0, signedOut: false, email: '' };
+      return { method: type, signedIn: type === 'none' || built.headers.length > 0, needsSignIn: false, issuer: '', clientId: '', expiresAt: 0, signedOut: false, email: '', authGeneration: 0 };
     }
     const record = await readAuthRecord(item.id);
-    if (!record) return { method: 'oauth', signedIn: false, needsSignIn: true, issuer: '', clientId: '', expiresAt: 0, signedOut: false, email: '' };
+    if (!record) return { method: 'oauth', signedIn: false, needsSignIn: true, issuer: '', clientId: '', expiresAt: 0, signedOut: false, email: '', authGeneration: 0 };
     // A record that was signed out, or whose token is gone, asks to sign in
     // again: the page says so, and the button says so too.
     const signedOut = record.signedOut === true || Number.isFinite(record.signedOutAt);
@@ -370,6 +381,7 @@ export function createAuthProvider({
       expiresAt: record.tokens?.expiresAt ?? 0,
       signedOut,
       email: typeof record.tokens?.email === 'string' ? record.tokens.email : '',
+      authGeneration: Number.isSafeInteger(record.accountGeneration) ? record.accountGeneration : (Number.isSafeInteger(record.generation) ? record.generation : 0),
       error: signedOut ? 'This connector has to be signed in again.' : '',
     };
   }
@@ -387,8 +399,14 @@ export function createAuthProvider({
    * The flow is the one of the MCP authorization specification: discovery of
    * the protected resource and of the sign-in server, a client id, PKCE, a
    * single-use state, and the `resource` parameter in both requests.
+   *
+   * `beforeCommit` runs once the code was exchanged for tokens and right
+   * before the new record is written: the caller clears there what belonged
+   * to the account that was signed in before. A flow that is cancelled or
+   * that fails never gets there, so the account that is signed in stays as
+   * it was.
    */
-  async function signIn(item, { clientId: given = '' } = {}) {
+  async function signIn(item, { clientId: given = '', beforeCommit = null } = {}) {
     // The sign-in server is known first: the consent of a secret address has
     // to name the server that would get that address.
     const found = await discover(item);
@@ -464,6 +482,9 @@ export function createAuthProvider({
         confirm: ask,
         now,
       });
+      // The new account is sure now, and the record is about to be written:
+      // this is the moment the old account's state may go.
+      if (typeof beforeCommit === 'function') await beforeCommit();
       const record = await writeAuthRecord(item.id, {
         connectorId: item.id,
         resource: identifier.value,
@@ -485,6 +506,7 @@ export function createAuthProvider({
         clientId: record.clientId,
         expiresAt: record.tokens?.expiresAt ?? 0,
         email: typeof record.tokens?.email === 'string' ? record.tokens.email : '',
+        authGeneration: record.accountGeneration,
       };
     } catch (error) {
       pending.delete(item.id);

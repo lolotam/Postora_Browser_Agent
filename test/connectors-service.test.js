@@ -567,3 +567,164 @@ test('an address with a bare ? or # is never the address of an entry of the cata
   assert.equal(presetOf('Postora Fragment'), '', 'an empty fragment is still a fragment');
   assert.equal(presetOf('Postora'), 'postora', 'the clean address is the entry of the catalog');
 });
+
+test('a sign-in that is cancelled or that fails leaves the account that is signed in as it was', async () => {
+  const account = { signedIn: true, signedOut: false };
+  let handed = null;
+  const authProvider = {
+    state: async () => ({
+      method: 'oauth',
+      signedIn: account.signedIn,
+      needsSignIn: !account.signedIn,
+      signedOut: account.signedOut,
+      issuer: 'https://auth.acme.test',
+      clientId: 'client-1',
+      expiresAt: 0,
+      email: 'token@acme.test',
+    }),
+    secretsFor: async () => [],
+    // The flow never gets as far as the code: the user closed the window.
+    signIn: async (item, options) => {
+      handed = options;
+      throw new Error('The sign-in was cancelled.');
+    },
+    signOut: async () => { account.signedIn = false; account.signedOut = true; },
+  };
+  const registry = newRegistry({ authProvider });
+  const service = createConnectorService({ registry, authProvider });
+  const { connectors } = await service.add({
+    name: 'Acme',
+    address: 'https://acme.test/mcp',
+    authType: 'oauth',
+    accountEmail: 'typed@acme.test',
+  });
+  const id = connectors[0].id;
+  // The account that is signed in now was given the list, and the user typed
+  // an email for it.
+  const { revision } = await readConnectors();
+  await updateConnector(id, {
+    pinned: { fingerprint: 'sha256:list', approvedAt: 1, tools: { echo: { enabled: true, access: 'write' } } },
+    toolPrefs: { echo: { enabled: true, access: 'write', reference: 'sha256:list', mode: 'needs-approval' } },
+    toolModes: { echo: 'needs-approval' },
+  }, { revision });
+
+  await assert.rejects(() => service.signIn(id, { clientId: 'client-2' }), /The sign-in was cancelled/);
+
+  assert.equal(typeof handed?.beforeCommit, 'function', 'the reset is handed to the sign-in, so it runs only once the new account is sure');
+  const after = await readConnectors();
+  assert.equal(after.items[0].pinned.fingerprint, 'sha256:list', 'the approval of the account that is signed in stays');
+  assert.deepEqual(after.items[0].pinned.tools.echo, { enabled: true, access: 'write' });
+  assert.deepEqual(after.items[0].toolModes, { echo: 'needs-approval' }, 'and so do the modes of its tools');
+  assert.equal(after.items[0].toolPrefs.echo.mode, 'needs-approval', 'and the preferences of its tools');
+  assert.equal(after.items[0].accountEmail, 'typed@acme.test', 'and the email the user typed for that account');
+  assert.equal(account.signedIn, true, 'and it is still the account that is signed in');
+});
+
+test('a registry that cannot read a connector again still closes its client and lets the credential go', async () => {
+  const calls = [];
+  const authProvider = {
+    state: async () => ({
+      method: 'oauth',
+      signedIn: true,
+      needsSignIn: false,
+      signedOut: false,
+      issuer: 'https://auth.acme.test',
+      clientId: 'client-1',
+      expiresAt: 0,
+      email: 'token@acme.test',
+    }),
+    secretsFor: async () => [],
+    signOut: async (item) => { calls.push(`signOut:${item.id}`); },
+  };
+  const registry = newRegistry({ authProvider });
+  registry.refreshOne = async () => {
+    calls.push('refreshOne');
+    throw new Error('The registry is stuck.');
+  };
+  registry.closeClient = async (id) => { calls.push(`closeClient:${id}`); };
+  const service = createConnectorService({ registry, authProvider });
+  const { connectors } = await service.add({ name: 'Acme', address: 'https://acme.test/mcp', authType: 'oauth' });
+  const id = connectors[0].id;
+
+  await assert.rejects(service.signOut(id), /The registry is stuck/);
+  assert.deepEqual(
+    calls,
+    ['refreshOne', `closeClient:${id}`, `signOut:${id}`],
+    'a sign-out closes the client and drops the credential before it reports the failure',
+  );
+
+  calls.length = 0;
+  const list = await service.list();
+  await assert.rejects(service.update(id, { revision: list.revision, disconnect: true, enabled: false }), /The registry is stuck/);
+  assert.deepEqual(
+    calls,
+    ['refreshOne', `closeClient:${id}`, `signOut:${id}`],
+    'and so does a disconnect',
+  );
+});
+
+test('a review that was shown for one account is refused for the next one, and the client of the old account is replaced', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    let authGeneration = 1;
+    const authProvider = {
+      state: async () => ({
+        method: 'oauth',
+        signedIn: true,
+        needsSignIn: false,
+        signedOut: false,
+        issuer: 'https://auth.acme.test',
+        clientId: 'client-1',
+        expiresAt: 0,
+        email: 'token@acme.test',
+        authGeneration,
+      }),
+      secretsFor: async () => [],
+      credential: async () => ({
+        headers: [{ name: 'Authorization', value: 'Bearer token_of_the_account' }],
+        secrets: ['token_of_the_account'],
+        signedIn: true,
+      }),
+    };
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    const first = registry.state().connectors[0];
+    assert.equal(first.status, 'review', 'the list of the first account waits for the user');
+    const reviewId = first.reviewId;
+    assert.ok(reviewId, 'the first account has a review id');
+    const firstClient = registry.entries.get(item.id).client;
+    let closed = 0;
+    const originalClose = firstClient.close.bind(firstClient);
+    firstClient.close = async () => {
+      closed += 1;
+      await originalClose();
+    };
+
+    // Another account of the same server signs in. It may answer with the
+    // very same list, and nobody looked at it.
+    authGeneration = 2;
+    await assert.rejects(
+      () => registry.approveList(item.id, reviewId, { echo: { enabled: true, access: 'read' } }),
+      (error) => error.code === 'list-changed',
+    );
+    const { items } = await readConnectors();
+    assert.equal(items[0].pinned.fingerprint, '', 'the list of the new account was not approved');
+
+    // Reading the connectors again replaces the client of the old account and
+    // asks for a review of its own.
+    await registry.refresh({});
+    assert.equal(closed, 1, 'the client of the old account is closed');
+    assert.notEqual(registry.entries.get(item.id).client, firstClient, 'and a new client is built for the new account');
+    const second = registry.state().connectors[0];
+    assert.equal(second.status, 'review');
+    assert.ok(second.reviewId, 'the new account has a review of its own');
+    assert.notEqual(second.reviewId, reviewId, 'and it is not the review of the old account');
+
+    // The review of the new account approves the list of the new account.
+    await registry.approveList(item.id, second.reviewId, { echo: { enabled: true, access: 'read' } });
+    assert.equal(registry.state().connectors[0].approved, true);
+  } finally {
+    await server.close();
+  }
+});

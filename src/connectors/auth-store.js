@@ -54,8 +54,13 @@ export async function readAuthRecord(id) {
 /**
  * Writes the record of a connector. The generation moves on, so a result
  * that was made from an older record cannot be mistaken for the current one.
+ *
+ * The record also carries the generation of the account: a sign-in and a
+ * sign-out move it on, so a client and a review that were made for one
+ * account never stand for the next one. A refresh in the background leaves it
+ * alone — the account is the same one — when `bumpAccountGeneration` is false.
  */
-export async function writeAuthRecord(id, record, { expectedGeneration = null } = {}) {
+export async function writeAuthRecord(id, record, { expectedGeneration = null, bumpAccountGeneration = true } = {}) {
   return enqueue(id, async () => {
     const current = await readAuthRecord(id);
     // A result made from an older record is refused: a sign-out, a removal or
@@ -68,10 +73,12 @@ export async function writeAuthRecord(id, record, { expectedGeneration = null } 
         throw error;
       }
     }
+    const previousAccountGen = Number.isSafeInteger(current?.accountGeneration) ? current.accountGeneration : (Number.isSafeInteger(current?.generation) ? current.generation : 0);
     const next = {
       ...record,
       version: CONNECTOR_AUTH_VERSION,
       generation: (Number.isSafeInteger(current?.generation) ? current.generation : 0) + 1,
+      accountGeneration: bumpAccountGeneration ? previousAccountGen + 1 : previousAccountGen,
     };
     await chrome.storage.local.set({ [connectorAuthKey(id)]: next });
     return next;
@@ -93,16 +100,19 @@ export async function deleteAuthRecord(id) {
 /**
  * Signs a connector out. The record stays, without a token and with a higher
  * generation, so a refresh that is still running for it is dropped when it
- * comes back.
+ * comes back. The generation of the account moves on as well: nothing that
+ * was approved for the account that signed out stands for the next one.
  */
 export async function signOutAuth(id) {
   return enqueue(id, async () => {
     const current = await readAuthRecord(id);
     invalidated.set(id, (invalidated.get(id) ?? 0) + 1);
+    const previousAccountGen = Number.isSafeInteger(current?.accountGeneration) ? current.accountGeneration : (Number.isSafeInteger(current?.generation) ? current.generation : 0);
     const next = {
       ...(current ?? {}),
       version: CONNECTOR_AUTH_VERSION,
       generation: (Number.isSafeInteger(current?.generation) ? current.generation : 0) + 1,
+      accountGeneration: previousAccountGen + 1,
       tokens: null,
       signedOutAt: Date.now(),
     };

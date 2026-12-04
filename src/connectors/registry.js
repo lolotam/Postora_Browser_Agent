@@ -221,6 +221,9 @@ export class ConnectorRegistry {
         id: item.id,
         client: null,
         signature: '',
+        // The generation of the account that signed in: the client and the
+        // review of this connector are bound to it.
+        authGeneration: 0,
         list: [],
         listFingerprint: '',
         listedAt: 0,
@@ -258,17 +261,21 @@ export class ConnectorRegistry {
     // The email the user typed wins, an empty one included: it says that the
     // user cleared it. A connector that signs in and has none shows the email
     // of its sign-in.
+    //
+    // The state of the sign-in is read once, here: the email of the account
+    // comes from it, and so does the generation of the account, which the
+    // client and the review of this connector are bound to. A sign-in that
+    // cannot be read says nothing about the account.
+    const readsSignIn = (item.auth?.type ?? 'none') === 'oauth' && typeof this.authProvider?.state === 'function';
+    const authState = readsSignIn ? await this.authProvider.state(item).catch(() => null) : null;
     let resolvedEmail = Object.hasOwn(emails, item.id) ? emails[item.id] : null;
-    if (resolvedEmail === null && (item.auth?.type ?? 'none') === 'oauth' && typeof this.authProvider?.state === 'function') {
-      try {
-        const authState = await this.authProvider.state(item);
-        resolvedEmail = typeof authState?.email === 'string' ? authState.email.trim() : '';
-      } catch {
-        // A sign-in that cannot be read says nothing about the account.
-        resolvedEmail = '';
-      }
+    if (resolvedEmail === null && readsSignIn) {
+      resolvedEmail = typeof authState?.email === 'string' ? authState.email.trim() : '';
     }
     entry.accountEmail = resolvedEmail ?? '';
+    // A connector that does not sign in with a server has no account, and its
+    // generation stays 0.
+    entry.authGeneration = Number.isSafeInteger(authState?.authGeneration) ? authState.authGeneration : 0;
     entry.toolModes = allModes[item.id] ?? {};
     entry.endpointHash = await endpointHash(item);
     entry.pinRevision = await pinRevisionOf(item.pinned);
@@ -295,7 +302,7 @@ export class ConnectorRegistry {
       return entry;
     }
 
-    const signature = clientSignature(item, entry.endpointHash);
+    const signature = clientSignature(item, entry.endpointHash, entry.authGeneration);
     if (!entry.client || entry.signature !== signature) {
       await this.closeEntry(entry);
       entry.client = this.createClient(item);
@@ -426,6 +433,25 @@ export class ConnectorRegistry {
       }
     }
     return secrets;
+  }
+
+  /**
+   * The generation of the account a connector signed in with.
+   *
+   * A sign-in and a sign-out move it on, a refresh in the background does not.
+   * What the registry built for one account — its client, and the review of
+   * its list — is bound to it, so nothing of one account ever stands for the
+   * next one. A connector that does not sign in with a server, and a sign-in
+   * that cannot be read, have no account to tell apart: 0.
+   */
+  async authGenerationOf(item) {
+    if ((item?.auth?.type ?? 'none') !== 'oauth' || typeof this.authProvider?.state !== 'function') return 0;
+    try {
+      const state = await this.authProvider.state(item);
+      return Number.isSafeInteger(state?.authGeneration) ? state.authGeneration : 0;
+    } catch {
+      return 0;
+    }
   }
 
   /** The list of a connector changed under the registry. */
@@ -983,8 +1009,11 @@ export class ConnectorRegistry {
     const choice = prefs[toolName] ?? item.pinned?.tools?.[toolName] ?? null;
     const enabled = choice ? choice.enabled === true : false;
     const access = choice?.access === 'read' ? 'read' : 'write';
+    // The account is read now as well: a call that was decided for one
+    // account never goes out with the token of the next one.
+    const authGen = await this.authGenerationOf(item);
     return {
-      signature: clientSignature(item, await endpointHash(item)),
+      signature: clientSignature(item, await endpointHash(item), authGen),
       pinRevision: await pinRevisionOf(item.pinned),
       access,
       enabled,
@@ -1025,6 +1054,7 @@ export class ConnectorRegistry {
     const shownFingerprint = entry.listFingerprint;
     const shownHash = entry.endpointHash;
     const shownList = entry.list;
+    const shownAuthGeneration = entry.authGeneration ?? 0;
     const { revision, items } = await readConnectors();
     const item = items.find((one) => one.id === connectorId);
     if (!item) throw new Error('This connector is gone.');
@@ -1092,6 +1122,12 @@ export class ConnectorRegistry {
         if (!stored || (await endpointHash(stored)) !== shownHash) {
           throw approvalError('The address changed since it was shown; look at it again.', 'address-changed');
         }
+        // The list was shown for one account. Another account of the same
+        // server may answer with the very same list, and it was never
+        // reviewed.
+        if ((await this.authGenerationOf(stored)) !== shownAuthGeneration) {
+          throw listChanged('The sign-in changed since it was shown; look at it again.');
+        }
       },
     });
     // The list is approved now, so the calls may go on.
@@ -1108,13 +1144,13 @@ export class ConnectorRegistry {
   /**
    * The id of the review of a list.
    *
-   * It is bound to the connector, its destination, the fingerprint of the list
-   * that is shown, the hints the server gives about its tools and the revision
-   * of the store, and it is used once.
+   * It is bound to the connector, its destination, the account that signed
+   * in, the fingerprint of the list that is shown, the hints the server gives
+   * about its tools and the revision of the store, and it is used once.
    */
   async issueReviewId(entry) {
     const hints = (entry.tools ?? []).map((tool) => `${tool.protocolName}:${tool.hint === true ? 'read' : 'write'}`).join(',');
-    const text = [entry.id, entry.endpointHash, entry.listFingerprint, hints, String(this.revision)].join('|');
+    const text = [entry.id, entry.endpointHash, String(entry.authGeneration ?? 0), entry.listFingerprint, hints, String(this.revision)].join('|');
     return `rv_${(await hashText(text)).slice(7, 31)}`;
   }
 
@@ -1263,9 +1299,10 @@ export function createConnectorRegistry(options = {}) {
 
 /**
  * What makes a client of a connector different from the one before it: the
- * destination and the sign-in. A new one of either needs a new client.
+ * destination, the sign-in and the account that signed in. A new one of any
+ * of them needs a new client.
  */
-function clientSignature(item, endpointHash) {
+function clientSignature(item, endpointHash, authGeneration = 0) {
   const auth = item.auth ?? {};
   return [
     endpointHash,
@@ -1276,6 +1313,9 @@ function clientSignature(item, endpointHash) {
     String(auth.token ?? ''),
     JSON.stringify(auth.headers ?? {}),
     JSON.stringify(auth.env ?? {}),
+    // The account of a sign-in: a token of another account is another
+    // credential, and it never goes out with the client of this one.
+    (auth.type ?? 'none') === 'oauth' ? String(authGeneration) : '',
   ].join('|');
 }
 
