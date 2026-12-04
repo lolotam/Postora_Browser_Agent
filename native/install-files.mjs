@@ -99,9 +99,17 @@ export function writeHostManifest(directory, origin) {
 }
 
 /** Registers the host for this Windows user, for the browsers it supports. */
-export function registerHost(origin, manifestPath) {
-  for (const browser of ['Google\\Chrome', 'Microsoft\\Edge', 'Chromium', 'Comet']) {
-    const result = spawnSync('reg.exe', ['ADD', `HKCU\\Software\\${browser}\\NativeMessagingHosts\\${HOST_NAME}`, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f'], { windowsHide: true, encoding: 'utf8' });
+export function registerHost(origin, manifestPath, {
+  localAppData = process.env.LOCALAPPDATA,
+  spawn = spawnSync,
+} = {}) {
+  for (const browser of ['Google\\Chrome', 'Microsoft\\Edge', 'Chromium', 'Perplexity\\Comet', 'Comet']) {
+    const result = spawn('reg.exe', ['ADD', `HKCU\\Software\\${browser}\\NativeMessagingHosts\\${HOST_NAME}`, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f'], { windowsHide: true, encoding: 'utf8' });
     if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr || 'Native host registration failed.');
+  }
+  if (localAppData && fs.existsSync(manifestPath) && fs.existsSync(path.join(localAppData, 'Perplexity'))) {
+    const perplexityHostsDir = path.join(localAppData, 'Perplexity', 'NativeMessagingHosts');
+    fs.mkdirSync(perplexityHostsDir, { recursive: true });
+    replaceFile(manifestPath, path.join(perplexityHostsDir, HOST_MANIFEST_NAME));
   }
 }
