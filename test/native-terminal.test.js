@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { frame, validateCommand } from '../native/host.mjs';
+import { HOST_MANIFEST_NAME, HOST_NAME, registerHost } from '../native/install-files.mjs';
 import { runNativeCommand } from '../src/native/client.js';
 import { AccessAuthority, FULL_ACCESS } from '../src/permissions/policy.js';
 import { createToolExecutor } from '../src/agent/tools.js';
@@ -204,6 +205,52 @@ test('Windows native host handles coalesced stream frames and refuses an oversiz
     child.stdin.end();
     await new Promise((resolve) => child.once('close', resolve));
     for (const name of [...copied, 'config.json']) fs.unlinkSync(path.join(temporary, name));
+    fs.rmdirSync(temporary);
+  }
+});
+
+test('registerHost registers Perplexity Comet and copies manifest when Perplexity directory exists', () => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'postora-register-host-'));
+  const origin = `chrome-extension://${'a'.repeat(32)}/`;
+  const manifestPath = path.join(temporary, HOST_MANIFEST_NAME);
+  const manifestBody = JSON.stringify({ name: HOST_NAME });
+  fs.writeFileSync(manifestPath, manifestBody);
+  const withoutPerplexity = path.join(temporary, 'without-perplexity');
+  const withPerplexity = path.join(temporary, 'with-perplexity');
+  const perplexityRoot = path.join(withPerplexity, 'Perplexity');
+  fs.mkdirSync(withoutPerplexity, { recursive: true });
+  fs.mkdirSync(perplexityRoot, { recursive: true });
+  const calls = [];
+  const fakeSpawn = (command, args) => {
+    calls.push([command, args]);
+    return { status: 0 };
+  };
+  try {
+    registerHost(origin, manifestPath, { localAppData: withPerplexity, spawn: fakeSpawn });
+    const expectedKeys = [
+      `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${HOST_NAME}`,
+      `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}`,
+      `HKCU\\Software\\Chromium\\NativeMessagingHosts\\${HOST_NAME}`,
+      `HKCU\\Software\\Perplexity\\Comet\\NativeMessagingHosts\\${HOST_NAME}`,
+      `HKCU\\Software\\Comet\\NativeMessagingHosts\\${HOST_NAME}`,
+    ];
+    assert.deepEqual(calls.map(([command, args]) => [command, args[1]]), expectedKeys.map((key) => ['reg.exe', key]));
+    const copiedManifest = path.join(perplexityRoot, 'NativeMessagingHosts', HOST_MANIFEST_NAME);
+    assert.equal(fs.readFileSync(copiedManifest, 'utf8'), manifestBody);
+
+    calls.length = 0;
+    registerHost(origin, manifestPath, { localAppData: withoutPerplexity, spawn: fakeSpawn });
+    assert.equal(calls.length, 5);
+    assert.equal(fs.existsSync(path.join(withoutPerplexity, 'Perplexity')), false);
+  } finally {
+    const copiedManifest = path.join(perplexityRoot, 'NativeMessagingHosts', HOST_MANIFEST_NAME);
+    if (fs.existsSync(copiedManifest)) fs.unlinkSync(copiedManifest);
+    const hostsDir = path.join(perplexityRoot, 'NativeMessagingHosts');
+    if (fs.existsSync(hostsDir)) fs.rmdirSync(hostsDir);
+    if (fs.existsSync(perplexityRoot)) fs.rmdirSync(perplexityRoot);
+    if (fs.existsSync(withPerplexity)) fs.rmdirSync(withPerplexity);
+    if (fs.existsSync(withoutPerplexity)) fs.rmdirSync(withoutPerplexity);
+    if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
     fs.rmdirSync(temporary);
   }
 });
