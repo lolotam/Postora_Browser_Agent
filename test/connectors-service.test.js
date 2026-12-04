@@ -1443,3 +1443,53 @@ test('a changed list clears the previous review id before the next review id is 
     await server.close();
   }
 });
+
+test('an older tools-changed update never overwrites a newer review id on the same client', async () => {
+  const server = await startFakeMcpServer();
+  try {
+    const authGeneration = 1;
+    const authProvider = movingAccount(() => authGeneration);
+    const item = await activeConnector(server, { auth: { type: 'oauth' } });
+    const registry = newRegistry({ authProvider });
+    await registry.refresh({});
+    const entry = registry.entries.get(item.id);
+    const client = entry.client;
+
+    const heldReview = gate();
+    let reviewReached;
+    const atReviewHash = new Promise((resolve) => { reviewReached = resolve; });
+    const realDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    let holdNextReviewHash = false;
+    globalThis.crypto.subtle.digest = async (...args) => {
+      if (holdNextReviewHash && new TextDecoder().decode(args[1]).includes(`${item.id}|`)) {
+        holdNextReviewHash = false;
+        reviewReached();
+        await heldReview.promise;
+      }
+      return realDigest(...args);
+    };
+    try {
+      const firstList = [{ name: 'alpha', description: 'First list.', inputSchema: { type: 'object', properties: {} } }];
+      const secondList = [{ name: 'beta', description: 'Second list.', inputSchema: { type: 'object', properties: {} } }];
+
+      holdNextReviewHash = true;
+      const firstUpdate = registry.handleToolsChanged(entry, firstList, 'changed', { client, authGeneration });
+      await atReviewHash;
+
+      // While the first review hash is held, a newer list arrives on the same
+      // client and account and finishes publishing its own review id.
+      await registry.handleToolsChanged(entry, secondList, 'changed', { client, authGeneration });
+      const currentReviewId = entry.reviewId;
+      assert.ok(currentReviewId, 'the newer list has its own review id');
+
+      heldReview.open();
+      await firstUpdate;
+      assert.equal(entry.reviewId, currentReviewId, 'the older update did not overwrite the newer review id');
+      assert.equal(entry.list[0].name, 'beta', 'and the newer list stays in place');
+    } finally {
+      globalThis.crypto.subtle.digest = realDigest;
+    }
+  } finally {
+    await server.close();
+  }
+});

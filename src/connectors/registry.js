@@ -401,8 +401,12 @@ export class ConnectorRegistry {
     // The review id covers the hints of the tools that are shown, so it is
     // issued after the tools were built.
     if (!entry.approved && entry.list.length) {
+      const reviewedList = entry.list;
+      const reviewedFingerprint = entry.listFingerprint;
       const nextReviewId = await this.issueReviewId(entry);
-      if (seq !== entry.loadSeq) return entry;
+      if (seq !== entry.loadSeq || entry.list !== reviewedList || entry.listFingerprint !== reviewedFingerprint) {
+        return entry;
+      }
       entry.status = 'review';
       entry.reviewId = nextReviewId;
     }
@@ -531,6 +535,7 @@ export class ConnectorRegistry {
       // The server says its list changed, and the client has only its old
       // copy: the tools of this connector are off until the list is fetched
       // again and compared.
+      entry.loadSeq += 1;
       entry.approved = false;
       entry.reviewId = '';
       entry.listedAt = 0;
@@ -539,10 +544,13 @@ export class ConnectorRegistry {
       void this.refresh({ attached: this.attached, force: true }).catch(() => {});
       return;
     }
-    const fingerprint = await fingerprintTools(Array.isArray(tools) ? tools : []);
-    if (stale()) return;
+    const startSeq = entry.loadSeq;
+    const nextList = Array.isArray(tools) ? tools : [];
+    const fingerprint = await fingerprintTools(nextList);
+    if (stale() || entry.loadSeq !== startSeq) return;
     if (fingerprint === entry.listFingerprint) return;
-    entry.list = Array.isArray(tools) ? tools : [];
+    const seq = ++entry.loadSeq;
+    entry.list = nextList;
     entry.listFingerprint = fingerprint;
     entry.listedAt = this.now();
     entry.approved = false;
@@ -550,7 +558,7 @@ export class ConnectorRegistry {
     entry.status = 'review';
     this.buildEntryTools(entry);
     const nextReviewId = await this.issueReviewId(entry);
-    if (stale()) return;
+    if (stale() || entry.loadSeq !== seq || entry.list !== nextList || entry.listFingerprint !== fingerprint) return;
     entry.reviewId = nextReviewId;
     this.build();
   }
