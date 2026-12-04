@@ -293,7 +293,8 @@ html[dir="rtl"] body { letter-spacing: 0; }
 @media (prefers-color-scheme: dark) {
   .connector-card-count { color: #4ade80; }
 }
-.connector-card-edit {
+.connector-card-top-actions { display: inline-flex; align-items: center; gap: 2px; }
+.connector-card-edit, .connector-card-remove {
   width: 20px; height: 20px; padding: 0; font-size: 11px; border-radius: 5px;
   display: inline-flex; align-items: center; justify-content: center;
 }

@@ -1151,6 +1151,13 @@
       </div>
       <!-- The sign-in with the server is not made here: it is asked on the
            page of the connector, after it is saved. -->
+      <div class="field" id="connectorDialogClientIdField" hidden>
+        <div class="row between">
+          <label for="connectorDialogClientIdInput" data-i18n="connector.clientId"></label>
+          <a id="connectorDialogDocsLink" target="_blank" rel="noopener noreferrer" data-i18n="connector.openKeyPage" hidden></a>
+        </div>
+        <input id="connectorDialogClientIdInput" type="text" dir="ltr" autocomplete="off" />
+      </div>
       <p class="muted" id="connectorOauthNote" data-i18n="connector.oauthNote" hidden></p>
       <label class="check connector-confirm" id="connectorConfirmField" hidden>
         <input type="checkbox" id="connectorConfirm" />

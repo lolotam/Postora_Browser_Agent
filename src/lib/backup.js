@@ -226,9 +226,10 @@ async function connectorSnapshot() {
   let auth = {};
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const before = await readConnectors();
-    const records = await connectorAuthMap(before.items);
+    const exported = before.items.filter((item) => item.onboardingDraft !== true);
+    const records = await connectorAuthMap(exported);
     const after = await readConnectors();
-    items = before.items;
+    items = exported;
     auth = records;
     if (after.revision === before.revision) break;
   }
@@ -452,7 +453,7 @@ async function restoreConnectors(connectors, { preserveLocalCredentials, auth, r
  * file did not name.
  */
 async function restoredConnector(raw, localItem, { preserveLocalCredentials }) {
-  const item = normalizeConnector({ ...raw, enabled: false, pinned: {} });
+  const item = normalizeConnector({ ...raw, enabled: false, pinned: {}, onboardingDraft: false });
   if (!item) return null;
   // The list every preference came from is kept, so a tool that changed its
   // meaning does not inherit the mark.

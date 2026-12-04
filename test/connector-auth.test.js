@@ -86,8 +86,7 @@ async function oauthConnector(url, over = {}) {
     ...over,
   });
   await setConnectorEnabled(item.id, true, { revision });
-  const [stored] = (await readConnectors()).items;
-  return stored;
+  return (await readConnectors()).items.find((one) => one.id === item.id);
 }
 
 /** The servers of the tests, closed when the run is over. */
@@ -1371,4 +1370,151 @@ test('a callback of a cancelled popup rejects as no-attempt even after a newer p
   const signedIn = await second;
   assert.equal(signedIn.signedIn, true, 'the second popup keeps its own attempt and completes');
   assert.equal(signedIn.authGeneration, 2);
+});
+
+test('DCR client_secret_post sends client_secret in body on exchange and refresh, is scrubbed by secretsFor, and cleared on sign-out', async () => {
+  const clock = fakeClock();
+  const dcrCred = 'dcr-post-verifier-value';
+  const server = await fakeServer({ clientSecret: dcrCred, tokenAuthMethod: 'client_secret_post', expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+
+  await provider.signIn(item);
+
+  assert.equal(server.state.tokens.length, 1);
+  assert.equal(server.state.tokens[0].client_secret, dcrCred);
+  assert.ok((await provider.secretsFor(item)).includes(dcrCred), 'secretsFor scrubs DCR client_secret');
+
+  clock.advance(3700 * 1000);
+  const refreshed = await provider.credential(item);
+  assert.equal(refreshed.signedIn, true, 'refresh passes DCR client_secret');
+  assert.equal(server.state.tokens.length, 2);
+  assert.equal(server.state.tokens[1].grant_type, 'refresh_token');
+  assert.equal(server.state.tokens[1].client_secret, dcrCred);
+
+  await provider.signOut(item);
+  assert.equal((await readAuthRecord(item.id)).clientSecret, '', 'signOut clears DCR clientSecret');
+});
+
+test('DCR omitted or client_secret_basic uses RFC 6749 form-urlencoded Basic auth across spaces and punctuation', async () => {
+  const clock = fakeClock();
+  const dcrId = "client id!(')*";
+  const dcrCred = "cred val!('):+";
+  // Expected per RFC 6749 §2.3.1 (URLSearchParams serialization: space -> '+', '*', '-', '_', '.' kept).
+  const expectedBasic = `Basic ${Buffer.from("client+id%21%28%27%29*:cred+val%21%28%27%29%3A%2B").toString('base64')}`;
+
+  // Omitted token_endpoint_auth_method with client_secret defaults per RFC 7591 §2 to client_secret_basic.
+  const supabaseLike = await fakeServer({ clientId: dcrId, clientSecret: dcrCred, expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(supabaseLike.url);
+
+  await provider.signIn(item);
+
+  assert.equal(supabaseLike.state.tokens[0]._authorization, expectedBasic);
+  assert.equal(supabaseLike.state.tokens[0].client_id, undefined, 'does not duplicate client_id in form body');
+  assert.equal(supabaseLike.state.tokens[0].client_secret, undefined, 'does not duplicate client_secret in form body');
+
+  clock.advance(3700 * 1000);
+  const refreshed = await provider.credential(item);
+  assert.equal(refreshed.signedIn, true);
+  assert.equal(supabaseLike.state.tokens[1]._authorization, expectedBasic);
+  assert.equal(supabaseLike.state.tokens[1].client_id, undefined);
+  assert.equal(supabaseLike.state.tokens[1].client_secret, undefined);
+
+  // Explicit token_endpoint_auth_method: client_secret_basic produces the exact same header.
+  const basicServer = await fakeServer({ clientId: dcrId, clientSecret: dcrCred, tokenAuthMethod: 'client_secret_basic' });
+  const itemBasic = await oauthConnector(basicServer.url, { name: 'Basic' });
+  await provider.signIn(itemBasic);
+  assert.equal(basicServer.state.tokens[0]._authorization, expectedBasic);
+});
+
+test('DCR explicit none ignores stray secret and unsupported token_endpoint_auth_method fails registration', async () => {
+  const strayCred = ['stray', 'ignored'].join('-');
+  const noneWithSecret = await fakeServer({ clientSecret: strayCred, tokenAuthMethod: 'none' });
+  const { provider } = newProvider();
+  const itemA = await oauthConnector(noneWithSecret.url, { name: 'None' });
+  await provider.signIn(itemA);
+  assert.equal(noneWithSecret.state.tokens[0].client_secret, undefined);
+  assert.equal((await readAuthRecord(itemA.id)).clientSecret, undefined);
+
+  const jwtServer = await fakeServer({ tokenAuthMethod: 'private_key_jwt' });
+  const itemB = await oauthConnector(jwtServer.url, { name: 'JWT' });
+  await assert.rejects(() => provider.signIn(itemB), (err) => err?.code === 'registration-failed');
+});
+
+test('Streamable HTTP POST challenge cancels long-lived GET event stream immediately in headers-only mode', async () => {
+  const server = await fakeServer();
+  let getStreamCancelled = false;
+  const stubFetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'mcp.streamable.test' && url.pathname === '/mcp') {
+      if ((init.method ?? 'GET') === 'GET') {
+        const neverEnding = new ReadableStream({
+          cancel() {
+            getStreamCancelled = true;
+          },
+        });
+        return new Response(neverEnding, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      if (init.method === 'POST') {
+        return new Response('', {
+          status: 401,
+          headers: {
+            'www-authenticate': `Bearer resource_metadata="${server.issuer}/custom/pr-meta", scope="ads_read"`,
+          },
+        });
+      }
+    }
+    if (url.href === `${server.issuer}/custom/pr-meta`) {
+      return new Response(JSON.stringify({
+        resource: 'https://mcp.streamable.test/mcp',
+        authorization_servers: [server.issuer],
+        scopes_supported: ['ads_read'],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return fetch(input, init);
+  };
+  const { provider } = newProvider({ fetch: stubFetch });
+  const item = await oauthConnector('https://mcp.streamable.test/mcp');
+
+  await provider.signIn(item);
+
+  assert.equal(getStreamCancelled, true, 'headers-only GET probe cancels streaming body immediately');
+  assert.equal(server.state.authorizations[0].scope, 'ads_read');
+  assert.equal(server.state.tokens[0].resource, 'https://mcp.streamable.test/mcp');
+});
+
+test('401 without resource_metadata falls back to origin RFC 8414, while broken explicit advertisement fails', async () => {
+  const server = await fakeServer({ metadataIssuer: 'https://mcp.rfc8414.test' });
+  let advertiseBrokenUrl = false;
+  const stubFetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'mcp.rfc8414.test') {
+      const proxied = new URL(url.pathname + url.search, server.issuer);
+      if (url.pathname.startsWith('/.well-known/oauth-protected-resource') || url.pathname === '/missing-pr') {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.pathname === '/v1/mcp') {
+        return new Response('', advertiseBrokenUrl
+          ? { status: 401, headers: { 'www-authenticate': 'Bearer resource_metadata="https://mcp.rfc8414.test/missing-pr"' } }
+          : { status: 401 });
+      }
+      return fetch(proxied, init);
+    }
+    return fetch(input, init);
+  };
+  const { provider } = newProvider({ fetch: stubFetch });
+  const item = await oauthConnector('https://mcp.rfc8414.test/v1/mcp');
+
+  await provider.signIn(item);
+
+  const record = await readAuthRecord(item.id);
+  assert.equal(record.resource, 'https://mcp.rfc8414.test/v1/mcp');
+  assert.equal(server.state.authorizations.length, 1);
+
+  advertiseBrokenUrl = true;
+  await assert.rejects(() => provider.signIn(item), (err) => err?.code === 'no-metadata');
 });

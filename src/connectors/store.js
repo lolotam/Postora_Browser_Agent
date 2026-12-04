@@ -135,7 +135,8 @@ export async function updateConnector(id, patch, { revision, guard } = {}) {
 
 /** Switches one connector on or off, with the same compare-and-set. */
 export async function setConnectorEnabled(id, enabled, { revision } = {}) {
-  return serial(() => updateItem(id, { enabled: enabled === true }, revision));
+  const patch = enabled === true ? { enabled: true, onboardingDraft: false } : { enabled: false };
+  return serial(() => updateItem(id, patch, revision));
 }
 
 /**
@@ -143,13 +144,14 @@ export async function setConnectorEnabled(id, enabled, { revision } = {}) {
  * given out again. Its sign-in goes with it: the record of a connector that
  * is gone is a secret of nothing.
  */
-export async function removeConnector(id, { revision } = {}) {
+export async function removeConnector(id, { revision, guard } = {}) {
   return serial(async () => {
     const record = await readRaw();
     assertRevision(record, revision);
     const index = record.items.findIndex((item) => item?.id === id);
     if (index === -1) throw new ConnectorStoreError('This connector is gone.', { code: 'not-found' });
     const removed = record.items[index];
+    if (guard) await guard(removed);
     record.items = record.items.filter((item) => item?.id !== id);
     record.tombstones = addTombstone(record.tombstones, removed);
     const saved = await writeRaw(record);
@@ -237,6 +239,10 @@ async function updateItem(id, patch, revision, guard) {
     const email = cleanAccountEmail(patch.accountEmail);
     if (email === undefined) delete next.accountEmail;
     else next.accountEmail = email;
+  }
+  if (Object.hasOwn(patch, 'onboardingDraft')) {
+    if (patch.onboardingDraft === true) next.onboardingDraft = true;
+    else delete next.onboardingDraft;
   }
   // The modes of the tools are written as they come, with anything that is
   // not one of the four modes taken out.
@@ -346,6 +352,7 @@ function buildItem(draft, record) {
     // A new connector is never approved: the user approves its tools.
     pinned: {},
     toolPrefs: draft?.toolPrefs ?? {},
+    ...(draft?.onboardingDraft === true ? { onboardingDraft: true } : {}),
     slug,
     createdAt: Number.isFinite(draft?.createdAt) ? draft.createdAt : Date.now(),
   });

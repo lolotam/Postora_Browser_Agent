@@ -1618,3 +1618,170 @@ test('a cache-only refresh keeps a newer callback list, and a callback supersede
     await server.close();
   }
 });
+
+test('onlyOnboardingDraft guard protects non-draft connectors and clears onboardingDraft on sign-in or update', async () => {
+  const account = { signedIn: false, signedOut: false, failState: false };
+  const authProvider = {
+    state: async () => {
+      if (account.failState) throw new Error('storage read failed');
+      return {
+        method: 'oauth',
+        signedIn: account.signedIn,
+        needsSignIn: !account.signedIn,
+        signedOut: account.signedOut,
+        issuer: 'https://auth.acme.test',
+        clientId: 'client-1',
+        expiresAt: 0,
+        email: 'token@acme.test',
+      };
+    },
+    secretsFor: async () => [],
+    signIn: async (_item, { beforeCommit } = {}) => {
+      account.signedIn = true;
+      account.signedOut = false;
+      if (beforeCommit) await beforeCommit({ accountGeneration: 1 });
+      return { ok: true, authGeneration: 1 };
+    },
+    signOut: async () => { account.signedIn = false; account.signedOut = true; },
+  };
+  const registry = newRegistry({ authProvider });
+  const service = createConnectorService({ registry, authProvider });
+
+  // A manually added OAuth connector without onboardingDraft cannot be deleted by draft cleanup.
+  const manual = await service.add({
+    name: 'Manual Monday',
+    address: 'https://mcp.monday.com/sse',
+    authType: 'oauth',
+  });
+  const manualItem = manual.connectors.find((one) => one.name === 'Manual Monday');
+  assert.equal(manualItem.onboardingDraft, false);
+  assert.equal(manualItem.presetId, 'monday', 'legacy Monday /sse URL still resolves to monday preset');
+  await assert.rejects(
+    () => service.remove(manualItem.id, manual.revision, { onlyOnboardingDraft: true }),
+    (err) => err?.code === 'not-draft',
+  );
+
+  // Staged onboarding draft holds an active worker lease: foreign cleanup without onboardingLease is blocked,
+  // unreadable auth state is also blocked, and owner cleanup with matching onboardingLease succeeds.
+  const stagedA = await service.add({
+    name: 'Draft A',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    onboardingDraft: true,
+  });
+  const draftA = stagedA.connectors.find((one) => one.name === 'Draft A');
+  assert.equal(draftA.onboardingDraft, true);
+  assert.equal(draftA.onboardingActive, true);
+  assert.ok(stagedA.onboardingLease);
+  await assert.rejects(
+    () => service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true }),
+    (err) => err?.code === 'not-draft',
+  );
+  await assert.rejects(
+    () => service.signIn(draftA.id, { clientId: 'client-1' }),
+    (err) => err?.code === 'sign-in-running',
+  );
+  account.failState = true;
+  await assert.rejects(
+    () => service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true, onboardingLease: stagedA.onboardingLease }),
+    (err) => err?.code === 'not-draft',
+  );
+  account.failState = false;
+  await service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true, onboardingLease: stagedA.onboardingLease });
+  assert.equal((await service.list()).connectors.some((one) => one.id === draftA.id), false);
+
+  const stagedB = await service.add({
+    name: 'Draft B',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    onboardingDraft: true,
+  });
+  const draftB = stagedB.connectors.find((one) => one.name === 'Draft B');
+  await service.signIn(draftB.id, { clientId: 'client-1', onboardingLease: stagedB.onboardingLease });
+  const afterSignIn = await service.list();
+  const signedItem = afterSignIn.connectors.find((one) => one.id === draftB.id);
+  assert.equal(signedItem.onboardingDraft, false, 'signIn promotes connector out of onboardingDraft');
+  assert.equal(signedItem.onboardingActive, false);
+  await assert.rejects(
+    () => service.remove(draftB.id, afterSignIn.revision, { onlyOnboardingDraft: true, onboardingLease: stagedB.onboardingLease }),
+    (err) => err?.code === 'not-draft',
+  );
+
+  // Explicit update (e.g. rename) also promotes out of onboardingDraft and releases the lease.
+  account.signedIn = false;
+  const stagedC = await service.add({
+    name: 'Draft C',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    onboardingDraft: true,
+  });
+  const draftC = stagedC.connectors.find((one) => one.name === 'Draft C');
+  const renamed = await service.update(draftC.id, { revision: stagedC.revision, name: 'Saved C' });
+  const renamedItem = renamed.connectors.find((one) => one.id === draftC.id);
+  assert.equal(renamedItem.onboardingDraft, false);
+  assert.equal(renamedItem.onboardingActive, false);
+});
+
+test('inFlightSignIns ref-counting blocks draft removal during startup and survives overlapping sign-in failure', async () => {
+  let signInStarted;
+  const startedPromise = new Promise((resolve) => { signInStarted = resolve; });
+  let finishSignIn;
+  const finishPromise = new Promise((resolve) => { finishSignIn = resolve; });
+  const authProvider = {
+    state: async () => ({ signedIn: false, needsSignIn: true, issuer: '', clientId: '', expiresAt: 0, signedOut: false }),
+    signIn: async (_item, { beforeCommit } = {}) => {
+      signInStarted();
+      await finishPromise;
+      if (beforeCommit) await beforeCommit({ accountGeneration: 1 });
+      return { ok: true, authGeneration: 1 };
+    },
+  };
+  const service = createConnectorService({ registry: newRegistry({ authProvider }), authProvider });
+  const staged = await service.add({
+    name: 'Draft Concurrent',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    onboardingDraft: true,
+  });
+  const draft = staged.connectors.find((one) => one.name === 'Draft Concurrent');
+
+  // Delay storage read during signIn startup so we verify the synchronous guard blocks remove() immediately.
+  const realGet = globalThis.chrome.storage.local.get;
+  let releaseRead;
+  let readHeld = false;
+  const readPromise = new Promise((resolve) => { releaseRead = resolve; });
+  globalThis.chrome.storage.local.get = async (keys) => {
+    if (!readHeld && [].concat(keys).includes('connectors')) {
+      readHeld = true;
+      await readPromise;
+    }
+    return realGet(keys);
+  };
+  let firstSignIn;
+  try {
+    firstSignIn = service.signIn(draft.id, { onboardingLease: staged.onboardingLease });
+    // Immediately after synchronous startup of signIn (before storage read resolves), draft removal is rejected.
+    await assert.rejects(
+      () => service.remove(draft.id, staged.revision, { onlyOnboardingDraft: true, onboardingLease: staged.onboardingLease }),
+      (err) => err?.code === 'not-draft',
+    );
+    releaseRead();
+    await startedPromise;
+  } finally {
+    globalThis.chrome.storage.local.get = realGet;
+  }
+
+  // An overlapping foreign sign-in fails on lease check without decrementing the first call's guard to 0.
+  await assert.rejects(
+    () => service.signIn(draft.id, { onboardingLease: 'foreign-lease' }),
+    (err) => err?.code === 'sign-in-running',
+  );
+  await assert.rejects(
+    () => service.remove(draft.id, staged.revision, { onlyOnboardingDraft: true, onboardingLease: staged.onboardingLease }),
+    (err) => err?.code === 'not-draft',
+  );
+
+  finishSignIn();
+  await firstSignIn;
+  assert.equal((await service.list()).connectors.find((one) => one.id === draft.id)?.onboardingDraft, false);
+});

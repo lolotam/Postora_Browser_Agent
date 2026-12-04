@@ -576,7 +576,10 @@ async function handleRequest(msg, sender) {
       return answer;
     }
     case 'connectors-remove': {
-      const answer = await connectorService.remove(msg.id, msg.revision);
+      const answer = await connectorService.remove(msg.id, msg.revision, {
+        onlyOnboardingDraft: msg.onlyOnboardingDraft === true,
+        onboardingLease: typeof msg.onboardingLease === 'string' ? msg.onboardingLease : '',
+      });
       broadcastConnectors(answer);
       return answer;
     }
@@ -585,7 +588,10 @@ async function handleRequest(msg, sender) {
     case 'connectors-signin':
       // The sign-in opens a window of the browser and waits for the user, so
       // the worker stays awake while it runs.
-      return withKeepAlive(() => connectorService.signIn(msg.id, { clientId: msg.clientId }));
+      return withKeepAlive(() => connectorService.signIn(msg.id, {
+        clientId: msg.clientId,
+        onboardingLease: typeof msg.onboardingLease === 'string' ? msg.onboardingLease : '',
+      }));
     case 'connectors-signout':
       return connectorService.signOut(msg.id);
     case 'connectors-review':

@@ -66,6 +66,12 @@ export async function startFakeOAuthServer(options = {}) {
     scopes: ['files:read'],
     /** True when the MCP server answers every call with an error. */
     callError: false,
+    /** Optional client id issued by DCR. */
+    clientId: 'client_of_the_test',
+    /** Optional client secret issued by DCR and checked at /token. */
+    clientSecret: '',
+    /** Optional token endpoint auth method advertised by DCR. */
+    tokenAuthMethod: '',
     ...options,
   };
   config.tools = [...config.tools];
@@ -203,12 +209,15 @@ export async function startFakeOAuthServer(options = {}) {
         return;
       }
       state.registrations.push(form);
-      sendJson(res, 201, {
-        client_id: 'client_of_the_test',
+      const regDoc = {
+        client_id: config.clientId || 'client_of_the_test',
         client_id_issued_at: 1,
         redirect_uris: Array.isArray(form.redirect_uris) ? form.redirect_uris : [],
-        token_endpoint_auth_method: 'none',
-      });
+      };
+      if (config.tokenAuthMethod) regDoc.token_endpoint_auth_method = config.tokenAuthMethod;
+      else if (!config.clientSecret) regDoc.token_endpoint_auth_method = 'none';
+      if (config.clientSecret) regDoc.client_secret = config.clientSecret;
+      sendJson(res, 201, regDoc);
       return;
     }
     // The page of the sign-in.
@@ -225,7 +234,32 @@ export async function startFakeOAuthServer(options = {}) {
     // The tokens.
     if (url.pathname === '/token' && req.method === 'POST') {
       const form = formOf(body);
+      if (req.headers.authorization) form._authorization = req.headers.authorization;
       state.tokens.push(form);
+      const expectedMethod = config.tokenAuthMethod || (config.clientSecret ? 'client_secret_basic' : 'none');
+      if (expectedMethod === 'none') {
+        if (Object.hasOwn(form, 'client_secret') || req.headers.authorization) {
+          sendJson(res, 400, { error: 'invalid_request' });
+          return;
+        }
+      } else if (expectedMethod === 'client_secret_basic') {
+        const authHeader = String(req.headers.authorization ?? '');
+        const rawB64 = authHeader.startsWith('Basic ') ? authHeader.slice(6) : '';
+        const decoded = rawB64 ? Buffer.from(rawB64, 'base64').toString('utf8') : '';
+        const colon = decoded.indexOf(':');
+        const decodeForm = (part) => decodeURIComponent(part.replaceAll('+', '%20'));
+        const idOk = colon > 0 && decodeForm(decoded.slice(0, colon)) === (config.clientId || 'client_of_the_test');
+        const secOk = colon > 0 && decodeForm(decoded.slice(colon + 1)) === config.clientSecret;
+        if (!idOk || !secOk || Object.hasOwn(form, 'client_id') || Object.hasOwn(form, 'client_secret')) {
+          sendJson(res, 401, { error: 'invalid_client' });
+          return;
+        }
+      } else if (expectedMethod === 'client_secret_post') {
+        if (form.client_secret !== config.clientSecret || form.client_id !== (config.clientId || 'client_of_the_test')) {
+          sendJson(res, 422, { error: 'invalid_client', message: 'Required parameter: client_secret' });
+          return;
+        }
+      }
       if (form.grant_type === 'refresh_token' && config.refreshFails) {
         sendJson(res, 400, { error: 'invalid_grant', error_description: 'The refresh token is not valid any more.' });
         return;

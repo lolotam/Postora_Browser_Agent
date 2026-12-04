@@ -13,6 +13,7 @@
 
 import {
   CONNECTOR_AUTH_PREFIX,
+  ConnectorStoreError,
   addConnector,
   readConnectors,
   removeConnector,
@@ -23,8 +24,8 @@ import { sharedAuthProvider } from '../connectors/auth.js';
 import { createConnectorRegistry } from '../connectors/registry.js';
 import { validateConnectorUrl, addressNeedsConfirmation } from '../connectors/http-transport.js';
 import { freeName, parseImport } from '../connectors/import.js';
-import { nameKey, secretIdentityHash } from '../connectors/model.js';
-import { REMOTE_PRESETS, canonicalPresetUrl } from '../connectors/remote-presets.js';
+import { nameKey, normalizeConnector, secretIdentityHash } from '../connectors/model.js';
+import { findRemotePresetByUrl } from '../connectors/remote-presets.js';
 
 /** The sign-in methods a connector can use. */
 const AUTH_TYPES = new Set(['none', 'bearer', 'headers', 'oauth']);
@@ -42,6 +43,35 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
   // The sign-in of the connectors: the worker owns the tokens, and the panel
   // never holds one.
   const auth = authProvider ?? sharedAuthProvider();
+  const ONBOARDING_LEASE_MS = 10 * 60_000;
+  const onboardingLeases = new Map();
+  const inFlightSignIns = new Map();
+  const pendingDraftRemovals = new Set();
+
+  function isSigningIn(id) {
+    return (inFlightSignIns.get(id) ?? 0) > 0;
+  }
+
+  function beginSignIn(id) {
+    inFlightSignIns.set(id, (inFlightSignIns.get(id) ?? 0) + 1);
+  }
+
+  function endSignIn(id) {
+    const next = (inFlightSignIns.get(id) ?? 0) - 1;
+    if (next > 0) inFlightSignIns.set(id, next);
+    else inFlightSignIns.delete(id);
+  }
+
+  function hasActiveOnboardingLease(id) {
+    if (isSigningIn(id)) return true;
+    const lease = onboardingLeases.get(id);
+    if (!lease) return false;
+    if (lease.expiresAt <= Date.now()) {
+      onboardingLeases.delete(id);
+      return false;
+    }
+    return true;
+  }
 
   /**
    * The list of the connectors, as the page shows it.
@@ -109,6 +139,8 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       // of them: an address that carries a query is never the address of a
       // catalog entry.
       presetId: presetIdOf(item),
+      onboardingDraft: item.onboardingDraft === true,
+      onboardingActive: item.onboardingDraft === true && hasActiveOnboardingLease(item.id),
       authType: item.auth?.type ?? 'none',
       // The fact that a key is stored, never the key itself.
       hasKey: hasKeyOf(item),
@@ -239,9 +271,18 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       remote: { url, secretAddress: draft?.secretAddress === true },
       auth: authOf(draft),
       accountEmail,
+      ...(draft?.onboardingDraft === true ? { onboardingDraft: true } : {}),
     });
+    let onboardingLease = '';
+    if (draft?.onboardingDraft === true) {
+      onboardingLease = crypto.randomUUID();
+      onboardingLeases.set(item.id, {
+        lease: onboardingLease,
+        expiresAt: Date.now() + ONBOARDING_LEASE_MS,
+      });
+    }
     const answer = await list();
-    return { ...answer, id: item.id };
+    return onboardingLease ? { ...answer, id: item.id, onboardingLease } : { ...answer, id: item.id };
   }
 
   /**
@@ -305,6 +346,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     }
     if (patch.enabled !== undefined) {
       await setConnectorEnabled(wanted, patch.enabled === true, { revision: patch.revision });
+      if (patch.enabled === true) onboardingLeases.delete(wanted);
       // A connector that was switched on is connected right away, so the page
       // shows what it answers and which tools it has. One that was switched
       // off is let go: no session stays open for it.
@@ -365,6 +407,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
     const nextAuth = authAfter(item, patch);
     if (nextAuth) next.auth = nextAuth;
     if (!Object.keys(next).length) return list();
+    if (item.onboardingDraft === true) next.onboardingDraft = false;
     if (next.auth || next.remote) {
       // A new destination or a new sign-in is a new server to the user: the
       // approval of the old tool list does not carry over, and the sign-in
@@ -377,6 +420,7 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
       next.toolPrefs = {};
     }
     await updateConnector(wanted, next, { revision: patch.revision });
+    if (item.onboardingDraft === true) onboardingLeases.delete(wanted);
     // The old sign-in goes only once the change was really written: a page
     // with a stale revision is refused and loses nothing.
     if (next.auth || next.remote) await dropSignIn(wanted);
@@ -445,9 +489,44 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
   }
 
   /** Removes a connector, and the sign-in that belonged to it. */
-  async function remove(id, revision) {
+  async function remove(id, revision, { onlyOnboardingDraft = false, onboardingLease = '' } = {}) {
     const wanted = connectorId(id);
-    await removeConnector(wanted, { revision });
+    if (onlyOnboardingDraft) {
+      if (isSigningIn(wanted) || pendingDraftRemovals.has(wanted)) {
+        throw new ConnectorStoreError('This connector is signing in right now.', { code: 'not-draft' });
+      }
+      pendingDraftRemovals.add(wanted);
+    }
+    const guard = onlyOnboardingDraft
+      ? async (raw) => {
+        if (isSigningIn(wanted)) {
+          throw new ConnectorStoreError('This connector is signing in right now.', { code: 'not-draft' });
+        }
+        const lease = onboardingLeases.get(wanted);
+        if (lease && lease.expiresAt > Date.now() && (!onboardingLease || lease.lease !== onboardingLease)) {
+          throw new ConnectorStoreError('Another panel is setting up this connector.', { code: 'not-draft' });
+        }
+        const current = normalizeConnector(raw);
+        if (!current || current.onboardingDraft !== true || current.enabled === true || Boolean(current.pinned?.fingerprint) || Boolean(current.accountEmail)) {
+          throw new ConnectorStoreError('This connector is no longer an onboarding draft.', { code: 'not-draft' });
+        }
+        let liveAuth = null;
+        try {
+          liveAuth = await auth.state(current);
+        } catch {
+          throw new ConnectorStoreError('The sign-in state of this connector could not be verified.', { code: 'not-draft' });
+        }
+        if (!liveAuth || liveAuth.signedIn === true || liveAuth.signedOut === true) {
+          throw new ConnectorStoreError('This connector already has a sign-in.', { code: 'not-draft' });
+        }
+      }
+      : undefined;
+    try {
+      await removeConnector(wanted, { revision, guard });
+    } finally {
+      if (onlyOnboardingDraft) pendingDraftRemovals.delete(wanted);
+    }
+    onboardingLeases.delete(wanted);
     await dropSignIn(wanted);
     return list();
   }
@@ -460,122 +539,140 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
    * its own. The client id is the one the user typed, and it is not a secret:
    * it names the client of the extension to the sign-in server.
    */
-  async function signIn(id, { clientId = '' } = {}) {
+  async function signIn(id, { clientId = '', onboardingLease = '' } = {}) {
     const wanted = connectorId(id);
-    const item = await connectorOf(wanted);
-    if ((item.auth?.type ?? 'none') !== 'oauth') {
-      const error = new Error('This connector does not sign in with a server.');
-      error.code = 'not-oauth';
-      throw error;
+    if (pendingDraftRemovals.has(wanted)) {
+      throw new ConnectorStoreError('This connector is gone.', { code: 'not-found' });
     }
-    // The client id goes into the address of the sign-in, so it is bounded.
-    const client = String(clientId ?? '').trim();
-    if (client.length > 200) {
-      const error = new Error('This client id is too long.');
-      error.code = 'client-id-too-long';
-      throw error;
-    }
-    // An authorization that replaces another one may be another account of
-    // the same server, and it may answer with the very same list: the
-    // approval, the modes and the preferences of the tools of the account
-    // that was signed in before never carry over to it, and neither does an
-    // email the user typed for that account. An email typed before the very
-    // first sign-in stays: there was no account to replace.
-    const priorAuth = await auth.state(item).catch(() => null);
-    const replacingAccount = Boolean(priorAuth?.signedIn || priorAuth?.signedOut || item.pinned?.fingerprint);
-    // The email the user typed for the account that is signed in now: it goes
-    // with that account, unless the user typed another one in the meantime.
-    const priorEmail = item.accountEmail;
-    // Nothing of the old account is touched while the sign-in runs: a flow
-    // that is cancelled, or that fails at the discovery, at the question of
-    // the user or at the exchange of the code, leaves the account that is
-    // signed in now exactly as it was. The reset is handed to the sign-in,
-    // which runs it once the record of the new account is stored: a result
-    // that lost to another account is refused before anything is cleared.
-    // Until then nothing of the old account may be used for the new one — the
-    // registry binds its client, its review and its pin to the generation of
-    // the account they were made for.
-    let resetRan = false;
-    let committedRecord = null;
-    const reset = async (committed = null) => {
-      resetRan = true;
-      committedRecord = committed;
-      // What is cleared is what belonged to the account that was signed in
-      // before, and only what the account this sign-in stored was not given
-      // in the meantime: an approval, a mode, a preference or an email that
-      // was written for the committed account after its record was stored
-      // stays, and so does everything of an account that came first.
-      const committedAccountGen = Number.isSafeInteger(committed?.accountGeneration) && committed.accountGeneration > 0
-        ? committed.accountGeneration
-        : null;
-      const buildPatch = (currentItem) => {
-        const ownedByCommitted = committedAccountGen !== null && currentItem?.pinned?.authGeneration === committedAccountGen;
-        const patch = ownedByCommitted ? {} : { pinned: {}, toolModes: {}, toolPrefs: {} };
-        // The email of the previous account goes independently of who owns
-        // the tool approval, unless the user already typed another one.
-        if (replacingAccount && Object.hasOwn(currentItem ?? {}, 'accountEmail') && currentItem.accountEmail === priorEmail) {
-          patch.accountEmail = undefined;
-        }
-        return patch;
-      };
-      const guard = async (current, resolvedPatch) => {
-        if (committedAccountGen !== null && typeof auth.state === 'function') {
-          const live = await auth.state(item);
-          if (Number.isSafeInteger(live?.authGeneration) && live.authGeneration !== committedAccountGen) {
-            const error = new Error('The sign-in changed while it was being updated.');
-            error.code = 'generation-changed';
-            throw error;
-          }
-        }
-        // The connector moved on after it was read: what is about to be
-        // cleared may be what the committed account was given in the
-        // meantime, so the patch is built again from what is stored now.
-        const nowOwned = committedAccountGen !== null && current?.pinned?.authGeneration === committedAccountGen;
-        const emailMoved = Object.hasOwn(resolvedPatch, 'accountEmail') && current?.accountEmail !== priorEmail;
-        if ((nowOwned && Object.hasOwn(resolvedPatch, 'pinned')) || emailMoved) {
-          const conflict = new Error('The connector changed before it could be reset.');
-          conflict.code = 'conflict';
-          throw conflict;
-        }
-      };
-      await resetConnectorState(wanted, buildPatch, { guard });
-    };
-    let result;
+    beginSignIn(wanted);
     try {
-      result = await auth.signIn(item, { clientId: client, beforeCommit: reset });
-    } catch (err) {
-      // The reset ran and failed, so the token this sign-in stored is there
-      // without the state of its account: it goes again. It goes by the
-      // account it stored and not by the record: a refresh of that account in
-      // the background moves the record on without moving the account, and
-      // the rollback has to reach it all the same. An account that came first
-      // is never touched.
-      if (resetRan && err?.code !== 'generation-changed') {
-        const scope = Number.isSafeInteger(committedRecord?.accountGeneration) && committedRecord.accountGeneration > 0
-          ? { expectedAccountGeneration: committedRecord.accountGeneration }
-          : {};
-        await auth.signOut(item, scope).catch(() => {});
+      const item = await connectorOf(wanted);
+      if (item.onboardingDraft === true) {
+        const lease = onboardingLeases.get(wanted);
+        if (lease && lease.expiresAt > Date.now() && (!onboardingLease || lease.lease !== onboardingLease)) {
+          const error = new Error('Another panel is setting up this connector.');
+          error.code = 'sign-in-running';
+          throw error;
+        }
       }
-      throw err;
-    }
-    // A sign-in that does not run the hook — an older provider, a test double
-    // — gets the reset here, now that the new account is there. A token that
-    // stays usable without the state of the connector is never left behind:
-    // when the reset fails, the sign-in goes again.
-    if (!resetRan) {
+      if ((item.auth?.type ?? 'none') !== 'oauth') {
+        const error = new Error('This connector does not sign in with a server.');
+        error.code = 'not-oauth';
+        throw error;
+      }
+      // The client id goes into the address of the sign-in, so it is bounded.
+      const client = String(clientId ?? '').trim();
+      if (client.length > 200) {
+        const error = new Error('This client id is too long.');
+        error.code = 'client-id-too-long';
+        throw error;
+      }
+      // An authorization that replaces another one may be another account of
+      // the same server, and it may answer with the very same list: the
+      // approval, the modes and the preferences of the tools of the account
+      // that was signed in before never carry over to it, and neither does an
+      // email the user typed for that account. An email typed before the very
+      // first sign-in stays: there was no account to replace.
+      const priorAuth = await auth.state(item).catch(() => null);
+      const replacingAccount = Boolean(priorAuth?.signedIn || priorAuth?.signedOut || item.pinned?.fingerprint);
+      // The email the user typed for the account that is signed in now: it goes
+      // with that account, unless the user typed another one in the meantime.
+      const priorEmail = item.accountEmail;
+      // Nothing of the old account is touched while the sign-in runs: a flow
+      // that is cancelled, or that fails at the discovery, at the question of
+      // the user or at the exchange of the code, leaves the account that is
+      // signed in now exactly as it was. The reset is handed to the sign-in,
+      // which runs it once the record of the new account is stored: a result
+      // that lost to another account is refused before anything is cleared.
+      // Until then nothing of the old account may be used for the new one — the
+      // registry binds its client, its review and its pin to the generation of
+      // the account they were made for.
+      let resetRan = false;
+      let committedRecord = null;
+      const reset = async (committed = null) => {
+        resetRan = true;
+        committedRecord = committed;
+        // What is cleared is what belonged to the account that was signed in
+        // before, and only what the account this sign-in stored was not given
+        // in the meantime: an approval, a mode, a preference or an email that
+        // was written for the committed account after its record was stored
+        // stays, and so does everything of an account that came first.
+        const committedAccountGen = Number.isSafeInteger(committed?.accountGeneration) && committed.accountGeneration > 0
+          ? committed.accountGeneration
+          : null;
+        const buildPatch = (currentItem) => {
+          const ownedByCommitted = committedAccountGen !== null && currentItem?.pinned?.authGeneration === committedAccountGen;
+          const patch = ownedByCommitted ? {} : { pinned: {}, toolModes: {}, toolPrefs: {} };
+          if (currentItem?.onboardingDraft === true) patch.onboardingDraft = false;
+          // The email of the previous account goes independently of who owns
+          // the tool approval, unless the user already typed another one.
+          if (replacingAccount && Object.hasOwn(currentItem ?? {}, 'accountEmail') && currentItem.accountEmail === priorEmail) {
+            patch.accountEmail = undefined;
+          }
+          return patch;
+        };
+        const guard = async (current, resolvedPatch) => {
+          if (committedAccountGen !== null && typeof auth.state === 'function') {
+            const live = await auth.state(item);
+            if (Number.isSafeInteger(live?.authGeneration) && live.authGeneration !== committedAccountGen) {
+              const error = new Error('The sign-in changed while it was being updated.');
+              error.code = 'generation-changed';
+              throw error;
+            }
+          }
+          // The connector moved on after it was read: what is about to be
+          // cleared may be what the committed account was given in the
+          // meantime, so the patch is built again from what is stored now.
+          const nowOwned = committedAccountGen !== null && current?.pinned?.authGeneration === committedAccountGen;
+          const emailMoved = Object.hasOwn(resolvedPatch, 'accountEmail') && current?.accountEmail !== priorEmail;
+          if ((nowOwned && Object.hasOwn(resolvedPatch, 'pinned')) || emailMoved) {
+            const conflict = new Error('The connector changed before it could be reset.');
+            conflict.code = 'conflict';
+            throw conflict;
+          }
+        };
+        await resetConnectorState(wanted, buildPatch, { guard });
+      };
+      let result;
       try {
-        await reset({ accountGeneration: result?.authGeneration });
+        result = await auth.signIn(item, { clientId: client, beforeCommit: reset });
       } catch (err) {
-        if (err?.code !== 'generation-changed') {
-          const scope = Number.isSafeInteger(result?.authGeneration) && result.authGeneration > 0
-            ? { expectedAccountGeneration: result.authGeneration }
+        // The reset ran and failed, so the token this sign-in stored is there
+        // without the state of its account: it goes again. It goes by the
+        // account it stored and not by the record: a refresh of that account in
+        // the background moves the record on without moving the account, and
+        // the rollback has to reach it all the same. An account that came first
+        // is never touched.
+        if (resetRan && err?.code !== 'generation-changed') {
+          const scope = Number.isSafeInteger(committedRecord?.accountGeneration) && committedRecord.accountGeneration > 0
+            ? { expectedAccountGeneration: committedRecord.accountGeneration }
             : {};
           await auth.signOut(item, scope).catch(() => {});
         }
         throw err;
       }
+      // A sign-in that does not run the hook — an older provider, a test double
+      // — gets the reset here, now that the new account is there. A token that
+      // stays usable without the state of the connector is never left behind:
+      // when the reset fails, the sign-in goes again.
+      if (!resetRan) {
+        try {
+          await reset({ accountGeneration: result?.authGeneration });
+        } catch (err) {
+          if (err?.code !== 'generation-changed') {
+            const scope = Number.isSafeInteger(result?.authGeneration) && result.authGeneration > 0
+              ? { expectedAccountGeneration: result.authGeneration }
+              : {};
+            await auth.signOut(item, scope).catch(() => {});
+          }
+          throw err;
+        }
+      }
+      onboardingLeases.delete(wanted);
+      return { ...(await withConnector(wanted)), signIn: result };
+    } finally {
+      endSignIn(wanted);
     }
-    return { ...(await withConnector(wanted)), signIn: result };
   }
 
   /**
@@ -898,10 +995,7 @@ function presetIdOf(item) {
   if (item?.kind === 'local' || item?.remote?.secretAddress === true) return '';
   const raw = String(item?.remote?.url ?? '').trim();
   if (!raw || /[?#]/.test(raw)) return '';
-  const target = canonicalPresetUrl(raw);
-  if (!target) return '';
-  const preset = REMOTE_PRESETS.find((one) => canonicalPresetUrl(one.url) === target);
-  return preset?.id ?? '';
+  return findRemotePresetByUrl(raw)?.id ?? '';
 }
 
 /** The state of a sign-in the page knows nothing about. */

@@ -80,6 +80,7 @@ export function createConnectorsMenu({
     askNo: $('connectorsMenuAskNo'),
     // The chips above the text box.
     chips: $('connectorChips'),
+    sum: $('sumConnectors'),
   };
 
   /** What the menu knows now. */
@@ -126,9 +127,16 @@ export function createConnectorsMenu({
     // reply never undoes a newer broadcast.
     if (Number.isSafeInteger(answer?.revision) && answer.revision < state.revision) return;
     if (Number.isSafeInteger(answer?.revision)) state.revision = answer.revision;
-    if (Array.isArray(answer?.connectors)) state.connectors = answer.connectors;
+    if (Array.isArray(answer?.connectors)) {
+      state.connectors = answer.connectors.filter((one) => !isUnconnectedOAuthDraft(one));
+    }
     state.loaded = true;
     pruneAttached();
+  }
+
+  /** A staged OAuth onboarding draft is hidden until sign-in completes or the user saves it. */
+  function isUnconnectedOAuthDraft(connector) {
+    return connector?.onboardingDraft === true && connector?.enabled !== true;
   }
 
   /**
@@ -162,6 +170,10 @@ export function createConnectorsMenu({
     // The group is named for the screen reader, and the name follows the
     // language of the panel.
     el.panel?.setAttribute('aria-label', t('composer.connectorsTitle'));
+    if (el.sum && state.loaded) {
+      const activeCount = state.connectors.filter((one) => one.enabled === true).length;
+      el.sum.textContent = t('sum.connectors', { n: activeCount });
+    }
     if (!el.list) return;
     el.list.replaceChildren(...state.connectors.map(row));
     if (el.empty) el.empty.hidden = !state.loaded || state.connectors.length > 0;

@@ -268,6 +268,24 @@ test('a connector that is on is attached to this chat and shown as a chip', asyn
   assert.deepEqual(document.violations, []);
 });
 
+test('an OAuth onboarding draft is hidden in the menu while manually saved or restored OAuth connectors stay visible', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_draft', name: 'Draft', authType: 'oauth', onboardingDraft: true, enabled: false, approved: false, pinned: false, auth: { signedIn: false, signedOut: false } }),
+    connector({ id: 'c_manual', name: 'Manual OAuth', authType: 'oauth', onboardingDraft: false, enabled: false, approved: false, pinned: false, auth: { signedIn: false, signedOut: false } }),
+    connector({ id: 'c_restored', name: 'Restored OAuth', authType: 'oauth', accountEmail: 'saved@acme.test', enabled: false, approved: false, pinned: false, auth: { signedIn: false, signedOut: false } }),
+    connector({ id: 'c_1', name: 'Acme', enabled: true }),
+  ];
+  const { document, menu } = makeMenu(worker);
+  await menu.refresh();
+
+  const list = document.getElementById('connectorsMenuList');
+  assert.equal(list.children.length, 3);
+  assert.doesNotMatch(list.textContent, /Draft/);
+  assert.deepEqual(menu.connectors().map((one) => one.id), ['c_manual', 'c_restored', 'c_1']);
+  assert.match(document.getElementById('sumConnectors').textContent, /1/);
+});
+
 test('the chip removes the connector from this chat', async () => {
   const worker = fakeWorker();
   worker.state.connectors = [connector({ id: 'c_1', name: 'Acme', enabled: true })];
