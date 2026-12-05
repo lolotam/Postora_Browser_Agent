@@ -185,7 +185,10 @@ export function challengeReason(header, scrub = (text) => text) {
   // that was split across them is found, and scrubbed before it is cut, so a
   // token that was echoed is never left half in the text.
   const joined = [pick('error'), pick('error_description')].filter(Boolean).join(': ');
-  return scrub(joined).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+  // Scrubbed again after the control characters became spaces, so a challenge
+  // that spells a credential with a tab cannot turn into it.
+  const clean = scrub(scrub(joined).replace(/[\u0000-\u001f\u007f]/g, ' ')).trim();
+  return clean.slice(0, 200);
 }
 
 function statusError(status, hadSession, reason = '') {
@@ -490,23 +493,30 @@ export class HttpTransport {
     // changed can hide another match.
     const scrubSent = (text) => {
       const source = String(text ?? '');
-      const needles = [...sentSecrets, ...this.#secrets, headers['Mcp-Session-Id'] ?? '']
-        .filter((secret) => typeof secret === 'string' && secret.length >= 3);
+      const needles = [];
+      if (this.#url.href) needles.push([this.#url.href, this.safeUrl]);
+      if (this.#url.search) needles.push([this.#url.search, '']);
+      for (const secret of [...sentSecrets, ...this.#secrets]) {
+        if (typeof secret === 'string' && secret.length >= 3) needles.push([secret, '[redacted]']);
+      }
+      // A session id is short and still a credential: every nonempty one counts.
+      const session = headers['Mcp-Session-Id'];
+      if (typeof session === 'string' && session) needles.push([session, '[redacted]']);
       const ranges = [];
-      for (const needle of needles) {
+      for (const [needle, replacement] of needles) {
         for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + 1)) {
-          ranges.push([at, at + needle.length]);
+          ranges.push([at, at + needle.length, replacement]);
         }
       }
-      ranges.sort((a, b) => a[0] - b[0]);
+      ranges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]));
       let out = '';
       let cursor = 0;
-      for (const [start, end] of ranges) {
+      for (const [start, end, replacement] of ranges) {
         if (end <= cursor) continue;
-        out += source.slice(cursor, Math.max(start, cursor)) + '[redacted]';
+        out += source.slice(cursor, Math.max(start, cursor)) + replacement;
         cursor = end;
       }
-      return this.scrub(out + source.slice(cursor));
+      return out + source.slice(cursor);
     };
     const id = message?.id;
     let reply = null;
