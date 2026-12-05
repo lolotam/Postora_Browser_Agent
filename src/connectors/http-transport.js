@@ -166,11 +166,44 @@ function isRedirect(response) {
 }
 
 /** The failure of a reply that is not a good one. */
-function statusError(status, hadSession) {
+/**
+ * The reason a server gave for refusing a token, from its WWW-Authenticate
+ * header: the `error` and the `error_description` only, short, and with no
+ * control characters. It holds no secret: the header is the server's words.
+ */
+export function challengeReason(header, scrub = (text) => text) {
+  const text = String(header ?? '');
+  const pick = (name) => {
+    // Whitespace around the equals sign, and escaped quotes inside a quoted
+    // value, are both valid in an authentication parameter.
+    const quoted = new RegExp(`(?:^|[\\s,])${name}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`, 'i').exec(text);
+    if (quoted) return quoted[1].replace(/\\(.)/g, '$1');
+    const bare = new RegExp(`(?:^|[\\s,])${name}\\s*=\\s*([^,\\s"]+)`, 'i').exec(text);
+    return bare ? bare[1] : '';
+  };
+  // The two values are joined first and scrubbed as one text, so a secret
+  // that was split across them is found, and scrubbed before it is cut, so a
+  // token that was echoed is never left half in the text.
+  const joined = [pick('error'), pick('error_description')].filter(Boolean).join(': ');
+  // Scrubbed again after the control characters became spaces, so a challenge
+  // that spells a credential with a tab cannot turn into it.
+  const clean = scrub(scrub(joined).replace(/[\u0000-\u001f\u007f]/g, ' ')).trim();
+  return clean.slice(0, 200);
+}
+
+// The mask of a redacted span has no letters, so a short credential cannot
+// match the mask itself when a text is scrubbed a second time.
+const MASK = '\u2022\u2022\u2022';
+
+function statusError(status, hadSession, reason = '') {
   if (status === 404 && hadSession) {
     return new McpError('The session of this connector expired.', { code: 'session-expired' });
   }
-  if (status === 401) return new McpError('The connector refused the key of this connector.', { code: 'unauthorized' });
+  if (status === 401) {
+    const error = new McpError(`The connector refused the key of this connector.${reason ? ` (${reason})` : ''}`, { code: 'unauthorized' });
+    if (reason) error.reason = reason;
+    return error;
+  }
   if (status === 403) return new McpError('The connector refused the request.', { code: 'forbidden' });
   return new McpError(`The connector answered with ${status}.`, { code: 'http' });
 }
@@ -322,12 +355,21 @@ export class HttpTransport {
 
   /** The headers of one request: the ones of the credential, the session and the version. */
   async #headers(extra = {}) {
+    return (await this.#headersAndSecrets(extra)).headers;
+  }
+
+  /**
+   * The headers of one request with the secrets that were sent in them: the
+   * pair belongs to that request, so a reply is scrubbed with what its own
+   * request carried even when another request refreshed the credential.
+   */
+  async #headersAndSecrets(extra = {}) {
     const headers = { ...extra };
     const credential = await this.credential();
     for (const { name, value } of credential.headers) headers[name] = value;
     if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
     if (this.protocolVersion) headers['MCP-Protocol-Version'] = this.protocolVersion;
-    return headers;
+    return { headers, secrets: [...this.#baseSecrets, ...credential.secrets] };
   }
 
   /**
@@ -445,10 +487,44 @@ export class HttpTransport {
    */
   async post(message, { signal, timeoutMs = 60_000, nonStreamMs = 0, idleMs = 60_000, maxBytes = MAX_RESPONSE_BYTES, onMessage } = {}) {
     const body = requestJson(message);
-    const headers = await this.#headers({
+    const { headers, secrets: sentSecrets } = await this.#headersAndSecrets({
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
     });
+    // One pass over the original text: the secrets this request sent, the
+    // session it carried and the ones the transport holds now are all found
+    // there, overlapping matches are merged, and nothing a replacement
+    // changed can hide another match.
+    const scrubSent = (text) => {
+      const source = String(text ?? '');
+      const needles = [];
+      // Only the query is cut out of an echoed address: a whole-address
+      // replacement would hide a credential that sits inside it.
+      if (this.#url.search) needles.push([this.#url.search, '']);
+      // Every nonempty credential counts, short ones included: a reason that
+      // is hard to read is better than one that holds a credential.
+      for (const secret of [...sentSecrets, ...this.#secrets]) {
+        if (typeof secret === 'string' && secret) needles.push([secret, MASK]);
+      }
+      // A session id is short and still a credential: every nonempty one counts.
+      const session = headers['Mcp-Session-Id'];
+      if (typeof session === 'string' && session) needles.push([session, MASK]);
+      const ranges = [];
+      for (const [needle, replacement] of needles) {
+        for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + 1)) {
+          ranges.push([at, at + needle.length, replacement]);
+        }
+      }
+      ranges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]));
+      let out = '';
+      let cursor = 0;
+      for (const [start, end, replacement] of ranges) {
+        if (end <= cursor) continue;
+        out += source.slice(cursor, Math.max(start, cursor)) + replacement;
+        cursor = end;
+      }
+      return out + source.slice(cursor);
+    };
     const id = message?.id;
     let reply = null;
     const read = async (response, ctx) => {
@@ -460,7 +536,7 @@ export class HttpTransport {
       if (status < 200 || status >= 300) {
         await response.body?.cancel?.().catch(() => {});
         if (status === 401) await this.#refused();
-        throw statusError(status, ctx.hadSession);
+        throw statusError(status, ctx.hadSession, status === 401 ? challengeReason(response.headers?.get?.('www-authenticate'), (text) => scrubSent(text)) : '');
       }
       if (contentType(response).includes('text/event-stream')) {
         // The headers are in, so the quick limit no longer applies: a stream

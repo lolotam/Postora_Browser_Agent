@@ -295,6 +295,9 @@ export class ConnectorRegistry {
       entry.skipped = [];
       entry.baseSkipped = [];
       entry.authGeneration = nextAuthGeneration;
+      // A replacement sign-in starts without the old reason; the sign-out the
+      // refusal itself caused keeps it, because it is what explains that state.
+      if (authState?.signedIn === true) entry.signInReason = '';
     }
     let resolvedEmail = Object.hasOwn(emails, item.id) ? emails[item.id] : null;
     if (resolvedEmail === null && readsSignIn) {
@@ -303,6 +306,8 @@ export class ConnectorRegistry {
     const nextEndpointHash = await endpointHash(item);
     const nextPinRevision = await pinRevisionOf(item.pinned);
     if (seq !== entry.loadSeq) return entry;
+    // Another endpoint is not the server that gave the reason.
+    if (entry.endpointHash && entry.endpointHash !== nextEndpointHash) entry.signInReason = '';
     entry.accountEmail = resolvedEmail ?? '';
     entry.toolModes = allModes[item.id] ?? {};
     entry.endpointHash = nextEndpointHash;
@@ -339,6 +344,9 @@ export class ConnectorRegistry {
       if (seq !== entry.loadSeq) return entry;
       entry.client = this.createClient(item, { authGeneration: entry.authGeneration });
       entry.signature = signature;
+      // The reason a server gave belongs to the endpoint and account that
+      // were refused: a replacement sign-in starts without it.
+      if (authState?.signedIn === true) entry.signInReason = '';
       // A new client has not listed anything: what the old one listed is not
       // the list of this one.
       entry.changeSeq = (entry.changeSeq ?? 0) + 1;
@@ -390,6 +398,7 @@ export class ConnectorRegistry {
         entry.listedAt = this.now();
         entry.status = 'ready';
         entry.error = '';
+        entry.signInReason = '';
       } catch (error) {
         if (seq !== entry.loadSeq || entry.changeSeq !== changeSeq) return entry;
         entry.reviewSeq = (entry.reviewSeq ?? 0) + 1;
@@ -399,8 +408,11 @@ export class ConnectorRegistry {
         // A connector that signs in with OAuth and whose sign-in is over
         // asks for a sign-in, not for another try.
         if (error?.code === 'unauthorized' && item.auth?.type === 'oauth') {
+          // A retry that is stopped before the server is asked has no reason of
+          // its own: the one the server gave first stays until a call works.
+          if (error?.reason) entry.signInReason = error.reason;
           entry.status = 'sign-in';
-          entry.error = 'This connector has to be signed in again.';
+          entry.error = `This connector has to be signed in again.${entry.signInReason ? ` The server said: ${entry.signInReason}` : ''}`;
         } else {
           entry.status = 'error';
           entry.error = String(error?.message ?? 'The connector could not be reached.');
