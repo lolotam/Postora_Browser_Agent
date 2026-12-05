@@ -191,6 +191,10 @@ export function challengeReason(header, scrub = (text) => text) {
   return clean.slice(0, 200);
 }
 
+// The mask of a redacted span has no letters, so a short credential cannot
+// match the mask itself when a text is scrubbed a second time.
+const MASK = '\u2022\u2022\u2022';
+
 function statusError(status, hadSession, reason = '') {
   if (status === 404 && hadSession) {
     return new McpError('The session of this connector expired.', { code: 'session-expired' });
@@ -500,11 +504,11 @@ export class HttpTransport {
       // Every nonempty credential counts, short ones included: a reason that
       // is hard to read is better than one that holds a credential.
       for (const secret of [...sentSecrets, ...this.#secrets]) {
-        if (typeof secret === 'string' && secret) needles.push([secret, '[redacted]']);
+        if (typeof secret === 'string' && secret) needles.push([secret, MASK]);
       }
       // A session id is short and still a credential: every nonempty one counts.
       const session = headers['Mcp-Session-Id'];
-      if (typeof session === 'string' && session) needles.push([session, '[redacted]']);
+      if (typeof session === 'string' && session) needles.push([session, MASK]);
       const ranges = [];
       for (const [needle, replacement] of needles) {
         for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + 1)) {
