@@ -494,10 +494,13 @@ export class HttpTransport {
     const scrubSent = (text) => {
       const source = String(text ?? '');
       const needles = [];
-      if (this.#url.href) needles.push([this.#url.href, this.safeUrl]);
+      // Only the query is cut out of an echoed address: a whole-address
+      // replacement would hide a credential that sits inside it.
       if (this.#url.search) needles.push([this.#url.search, '']);
+      // Every nonempty credential counts, short ones included: a reason that
+      // is hard to read is better than one that holds a credential.
       for (const secret of [...sentSecrets, ...this.#secrets]) {
-        if (typeof secret === 'string' && secret.length >= 3) needles.push([secret, '[redacted]']);
+        if (typeof secret === 'string' && secret) needles.push([secret, '[redacted]']);
       }
       // A session id is short and still a credential: every nonempty one counts.
       const session = headers['Mcp-Session-Id'];
