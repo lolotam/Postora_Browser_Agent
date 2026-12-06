@@ -921,3 +921,16 @@ details[open] { display: flex; flex-direction: column; gap: 6px; }
 @media (prefers-reduced-motion: reduce) {
   .dot.running { animation: none; }
 }
+
+/* The first screen: logo, a few points and one sign-in button, centered. */
+.welcome { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px 20px; overflow-y: auto; }
+.welcome[hidden] { display: none; }
+.welcome-card { width: 100%; max-width: 320px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 14px; }
+.welcome-logo { width: 72px; height: 72px; border-radius: 18px; }
+.welcome-title { margin: 0; font-size: 22px; font-weight: 640; color: var(--text); }
+.welcome-tagline { margin: 0; color: var(--text-2); font-size: 14px; line-height: 1.5; }
+.welcome-points { list-style: none; margin: 4px 0 8px; padding: 0; width: 100%; display: flex; flex-direction: column; gap: 9px; text-align: start; }
+.welcome-points li { display: flex; align-items: flex-start; gap: 10px; font-size: 13.5px; line-height: 1.45; color: var(--text); }
+.welcome-points svg { flex: none; width: 18px; height: 18px; margin-top: 1px; fill: none; stroke: var(--success); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.welcome-signin { width: 100%; padding: 11px 14px; font-size: 14.5px; border-radius: var(--radius-control); }
+.welcome-note { font-size: 12px; }

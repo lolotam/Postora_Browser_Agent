@@ -2623,6 +2623,7 @@ $('voiceToggle').addEventListener('click', (e) => {
   openVoice();
 });
 $('voiceBackBtn').addEventListener('click', () => closeVoice({ cancel: true }));
+$('welcomeSignIn')?.addEventListener('click', () => toggleSettings(true, 'models'));
 $('voiceSettingsBtn').addEventListener('click', () => toggleSettings(true, 'voice'));
 $('voicePendingBtn').addEventListener('click', () => showChat());
 $('voiceMicBtn').addEventListener('click', () => voiceController?.toggleListening());
@@ -3545,6 +3546,19 @@ function syncNotifySwitch() {
 }
 
 /**
+ * The first screen: it shows while no model is set up and the settings are
+ * closed, and the chat takes its place as soon as a model works. Its button
+ * opens the sign-in choices of the Models page.
+ */
+function applyWelcome() {
+  const view = $('welcomeView');
+  if (!view) return;
+  const show = Boolean(settings) && $('settingsView').hidden && !activeModel();
+  view.hidden = !show;
+  if (show) $('chatView').hidden = true;
+}
+
+/**
  * Opens or leaves the settings. The section names the page to land on, so the
  * panel can arrive straight at the main provider when no model is set up, or
  * at the voice engine from the voice screen.
@@ -3563,6 +3577,7 @@ function toggleSettings(open, section = null) {
   if (open) closeVoice();
   $('settingsView').hidden = !open;
   $('chatView').hidden = open;
+  applyWelcome();
   $('settingsError').hidden = true;
   // The header becomes the settings page's header, and the approvals wait
   // above the page where they can still be answered.
@@ -3766,7 +3781,7 @@ async function init() {
   renderSettingsSummaries();
   // No model to work with yet: the panel opens straight at the Models overview,
   // where the tested free setup and the main provider row are both one click away.
-  if (!activeModel()) toggleSettings(true, 'models');
+  applyWelcome();
   mainForm.loadModels();
   loadFastModels();
   // The list of the connectors is read once, so the `@` of the composer has

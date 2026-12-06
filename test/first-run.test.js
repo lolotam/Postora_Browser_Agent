@@ -18,8 +18,15 @@ test('emptyState renders a three-step first-run card using empty.title, empty.bo
   assert.doesNotMatch(workspaceCss, /\.empty\s*\{\s*display:\s*none;\s*\}/);
 });
 
-test('first run without an active model lands on the models overview page', () => {
-  assert.match(panelSource, /if\s*\(!activeModel\(\)\)\s*toggleSettings\(true,\s*'models'\);/);
+test('first run without an active model shows the welcome screen, and its button opens the models page', () => {
+  assert.match(html, /id="welcomeView"[\s\S]*?id="welcomeSignIn"/);
+  for (const key of ['title', 'tagline', 'p1', 'p2', 'p3', 'p4', 'p5', 'signIn', 'note']) {
+    assert.match(html, new RegExp(`data-i18n="welcome\\.${key}"`));
+  }
+  assert.match(html, /class="welcome-logo"/);
+  assert.match(panelSource, /applyWelcome\(\);\s*\n\s*mainForm\.loadModels\(\);/);
+  assert.match(panelSource, /\$\('welcomeSignIn'\)\?\.addEventListener\('click',\s*\(\)\s*=>\s*toggleSettings\(true,\s*'models'\)\)/);
+  assert.match(panelSource, /const show = Boolean\(settings\) && \$\('settingsView'\)\.hidden && !activeModel\(\);/);
 });
 
 test('provider form notifies onModels with autoPicked and signedIn when first sign-in loads a catalog', async () => {
