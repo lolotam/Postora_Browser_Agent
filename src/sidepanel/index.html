@@ -141,6 +141,27 @@
        focus away from what the user is writing. -->
   <div id="approvals" class="approvals" role="region" aria-live="polite" hidden></div>
 
+  <!-- The first screen, shown while no model is set up: the logo, what the
+       agent does in a few points, and one button that leads to the sign-in
+       choices of the Models page. It is replaced by the chat as soon as a model
+       works. -->
+  <section id="welcomeView" class="welcome" hidden>
+    <div class="welcome-card">
+      <img class="welcome-logo" src="../../icons/logo.png" alt="" width="72" height="72" />
+      <h1 class="welcome-title" data-i18n="welcome.title"></h1>
+      <p class="welcome-tagline" data-i18n="welcome.tagline"></p>
+      <ul class="welcome-points">
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span data-i18n="welcome.p1"></span></li>
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span data-i18n="welcome.p2"></span></li>
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span data-i18n="welcome.p3"></span></li>
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span data-i18n="welcome.p4"></span></li>
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span data-i18n="welcome.p5"></span></li>
+      </ul>
+      <button type="button" class="primary welcome-signin" id="welcomeSignIn" data-i18n="welcome.signIn"></button>
+      <small class="muted welcome-note" data-i18n="welcome.note"></small>
+    </div>
+  </section>
+
   <main id="chatView">
     <!-- The whole live chat folds into one list: closed by default while a task
          runs, and open on an empty chat so the centered watermark (Claude Minimal)
