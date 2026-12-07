@@ -9,7 +9,7 @@ import { credentialOf } from './credentials.js';
 import { ACCOUNT_STORAGE_KEYS, migrateLegacyAccounts, storeCredential } from '../providers/account-auth.js';
 import { CONNECTOR_AUTH_PREFIX, readConnectors, replaceConnectors } from '../connectors/store.js';
 import { normalizeConnector, secretIdentityHash, endpointHash, blankValues } from '../connectors/model.js';
-import { CONNECTOR_AUTH_VERSION, writeAuthRecord } from '../connectors/auth-store.js';
+import { CONNECTOR_AUTH_VERSION, writeAuthRecord, hasTokens } from '../connectors/auth-store.js';
 import { exportSessions, importSessions, validateSessions } from '../sessions/store.js';
 import { sanitizeSessionBody } from '../agent/redaction.js';
 
@@ -226,7 +226,7 @@ async function connectorSnapshot() {
   let auth = {};
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const before = await readConnectors();
-    const exported = before.items.filter((item) => item.onboardingDraft !== true);
+    const exported = await exportableItems(before.items);
     const records = await connectorAuthMap(exported);
     const after = await readConnectors();
     items = exported;
@@ -234,6 +234,30 @@ async function connectorSnapshot() {
     if (after.revision === before.revision) break;
   }
   return { items, auth };
+}
+
+/**
+ * The connectors a backup holds.
+ *
+ * An onboarding draft is not a connector yet and stays out of the file. One
+ * draft is kept: the promotion that was interrupted. The sign-in is stored
+ * before the flag of the draft is cleared, so a browser that closed in
+ * between leaves a connector that is signed in and is still marked as a
+ * draft. Its record is read, and it is kept only when the record belongs to
+ * that connector and holds a token: a record of another destination, or one
+ * without a token, is not the sign-in of this connector.
+ */
+async function exportableItems(items) {
+  const drafts = items.filter((item) => item.onboardingDraft === true);
+  if (!drafts.length) return items;
+  const stored = await chrome.storage.local.get(drafts.map((item) => `${CONNECTOR_AUTH_PREFIX}${item.id}`));
+  const signedIn = new Set();
+  for (const item of drafts) {
+    const record = stored?.[`${CONNECTOR_AUTH_PREFIX}${item.id}`];
+    if (!hasTokens(record)) continue;
+    if (await recordBelongsTo(record, item)) signedIn.add(item.id);
+  }
+  return items.filter((item) => item.onboardingDraft !== true || signedIn.has(item.id));
 }
 
 /** The connectors of a backup, as a map of connector id to connector. */

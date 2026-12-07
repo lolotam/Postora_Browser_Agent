@@ -520,7 +520,16 @@ export function createConnectorService({ registry = createConnectorRegistry(), a
           throw new ConnectorStoreError('This connector already has a sign-in.', { code: 'not-draft' });
         }
       }
-      : undefined;
+      : async (raw) => {
+        // A draft that is being set up is not removed by a plain request: the
+        // sign-in would finish on a connector that is gone. The panel that
+        // owns the setup removes it through the draft path, with its lease.
+        const current = normalizeConnector(raw);
+        if (current?.onboardingDraft !== true) return;
+        if (hasActiveOnboardingLease(wanted)) {
+          throw new ConnectorStoreError('This connector is being set up right now.', { code: 'being-set-up' });
+        }
+      };
     try {
       await removeConnector(wanted, { revision, guard });
     } finally {
