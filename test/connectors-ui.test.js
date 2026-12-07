@@ -3015,3 +3015,54 @@ test('the close event of a dialog that is not opened again still clears the form
 
   assert.equal(document.getElementById('connectorDialogClientIdInput').value, '', 'the Client ID is cleared');
 });
+
+test('a draft another panel is setting up has no remove button on its card', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [
+    connector({ id: 'c_active', name: 'Active Draft', authType: 'oauth', onboardingDraft: true, onboardingActive: true }),
+    connector({ id: 'c_idle', name: 'Idle Draft', authType: 'bearer', onboardingDraft: true, onboardingActive: false }),
+  ];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  const active = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.connector === 'c_active');
+  assert.ok(active, 'the draft that is being set up is shown');
+  assert.equal(active.all().find((node) => node.dataset.action === 'remove'), undefined, 'it offers no removal: the sign-in needs it');
+
+  const idle = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.connector === 'c_idle');
+  assert.ok(idle.all().find((node) => node.dataset.action === 'remove'), 'a draft nobody is setting up can be removed');
+});
+
+test('a preset sign-in that fails does not open a setup form over an open removal question', async () => {
+  const worker = fakeWorker();
+  const inner = worker.request;
+  let rejectSignIn;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-signin') {
+      worker.calls.push({ type, payload });
+      return new Promise((_resolve, reject) => { rejectSignIn = reject; });
+    }
+    return inner(type, payload);
+  };
+  const port = fakePort();
+  worker.state.connectors = [connector({ id: 'c_old', name: 'Old Draft', authType: 'oauth' })];
+  const { document, ui } = makePage({ ...worker, request }, { connectConfirmPort: () => port });
+  await ui.refresh();
+
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  await tick();
+
+  // While the sign-in waits, the user asks to remove an unconnected connector.
+  const oldRow = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.connector === 'c_old');
+  oldRow.all().find((node) => node.dataset.action === 'remove').dispatch('click');
+  assert.equal(document.getElementById('connectorRemoveDialog').open, true, 'the removal question is open');
+
+  rejectSignIn(Object.assign(new Error('Need client id.'), { code: 'client-id-needed' }));
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  assert.equal(document.getElementById('connectorDialog').open, false, 'no setup form opens over the question');
+  assert.equal(document.getElementById('connectorRemoveDialog').open, true, 'the question the user asked is still the one they see');
+});

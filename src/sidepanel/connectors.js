@@ -122,6 +122,7 @@ const ERROR_WORDS = {
   'no-pkce': 'connector.errOauthSetupNeeded',
   'needs-approval': 'connector.errNeedsApproval',
   'not-oauth': 'connector.errNotOauth',
+  'being-set-up': 'connector.errBeingSetUp',
 };
 
 /**
@@ -835,7 +836,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     const topActions = doc.createElement('span');
     topActions.className = 'connector-card-top-actions';
     topActions.append(editBtn);
-    if (!connector.enabled) {
+    if (!connector.enabled && connector.onboardingActive !== true) {
+      // A draft another panel is setting up is not removed from here: the
+      // sign-in that is running needs the connector it belongs to.
       const removeBtn = doc.createElement('button');
       removeBtn.type = 'button';
       removeBtn.className = 'ghost icon connector-card-remove';
@@ -1063,8 +1066,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
    * is approving, are never taken over.
    */
   function canTakeFocus(id) {
-    // An open setup form keeps the page: async onboarding never retargets it.
-    return !approvingReview && !reviewing && !el.dialog?.open && (!state.current || state.current === id);
+    // An open setup form, or an open question about a removal, keeps the page:
+    // async onboarding never retargets it.
+    return !approvingReview && !reviewing && !el.dialog?.open && !el.removeDialog?.open && (!state.current || state.current === id);
   }
 
   /** Whether an async OAuth failure may open the setup dialog without overwriting another form. */

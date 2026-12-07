@@ -1785,3 +1785,55 @@ test('inFlightSignIns ref-counting blocks draft removal during startup and survi
   await firstSignIn;
   assert.equal((await service.list()).connectors.find((one) => one.id === draft.id)?.onboardingDraft, false);
 });
+
+test('a plain removal does not delete a draft that is being set up', async () => {
+  const account = { signedIn: false, signedOut: false, failState: false };
+  const authProvider = {
+    state: async () => ({
+      method: 'oauth',
+      signedIn: account.signedIn,
+      needsSignIn: !account.signedIn,
+      signedOut: account.signedOut,
+      issuer: 'https://auth.acme.test',
+      clientId: 'client-1',
+      expiresAt: 0,
+      email: 'token@acme.test',
+    }),
+    secretsFor: async () => [],
+    signIn: async (_item, { beforeCommit } = {}) => {
+      account.signedIn = true;
+      account.signedOut = false;
+      if (beforeCommit) await beforeCommit({ accountGeneration: 1 });
+      return { ok: true, authGeneration: 1 };
+    },
+    signOut: async () => { account.signedIn = false; account.signedOut = true; },
+  };
+  const registry = newRegistry({ authProvider });
+  const service = createConnectorService({ registry, authProvider });
+
+  // A panel that does not own the setup asks for the removal of the draft the
+  // way it asks for the removal of any other connector.
+  const stagedA = await service.add({
+    name: 'Draft A',
+    address: 'https://api.postora.cloud/functions/v1/mcp',
+    authType: 'oauth',
+    onboardingDraft: true,
+  });
+  const draftA = stagedA.connectors.find((one) => one.name === 'Draft A');
+  assert.equal(draftA.onboardingActive, true);
+  await assert.rejects(
+    () => service.remove(draftA.id, stagedA.revision),
+    (err) => err?.code === 'being-set-up',
+  );
+  assert.equal((await service.list()).connectors.some((one) => one.id === draftA.id), true, 'the draft the sign-in needs is still there');
+
+  // The panel that owns the setup removes it through the draft path, with its lease.
+  await service.remove(draftA.id, stagedA.revision, { onlyOnboardingDraft: true, onboardingLease: stagedA.onboardingLease });
+  assert.equal((await service.list()).connectors.some((one) => one.id === draftA.id), false);
+
+  // A connector that is not a draft is removed by a plain request.
+  const manual = await service.add({ name: 'Manual', address: 'https://mcp.example.com/mcp', authType: 'bearer', token: 'tok' });
+  const item = manual.connectors.find((one) => one.name === 'Manual');
+  await service.remove(item.id, manual.revision);
+  assert.equal((await service.list()).connectors.some((one) => one.id === item.id), false);
+});

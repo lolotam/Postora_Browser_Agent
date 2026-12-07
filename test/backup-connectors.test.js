@@ -506,3 +506,52 @@ test('a sign-in of the file of an older shape is dropped', async () => {
 
   assert.equal(local[`connectorAuth.${added.item.id}`], undefined, 'a sign-in of another shape is not written');
 });
+
+// --- an onboarding draft whose promotion was interrupted ----------------------
+
+/** An onboarding draft: a connector that is being set up and is not one yet. */
+const staged = () => addConnector({
+  name: 'Postora',
+  kind: 'remote',
+  remote: { url: 'https://api.example.com/mcp' },
+  auth: { type: 'oauth' },
+  onboardingDraft: true,
+});
+
+test('a draft whose promotion was interrupted keeps its sign-in in the file', async () => {
+  // The sign-in is stored before the flag of the draft is cleared. A browser
+  // that closed in between leaves a connector that is signed in and is still
+  // marked as a draft.
+  const added = await staged();
+  const id = added.item.id;
+  local[`connectorAuth.${id}`] = await signInRecord(added.item);
+
+  const exported = await exportBackup();
+  assert.ok(exported.connectors[id], 'the signed-in draft is in the file');
+  assert.equal(exported.connectorAuth[id].tokens.access, 'token_of_the_file', 'its sign-in is in the file');
+
+  // The round trip: the sign-in comes back with the connector.
+  for (const key of Object.keys(local)) delete local[key];
+  await importBackup(exported);
+  const [item] = (await readConnectors()).items;
+  assert.equal(item.id, id);
+  assert.notEqual(item.onboardingDraft, true, 'a restored connector is never a draft');
+  assert.equal(local[`connectorAuth.${id}`].tokens.access, 'token_of_the_file', 'the sign-in came back');
+});
+
+test('a draft that is not signed in stays out of the file', async () => {
+  const added = await staged();
+
+  const exported = await exportBackup();
+  assert.equal(exported.connectors[added.item.id], undefined, 'an unfinished draft is not in the file');
+  assert.deepEqual(exported.connectorAuth, {}, 'and no sign-in of it is in the file');
+});
+
+test('a sign-in that belongs to another connector does not make a draft part of the file', async () => {
+  const added = await staged();
+  local[`connectorAuth.${added.item.id}`] = await signInRecord(added.item, { endpointHash: 'sha256:another-endpoint' });
+
+  const exported = await exportBackup();
+  assert.equal(exported.connectors[added.item.id], undefined, 'a record that belongs elsewhere is not the sign-in of this connector');
+  assert.deepEqual(exported.connectorAuth, {}, 'and it is not in the file');
+});
