@@ -2958,3 +2958,60 @@ test('dialog Save & Sign in reserves OAuth busy lock synchronously while connect
   assert.equal(worker.state.connectors.find((one) => one.name === 'Dialog Pending')?.enabled, true);
   assert.equal(linearBtn().disabled, false, 'preset cards re-enable after dialog OAuth flow finishes');
 });
+
+test('a close event that is still queued when the setup dialog opens again does not reset the new form', async () => {
+  const worker = fakeWorker();
+  const inner = worker.request;
+  const request = async (type, payload = {}) => {
+    if (type === 'connectors-signin') {
+      worker.calls.push({ type, payload });
+      throw Object.assign(new Error('Need client id or manual auth.'), { code: 'client-id-needed' });
+    }
+    return inner(type, payload);
+  };
+  const port = fakePort();
+  const { document, ui } = makePage({ ...worker, request }, { connectConfirmPort: () => port, tabs: { create: () => {} } });
+  await ui.refresh();
+
+  // The user opens the add dialog and closes it. The browser delivers the
+  // close event of a dialog later, not inside the code that closed it.
+  document.getElementById('connectorsAdd').dispatch('click');
+  document.getElementById('connectorDialogCancel').dispatch('click');
+  assert.equal(document.getElementById('connectorDialog').open, false, 'the add dialog is closed');
+
+  // Before that event is delivered, an OAuth preset fails and the setup
+  // dialog opens for the Client ID.
+  const postoraCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'postora');
+  postoraCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  await tick();
+  port.send({ type: 'connectors-confirm-ready' });
+  for (let i = 0; i < 6; i += 1) await tick();
+
+  assert.equal(document.getElementById('connectorDialog').open, true, 'the setup dialog is open');
+  document.getElementById('connectorDialogClientIdInput').value = 'my-client-123';
+
+  // The queued close event of the earlier dialog arrives now.
+  document.getElementById('connectorDialog').dispatch('close');
+
+  assert.equal(document.getElementById('connectorDialogClientIdInput').value, 'my-client-123', 'the typed Client ID stays');
+  assert.equal(document.getElementById('connectorAddressInput').readOnly, true, 'the address stays locked');
+  assert.equal(document.getElementById('connectorDialogSave').hidden, true, 'the form is still the setup of the preset');
+});
+
+test('the close event of a dialog that is not opened again still clears the form', async () => {
+  const worker = fakeWorker();
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+
+  const firecrawlCard = document.getElementById('connectorsUnconnectedList').children.find((one) => one.dataset.preset === 'firecrawl');
+  firecrawlCard.all().find((node) => node.tagName === 'BUTTON').dispatch('click');
+  assert.equal(document.getElementById('connectorDialog').open, true, 'the setup of the preset is open');
+  document.getElementById('connectorDialogClientIdInput').value = 'my-client-123';
+
+  // The Escape key closes the dialog without the page clearing anything
+  // first: the close event is what clears the form.
+  document.getElementById('connectorDialog').close();
+  document.getElementById('connectorDialog').dispatch('close');
+
+  assert.equal(document.getElementById('connectorDialogClientIdInput').value, '', 'the Client ID is cleared');
+});
