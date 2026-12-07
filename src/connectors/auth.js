@@ -332,7 +332,8 @@ export function createAuthProvider({
     if (!hasTokens(record)) return { headers: [], secrets: [], signedIn: false };
     if (accountMoved(record, expectedAuthGeneration)) return signInChanged();
     if (!needsRefresh(record, now())) {
-      return { headers: bearerHeaders(record), secrets: secretsOfRecord(record), signedIn: true };
+      const recordGeneration = Number.isSafeInteger(record?.generation) ? record.generation : 0;
+      return { headers: bearerHeaders(record), secrets: secretsOfRecord(record), signedIn: true, recordGeneration, authGeneration: accountGenerationOf(record) };
     }
     const refreshed = await refresh(item, record);
     // The refresh ran for the record it read: another account may have signed
@@ -395,7 +396,7 @@ export function createAuthProvider({
       // the account stays, so the review and the client that were made for it
       // keep standing.
       const next = await writeAuthRecord(item.id, { ...record, tokens, signedOut: false }, { expectedGeneration: recordGeneration, bumpAccountGeneration: false });
-      return { headers: bearerHeaders(next), secrets: secretsOfRecord(next), signedIn: true };
+      return { headers: bearerHeaders(next), secrets: secretsOfRecord(next), signedIn: true, recordGeneration: next.generation, authGeneration: accountGenerationOf(next) };
     } catch (error) {
       // A refresh that fails does not try again: the connector asks to sign
       // in again. A result that lost to a newer record is not a failure of
@@ -628,12 +629,15 @@ export function createAuthProvider({
    * `expectedAuthGeneration` is the account whose token was refused: another
    * account that signed in meanwhile keeps its own.
    */
-  async function invalidate(item, { expectedAuthGeneration = null } = {}) {
+  async function invalidate(item, { expectedAuthGeneration = null, expectedRecordGeneration = null } = {}) {
     const record = await readAuthRecord(item.id);
     if (!record || !hasTokens(record)) return;
+    const recordGeneration = Number.isSafeInteger(record?.generation) ? record.generation : 0;
+    if (expectedRecordGeneration !== null && recordGeneration !== expectedRecordGeneration) return;
+    if (expectedAuthGeneration !== null && accountGenerationOf(record) !== expectedAuthGeneration) return;
     await signOutAuth(item.id, {
-      expectedGeneration: Number.isSafeInteger(record?.generation) ? record.generation : 0,
-      ...(expectedAuthGeneration !== null ? { expectedAccountGeneration: expectedAuthGeneration } : {}),
+      expectedGeneration: recordGeneration,
+      expectedAccountGeneration: accountGenerationOf(record),
     });
   }
 

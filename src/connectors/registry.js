@@ -486,9 +486,15 @@ export class ConnectorRegistry {
             }
             return this.authProvider.credential(target, { expectedAuthGeneration: authGeneration });
           },
-          invalidate: async (target) => {
-            if ((await this.authGenerationOf(target)) !== authGeneration) return;
-            return this.authProvider.invalidate?.(target, { expectedAuthGeneration: authGeneration });
+          invalidate: async (target, options = {}) => {
+            const expectedAuthGeneration = Number.isSafeInteger(options.expectedAuthGeneration)
+              ? options.expectedAuthGeneration
+              : authGeneration;
+            if ((await this.authGenerationOf(target)) !== expectedAuthGeneration) return;
+            return this.authProvider.invalidate?.(target, {
+              ...options,
+              expectedAuthGeneration,
+            });
           },
         }
       : this.authProvider;

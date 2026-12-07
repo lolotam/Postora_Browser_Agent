@@ -369,17 +369,29 @@ export class HttpTransport {
     for (const { name, value } of credential.headers) headers[name] = value;
     if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
     if (this.protocolVersion) headers['MCP-Protocol-Version'] = this.protocolVersion;
-    return { headers, secrets: [...this.#baseSecrets, ...credential.secrets] };
+    return {
+      headers,
+      secrets: [...this.#baseSecrets, ...credential.secrets],
+      recordGeneration: Number.isSafeInteger(credential?.recordGeneration) ? credential.recordGeneration : null,
+      authGeneration: Number.isSafeInteger(credential?.authGeneration) ? credential.authGeneration : null,
+    };
   }
 
   /**
    * The server refused the credential of this connector. A sign-in that was
    * made with OAuth is over then: the page of the connector says so.
+   *
+   * The generation belongs to the token this request actually sent: a late
+   * 401 for an old token must not sign out a token that was refreshed after
+   * this request started.
    */
-  async #refused() {
+  async #refused({ recordGeneration = null, authGeneration = null } = {}) {
     if (!this.#auth.needsProvider || !this.#authProvider) return;
     try {
-      await this.#authProvider.invalidate?.(this.#connector);
+      await this.#authProvider.invalidate?.(this.#connector, {
+        ...(recordGeneration !== null ? { expectedRecordGeneration: recordGeneration } : {}),
+        ...(authGeneration !== null ? { expectedAuthGeneration: authGeneration } : {}),
+      });
     } catch {
       // the record stays as it is; the state of the sign-in is read again
     }
@@ -390,7 +402,7 @@ export class HttpTransport {
    * callback gets the reply and reads it; it tells the transport when the
    * headers are in, so a stream may run longer than the quick limit.
    */
-  async #send(method, { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect, adoptSession = false }, read) {
+  async #send(method, { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect, adoptSession = false, recordGeneration = null, authGeneration = null }, read) {
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
     if (signal?.aborted) onAbort();
@@ -423,6 +435,8 @@ export class HttpTransport {
       return await read(response, {
         signal: controller.signal,
         hadSession,
+        recordGeneration,
+        authGeneration,
         headersSeen: () => {
           if (quick) clearTimeout(quick);
         },
@@ -487,7 +501,7 @@ export class HttpTransport {
    */
   async post(message, { signal, timeoutMs = 60_000, nonStreamMs = 0, idleMs = 60_000, maxBytes = MAX_RESPONSE_BYTES, onMessage } = {}) {
     const body = requestJson(message);
-    const { headers, secrets: sentSecrets } = await this.#headersAndSecrets({
+    const { headers, secrets: sentSecrets, recordGeneration, authGeneration } = await this.#headersAndSecrets({
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
     });
@@ -535,7 +549,7 @@ export class HttpTransport {
       }
       if (status < 200 || status >= 300) {
         await response.body?.cancel?.().catch(() => {});
-        if (status === 401) await this.#refused();
+        if (status === 401) await this.#refused({ recordGeneration: ctx.recordGeneration, authGeneration: ctx.authGeneration });
         throw statusError(status, ctx.hadSession, status === 401 ? challengeReason(response.headers?.get?.('www-authenticate'), (text) => scrubSent(text)) : '');
       }
       if (contentType(response).includes('text/event-stream')) {
@@ -565,7 +579,7 @@ export class HttpTransport {
       return { status, reply, bytes };
     };
     // A payload is never redirected.
-    return this.#send('POST', { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect: false, adoptSession: message?.method === 'initialize' }, read);
+    return this.#send('POST', { body, headers, signal, timeoutMs, nonStreamMs, allowRedirect: false, adoptSession: message?.method === 'initialize', recordGeneration, authGeneration }, read);
   }
 
   /**
