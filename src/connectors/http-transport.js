@@ -195,6 +195,33 @@ export function challengeReason(header, scrub = (text) => text) {
 // match the mask itself when a text is scrubbed a second time.
 const MASK = '\u2022\u2022\u2022';
 
+/**
+ * A header value the way fetch sends it: without the spaces and tabs around
+ * it. A server that echoes the value it received echoes this form, so it is a
+ * form of the credential like the stored one. An empty text when nothing was
+ * stripped.
+ */
+function sentHeaderValue(value) {
+  const trimmed = String(value ?? '').replace(/^[\t ]+|[\t ]+$/g, '');
+  return trimmed === String(value ?? '') ? '' : trimmed;
+}
+
+/**
+ * The values of a query the way they travel: still percent-encoded, as the
+ * address holds them. A server that echoes one echoes this form and not the
+ * decoded one.
+ */
+function encodedQueryValues(search) {
+  const values = [];
+  for (const pair of String(search ?? '').replace(/^\?/, '').split('&')) {
+    if (!pair) continue;
+    const equals = pair.indexOf('=');
+    const value = equals === -1 ? '' : pair.slice(equals + 1);
+    if (value) values.push(value);
+  }
+  return values;
+}
+
 function statusError(status, hadSession, reason = '') {
   if (status === 404 && hadSession) {
     return new McpError('The session of this connector expired.', { code: 'session-expired' });
@@ -305,6 +332,11 @@ export class HttpTransport {
         this.#secrets.push(value);
       }
     }
+    // The same key as it travels: a server that echoes it echoes it encoded.
+    for (const value of encodedQueryValues(this.#url.search)) {
+      this.#baseSecrets.push(value);
+      this.#secrets.push(value);
+    }
   }
 
   /** The address as it may be shown: the origin and the path, without the query. */
@@ -350,6 +382,13 @@ export class HttpTransport {
     for (const secret of this.#secrets) {
       if (secret.length >= 3) out = out.split(secret).join('[redacted]');
     }
+    // A header value as fetch sends it is a form of the credential too: a
+    // server that echoes what it received echoes it without the spaces and
+    // tabs around it.
+    for (const { value } of this.#credentialHeaders) {
+      const sent = sentHeaderValue(value);
+      if (sent.length >= 3) out = out.split(sent).join('[redacted]');
+    }
     return out;
   }
 
@@ -371,7 +410,13 @@ export class HttpTransport {
     if (this.protocolVersion) headers['MCP-Protocol-Version'] = this.protocolVersion;
     return {
       headers,
-      secrets: [...this.#baseSecrets, ...credential.secrets],
+      secrets: [
+        ...this.#baseSecrets,
+        ...credential.secrets,
+        // The header values of this request as fetch sends them, so a reply
+        // that quotes one is scrubbed with the form it was sent in.
+        ...credential.headers.map(({ value }) => sentHeaderValue(value)).filter(Boolean),
+      ],
       recordGeneration: Number.isSafeInteger(credential?.recordGeneration) ? credential.recordGeneration : null,
       authGeneration: Number.isSafeInteger(credential?.authGeneration) ? credential.authGeneration : null,
     };
