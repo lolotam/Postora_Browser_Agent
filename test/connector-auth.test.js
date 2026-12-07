@@ -852,6 +852,40 @@ test('a token that was refused for one account does not sign the next account ou
   assert.equal((await provider.state(item)).signedIn, false, 'a refusal of the second account ends it');
 });
 
+test('a late 401 for a refreshed token does not sign out the replacement token of the same account', async () => {
+  const clock = fakeClock();
+  const server = await fakeServer({ expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(server.url);
+  await provider.signIn(item);
+
+  const stale = await provider.credential(item);
+  assert.equal(stale.signedIn, true);
+  assert.equal(stale.authGeneration, 1);
+  assert.ok(Number.isSafeInteger(stale.recordGeneration), 'credential carries the record generation');
+
+  clock.advance(3700 * 1000);
+  const refreshed = await provider.credential(item);
+  assert.equal(refreshed.signedIn, true);
+  assert.equal(refreshed.authGeneration, 1);
+  assert.notEqual(refreshed.recordGeneration, stale.recordGeneration, 'refresh writes a newer record generation');
+
+  await provider.invalidate(item, {
+    expectedAuthGeneration: stale.authGeneration,
+    expectedRecordGeneration: stale.recordGeneration,
+  });
+
+  const state = await provider.state(item);
+  assert.equal(state.signedIn, true, 'the refreshed token stays signed in');
+  assert.equal(state.authGeneration, 1);
+
+  await provider.invalidate(item, {
+    expectedAuthGeneration: refreshed.authGeneration,
+    expectedRecordGeneration: refreshed.recordGeneration,
+  });
+  assert.equal((await provider.state(item)).signedIn, false, 'a refusal for the current token signs out');
+});
+
 // --- the upgrade, a dropped record and the refresh of another account -------
 
 test('a sign-in of the old shape keeps its approval across the upgrade and its refreshes, and the next account is reviewed from the start', async () => {
