@@ -20,7 +20,7 @@
 //   a remote tool the user marked "reads only" by hand.
 
 import { CONNECTORS_KEY, readConnectors, updateConnector } from './store.js';
-import { endpointHash, normalizeConnector, prefsForTools } from './model.js';
+import { endpointHash, normalizeConnector, prefsForTools, secretIdentityHash } from './model.js';
 import { createClient, LIST_MAX_AGE_MS } from './mcp-client.js';
 import { connectorGateReady } from '../permissions/policy.js';
 import { fingerprintTools, hashText, pinRevisionOf } from './fingerprint.js';
@@ -79,6 +79,27 @@ function modeForTool(prefs, toolModes, name) {
 
 /** The name of the switch that makes a connector ask before every call. */
 const ASK_EVERY_CALL = 'askEveryCall';
+
+/**
+ * What a connector says when it has to be signed in again, with the reason a
+ * server gave for refusing the credential when there is one.
+ */
+function signInError(reason = '') {
+  return `This connector has to be signed in again.${reason ? ` The server said: ${reason}` : ''}`;
+}
+
+/**
+ * Takes the reason a server gave away from a connector.
+ *
+ * A reason explains the refusal of one address, so it may not stay when that
+ * address is gone: the card would blame the new one for what the old one was
+ * told. The sentence that shows the reason goes with it.
+ */
+function dropSignInReason(entry) {
+  if (!entry.signInReason) return;
+  entry.signInReason = '';
+  if (entry.status === 'sign-in') entry.error = signInError();
+}
 
 /** How long a task waits for one connector to answer before it starts without it. */
 export const REFRESH_TIMEOUT_MS = 10_000;
@@ -297,20 +318,26 @@ export class ConnectorRegistry {
       entry.authGeneration = nextAuthGeneration;
       // A replacement sign-in starts without the old reason; the sign-out the
       // refusal itself caused keeps it, because it is what explains that state.
-      if (authState?.signedIn === true) entry.signInReason = '';
+      if (authState?.signedIn === true) dropSignInReason(entry);
     }
     let resolvedEmail = Object.hasOwn(emails, item.id) ? emails[item.id] : null;
     if (resolvedEmail === null && readsSignIn) {
       resolvedEmail = typeof authState?.email === 'string' ? authState.email.trim() : '';
     }
     const nextEndpointHash = await endpointHash(item);
+    // The reason a server gave belongs to the whole address it refused, the
+    // query included: the query may name another resource of the same server.
+    const nextResourceHash = await secretIdentityHash(item);
     const nextPinRevision = await pinRevisionOf(item.pinned);
     if (seq !== entry.loadSeq) return entry;
     // Another endpoint is not the server that gave the reason.
-    if (entry.endpointHash && entry.endpointHash !== nextEndpointHash) entry.signInReason = '';
+    if (entry.endpointHash && entry.endpointHash !== nextEndpointHash) dropSignInReason(entry);
+    // Nor is another resource of that server.
+    if (entry.signInReasonResource && entry.signInReasonResource !== nextResourceHash) dropSignInReason(entry);
     entry.accountEmail = resolvedEmail ?? '';
     entry.toolModes = allModes[item.id] ?? {};
     entry.endpointHash = nextEndpointHash;
+    entry.signInReasonResource = nextResourceHash;
     entry.pinRevision = nextPinRevision;
     entry.destination = destinationOf(item);
     entry.pinned = item.pinned;
@@ -346,7 +373,7 @@ export class ConnectorRegistry {
       entry.signature = signature;
       // The reason a server gave belongs to the endpoint and account that
       // were refused: a replacement sign-in starts without it.
-      if (authState?.signedIn === true) entry.signInReason = '';
+      if (authState?.signedIn === true) dropSignInReason(entry);
       // A new client has not listed anything: what the old one listed is not
       // the list of this one.
       entry.changeSeq = (entry.changeSeq ?? 0) + 1;
@@ -412,7 +439,7 @@ export class ConnectorRegistry {
           // its own: the one the server gave first stays until a call works.
           if (error?.reason) entry.signInReason = error.reason;
           entry.status = 'sign-in';
-          entry.error = `This connector has to be signed in again.${entry.signInReason ? ` The server said: ${entry.signInReason}` : ''}`;
+          entry.error = signInError(entry.signInReason);
         } else {
           entry.status = 'error';
           entry.error = String(error?.message ?? 'The connector could not be reached.');
