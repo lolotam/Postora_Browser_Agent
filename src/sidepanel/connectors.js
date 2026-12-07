@@ -3374,6 +3374,11 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     closeDialog(el.dialog);
   });
   el.dialog?.addEventListener('close', () => {
+    // The event is delivered after the code that closed the dialog has
+    // finished. A form that opened again in between - the setup reopened
+    // after a sign-in that failed - owns the state now: the cleanup of the
+    // form that closed is skipped.
+    if (el.dialog?.open === true) return;
     activePreset = null;
     presetDraftMode = false;
     resetPresetDialogLocks();
