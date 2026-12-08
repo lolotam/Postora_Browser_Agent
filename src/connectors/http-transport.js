@@ -16,6 +16,7 @@
 
 import { readSse } from '../lib/sse.js';
 import { requestJson } from '../lib/json.js';
+import { replaceNeedles } from '../lib/replace-needles.js';
 import { AUTH_TYPES } from './model.js';
 
 /** The largest reply the client reads. A bigger one is stopped. */
@@ -221,32 +222,6 @@ export function encodedQueryValues(search) {
     if (value) values.push(value);
   }
   return values;
-}
-
-/**
- * One pass over a text that replaces every needle with its own replacement.
- *
- * The ranges the needles cover are merged, so a shorter secret that sits
- * inside a longer form of another one can never break the match of the longer
- * one, and nothing a replacement changed can hide another match. Every needle
- * must be a text that is not empty.
- */
-function replaceNeedles(text, needles) {
-  const ranges = [];
-  for (const [needle, replacement] of needles) {
-    for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
-      ranges.push([at, at + needle.length, replacement]);
-    }
-  }
-  ranges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]));
-  let out = '';
-  let cursor = 0;
-  for (const [start, end, replacement] of ranges) {
-    if (end <= cursor) continue;
-    out += text.slice(cursor, Math.max(start, cursor)) + replacement;
-    cursor = end;
-  }
-  return out + text.slice(cursor);
 }
 
 function statusError(status, hadSession, reason = '') {

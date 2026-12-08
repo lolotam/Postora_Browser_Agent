@@ -22,6 +22,7 @@
 
 import { untrustedDataBlock } from '../agent/prompt.js';
 import { redactSecretReadOutput } from '../agent/redaction.js';
+import { replaceNeedles } from '../lib/replace-needles.js';
 import { toolAlias } from './model.js';
 import { stableJson } from './fingerprint.js';
 
@@ -280,13 +281,15 @@ export function scrubSchemaStrings(value, secrets = [], depth = 0) {
 
 /** The secrets of a connector taken out of a text. */
 function removeSecrets(text, secrets) {
-  let out = text;
+  // Every form of every secret is a needle, and all of them are replaced in
+  // one pass: a shorter secret that sits inside a longer form of another one
+  // can never break the match of the longer one.
+  const needles = [];
   for (const secret of secrets) {
     const value = asText(secret);
     if (value.length < SECRET_MIN_CHARS) continue;
     for (const form of secretForms(value)) {
-      if (!form) continue;
-      out = out.split(form).join('[redacted]');
+      if (form) needles.push([form, '[redacted]']);
     }
     // Every run of eight or more characters of the secret goes as well, so a
     // secret that arrives in pieces does not arrive whole.
@@ -295,11 +298,10 @@ function removeSecrets(text, secrets) {
       for (let index = 0; index + SECRET_RUN_CHARS <= value.length; index += 1) {
         windows.add(value.slice(index, index + SECRET_RUN_CHARS));
       }
-      const pattern = new RegExp([...windows].map(escapeRegExp).join('|'), 'g');
-      out = out.replace(pattern, '[redacted]');
+      for (const window of windows) needles.push([window, '[redacted]']);
     }
   }
-  return out;
+  return replaceNeedles(text, needles);
 }
 
 /** The forms a secret takes on the way: itself, its URL form and its base64. */
@@ -343,11 +345,6 @@ function cutToBytes(text, max) {
     cut = text.slice(0, max);
   }
   return `${cut}\n\n[The answer was cut here; it was longer than ${max} bytes.]`;
-}
-
-/** A regular expression that matches a text as it is. */
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /** True for a plain object, and not an array. */
