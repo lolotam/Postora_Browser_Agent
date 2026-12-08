@@ -365,7 +365,15 @@ export class HttpTransport {
     const result = await this.#authProvider.credential(this.#connector);
     const headers = Array.isArray(result?.headers) ? result.headers : [];
     const secrets = Array.isArray(result?.secrets) ? result.secrets : [];
-    if (!headers.length) throw new McpError('This connector needs you to sign in.', { code: 'unauthorized' });
+    if (!headers.length) {
+      // A sign-in that could not be renewed says why: the page of the
+      // connector shows the reason next to the sentence that asks for a new
+      // sign-in, so a dead token is told from a server that is only busy.
+      const error = new McpError('This connector needs you to sign in.', { code: 'unauthorized' });
+      const reason = typeof result?.error === 'string' ? this.scrub(result.error) : '';
+      if (reason) error.reason = reason;
+      throw error;
+    }
     this.#credentialHeaders = headers;
     // The token is a secret like any other: it never shows up in a message.
     this.#secrets = [...this.#baseSecrets, ...secrets];

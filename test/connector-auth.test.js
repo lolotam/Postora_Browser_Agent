@@ -852,6 +852,39 @@ test('a token that was refused for one account does not sign the next account ou
   assert.equal((await provider.state(item)).signedIn, false, 'a refusal of the second account ends it');
 });
 
+test('a sign-in asks for the scopes the sign-in server offers when the protected resource names none', async () => {
+  const server = await fakeServer({ scopes: ['accounts:read', 'posts:read'], resourceScopes: null, challengeScopes: null });
+  const { provider } = newProvider();
+  const item = await oauthConnector(server.url);
+
+  const signed = await provider.signIn(item);
+
+  assert.equal(signed.signedIn, true);
+  const asked = server.state.authorizations.at(-1);
+  assert.equal(asked.scope, 'accounts:read posts:read', 'the sign-in asks for what the sign-in server offers');
+  const record = await readAuthRecord(item.id);
+  assert.equal(record.scopes, 'accounts:read posts:read', 'and the record keeps what was asked for');
+});
+
+test('a refresh renews the token of a connector whose address is not the address of the sign-in server', async () => {
+  const clock = fakeClock();
+  // The connector lives on one site and the sign-in server on another: the
+  // metadata of the protected resource is read again from the site of the
+  // connector, which is not the site of the sign-in.
+  const auth = await fakeServer({ expiresIn: 3600 });
+  const resource = await fakeServer({ authorizationServers: [auth.issuer], expiresIn: 3600 });
+  const { provider } = newProvider({ now: clock.now });
+  const item = await oauthConnector(resource.url);
+  await provider.signIn(item);
+
+  clock.advance(3700 * 1000);
+  const refreshed = await provider.credential(item);
+
+  assert.equal(refreshed.signedIn, true, 'the token is renewed without asking the user');
+  assert.equal(refreshed.headers[0].value, `Bearer ${auth.state.issued.at(-1).access}`);
+  assert.equal((await provider.state(item)).signedIn, true);
+});
+
 test('a late 401 for a refreshed token does not sign out the replacement token of the same account', async () => {
   const clock = fakeClock();
   const server = await fakeServer({ expiresIn: 3600 });

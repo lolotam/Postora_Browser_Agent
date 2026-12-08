@@ -64,6 +64,10 @@ export async function startFakeOAuthServer(options = {}) {
     wrongState: false,
     /** The scopes the server wants. */
     scopes: ['files:read'],
+    /** The scopes the metadata of the resource names; `null` names none. */
+    resourceScopes: undefined,
+    /** The scopes the challenge names; `null` names none. */
+    challengeScopes: undefined,
     /** True when the MCP server answers every call with an error. */
     callError: false,
     /** Optional client id issued by DCR. */
@@ -117,12 +121,14 @@ export async function startFakeOAuthServer(options = {}) {
   function protectedResource() {
     const resource = config.resource ?? `http://127.0.0.1:${port}/mcp`;
     const servers = config.authorizationServers ?? [`http://127.0.0.1:${port}`];
-    return {
+    const document = {
       resource,
       authorization_servers: servers,
-      scopes_supported: config.scopes,
       bearer_methods_supported: ['header'],
     };
+    const scopes = config.resourceScopes === undefined ? config.scopes : config.resourceScopes;
+    if (scopes) document.scopes_supported = scopes;
+    return document;
   }
 
   /** The metadata of the authorization server. */
@@ -279,8 +285,9 @@ export async function startFakeOAuthServer(options = {}) {
       const header = String(req.headers.authorization ?? '');
       const token = header.startsWith('Bearer ') ? header.slice(7) : '';
       if (!token) {
+        const challengeScopes = config.challengeScopes === undefined ? config.scopes : config.challengeScopes;
         sendJson(res, 401, { error: 'unauthorized' }, {
-          'www-authenticate': `Bearer resource_metadata="http://127.0.0.1:${port}/.well-known/oauth-protected-resource/mcp", scope="${config.scopes.join(' ')}"`,
+          'www-authenticate': `Bearer resource_metadata="http://127.0.0.1:${port}/.well-known/oauth-protected-resource/mcp"${challengeScopes ? `, scope="${challengeScopes.join(' ')}"` : ''}`,
         });
         return;
       }
