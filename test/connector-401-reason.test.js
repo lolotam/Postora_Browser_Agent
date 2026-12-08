@@ -19,11 +19,16 @@ globalThis.chrome = {
 };
 
 const { addConnector, readConnectors, setConnectorEnabled, updateConnector } = await import('../src/connectors/store.js');
-const { createConnectorRegistry } = await import('../src/connectors/registry.js');
+const { createConnectorRegistry, secretsOf } = await import('../src/connectors/registry.js');
 
 beforeEach(() => {
   for (const key of Object.keys(local)) delete local[key];
 });
+
+/** A fake credential built at run time, so no scanner takes it for a real one. */
+function fakeCredential(name) {
+  return ['test', name, 'x'.repeat(20)].join('-');
+}
 
 /** A server that refuses the credential and says why. */
 function refusing(challenge) {
@@ -56,9 +61,15 @@ async function projectConnector(project) {
 }
 
 /** The state of one connector after the registry read it again. */
-async function readAgain(registry, id) {
-  const state = await registry.refreshOne(id, {});
+async function readAgain(registry, id, options = {}) {
+  const state = await registry.refreshOne(id, options);
   return state.connectors.find((one) => one.id === id);
+}
+
+/** The address of a connector after it was changed to another project. */
+async function pointAt(id, project) {
+  const { revision } = await readConnectors();
+  await updateConnector(id, { remote: { url: `https://mcp.example.com/mcp?project=${project}` } }, { revision });
 }
 
 test('a reason the server gave for one project is not shown for the next one', async () => {
@@ -72,11 +83,32 @@ test('a reason the server gave for one project is not shown for the next one', a
   assert.equal(before.status, 'sign-in');
   assert.match(before.error, /the first project is closed/);
 
-  const { revision } = await readConnectors();
-  await updateConnector(id, { remote: { url: 'https://mcp.example.com/mcp?project=two' } }, { revision });
+  await pointAt(id, 'two');
 
   const after = await readAgain(registry, id);
   assert.equal(after.status, 'sign-in');
+  assert.ok(!after.error.includes('the first project is closed'), after.error);
+});
+
+test('a reason the server gave for one project is not shown for the next one while the connector is off', async () => {
+  const id = await projectConnector('one');
+  const registry = createConnectorRegistry({
+    authProvider: fakeAuthProvider(),
+    fetch: refusing('Bearer error="invalid_token", error_description="the first project is closed"'),
+  });
+
+  const before = await readAgain(registry, id);
+  assert.match(before.error, /the first project is closed/);
+
+  const { revision } = await readConnectors();
+  await setConnectorEnabled(id, false, { revision });
+  const off = await readAgain(registry, id, { connect: false });
+  assert.equal(off.status, 'off');
+  assert.match(off.error, /the first project is closed/, 'the connector that was switched off keeps what it was told');
+
+  await pointAt(id, 'two');
+
+  const after = await readAgain(registry, id, { connect: false });
   assert.ok(!after.error.includes('the first project is closed'), after.error);
 });
 
@@ -95,4 +127,20 @@ test('a reason stays while the address it was given for stays', async () => {
 
   const after = await readAgain(registry, id);
   assert.match(after.error, /the first project is closed/, 'the same address was refused, so its reason stays');
+});
+
+test('the secrets of a connector hold the forms its credentials travel in', () => {
+  const key = fakeCredential('header');
+  const query = `${fakeCredential('query')}/with space`;
+  const encoded = encodeURIComponent(query);
+
+  const secrets = secretsOf({
+    auth: { headers: { 'X-Api-Key': `  ${key}  ` } },
+    remote: { url: `https://mcp.example.com/mcp?api_key=${encoded}` },
+  });
+
+  assert.ok(secrets.includes(`  ${key}  `), 'the header value as it is stored');
+  assert.ok(secrets.includes(key), 'the header value as fetch sends it');
+  assert.ok(secrets.includes(query), 'the query value as it is read');
+  assert.ok(secrets.includes(encoded), 'the query value as it travels');
 });

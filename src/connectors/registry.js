@@ -22,6 +22,7 @@
 import { CONNECTORS_KEY, readConnectors, updateConnector } from './store.js';
 import { endpointHash, normalizeConnector, prefsForTools, secretIdentityHash } from './model.js';
 import { createClient, LIST_MAX_AGE_MS } from './mcp-client.js';
+import { encodedQueryValues, sentHeaderValue } from './http-transport.js';
 import { connectorGateReady } from '../permissions/policy.js';
 import { fingerprintTools, hashText, pinRevisionOf } from './fingerprint.js';
 // @store-strip-start
@@ -93,12 +94,14 @@ function signInError(reason = '') {
  *
  * A reason explains the refusal of one address, so it may not stay when that
  * address is gone: the card would blame the new one for what the old one was
- * told. The sentence that shows the reason goes with it.
+ * told. The sentence that shows the reason goes with it, whatever the status
+ * of the connector is: one that was switched off keeps showing what it had.
  */
 function dropSignInReason(entry) {
-  if (!entry.signInReason) return;
+  const reason = entry.signInReason;
+  if (!reason) return;
   entry.signInReason = '';
-  if (entry.status === 'sign-in') entry.error = signInError();
+  if (entry.error === signInError(reason)) entry.error = signInError();
 }
 
 /** How long a task waits for one connector to answer before it starts without it. */
@@ -1569,7 +1572,12 @@ export function secretsOf(item) {
   const auth = item?.auth ?? {};
   if (typeof auth.token === 'string' && auth.token.trim()) secrets.push(auth.token.trim());
   for (const value of Object.values(auth.headers ?? {})) {
-    if (typeof value === 'string' && value) secrets.push(value);
+    if (typeof value !== 'string' || !value) continue;
+    secrets.push(value);
+    // The value as fetch sends it: a server that quotes what it received
+    // quotes it without the spaces and tabs around it.
+    const sent = sentHeaderValue(value);
+    if (sent) secrets.push(sent);
   }
   for (const value of Object.values(auth.env ?? {})) {
     if (typeof value === 'string' && value) secrets.push(value);
@@ -1579,6 +1587,8 @@ export function secretsOf(item) {
     for (const value of url.searchParams.values()) {
       if (value) secrets.push(value);
     }
+    // The same values as they travel, still encoded.
+    secrets.push(...encodedQueryValues(url.search));
   } catch {
     // an address that cannot be read has no query to take out
   }

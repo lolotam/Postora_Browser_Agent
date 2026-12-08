@@ -201,9 +201,10 @@ const MASK = '\u2022\u2022\u2022';
  * form of the credential like the stored one. An empty text when nothing was
  * stripped.
  */
-function sentHeaderValue(value) {
-  const trimmed = String(value ?? '').replace(/^[\t ]+|[\t ]+$/g, '');
-  return trimmed === String(value ?? '') ? '' : trimmed;
+export function sentHeaderValue(value) {
+  const text = String(value ?? '');
+  const trimmed = text.replace(/^[\t ]+|[\t ]+$/g, '');
+  return trimmed === text ? '' : trimmed;
 }
 
 /**
@@ -211,7 +212,7 @@ function sentHeaderValue(value) {
  * address holds them. A server that echoes one echoes this form and not the
  * decoded one.
  */
-function encodedQueryValues(search) {
+export function encodedQueryValues(search) {
   const values = [];
   for (const pair of String(search ?? '').replace(/^\?/, '').split('&')) {
     if (!pair) continue;
@@ -220,6 +221,32 @@ function encodedQueryValues(search) {
     if (value) values.push(value);
   }
   return values;
+}
+
+/**
+ * One pass over a text that replaces every needle with its own replacement.
+ *
+ * The ranges the needles cover are merged, so a shorter secret that sits
+ * inside a longer form of another one can never break the match of the longer
+ * one, and nothing a replacement changed can hide another match. Every needle
+ * must be a text that is not empty.
+ */
+function replaceNeedles(text, needles) {
+  const ranges = [];
+  for (const [needle, replacement] of needles) {
+    for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
+      ranges.push([at, at + needle.length, replacement]);
+    }
+  }
+  ranges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]));
+  let out = '';
+  let cursor = 0;
+  for (const [start, end, replacement] of ranges) {
+    if (end <= cursor) continue;
+    out += text.slice(cursor, Math.max(start, cursor)) + replacement;
+    cursor = end;
+  }
+  return out + text.slice(cursor);
 }
 
 function statusError(status, hadSession, reason = '') {
@@ -379,17 +406,21 @@ export class HttpTransport {
     let out = String(text ?? '');
     if (this.#url.href) out = out.split(this.#url.href).join(this.safeUrl);
     if (this.#url.search) out = out.split(this.#url.search).join('');
+    // Every form of every credential goes in one pass: a shorter secret that
+    // sits inside a longer form of another one can never break the match of
+    // the longer one.
+    const needles = [];
     for (const secret of this.#secrets) {
-      if (secret.length >= 3) out = out.split(secret).join('[redacted]');
+      if (secret.length >= 3) needles.push([secret, '[redacted]']);
     }
     // A header value as fetch sends it is a form of the credential too: a
     // server that echoes what it received echoes it without the spaces and
     // tabs around it.
     for (const { value } of this.#credentialHeaders) {
       const sent = sentHeaderValue(value);
-      if (sent.length >= 3) out = out.split(sent).join('[redacted]');
+      if (sent.length >= 3) needles.push([sent, '[redacted]']);
     }
-    return out;
+    return replaceNeedles(out, needles);
   }
 
   /** The headers of one request: the ones of the credential, the session and the version. */
@@ -568,21 +599,7 @@ export class HttpTransport {
       // A session id is short and still a credential: every nonempty one counts.
       const session = headers['Mcp-Session-Id'];
       if (typeof session === 'string' && session) needles.push([session, MASK]);
-      const ranges = [];
-      for (const [needle, replacement] of needles) {
-        for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + 1)) {
-          ranges.push([at, at + needle.length, replacement]);
-        }
-      }
-      ranges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]));
-      let out = '';
-      let cursor = 0;
-      for (const [start, end, replacement] of ranges) {
-        if (end <= cursor) continue;
-        out += source.slice(cursor, Math.max(start, cursor)) + replacement;
-        cursor = end;
-      }
-      return out + source.slice(cursor);
+      return replaceNeedles(source, needles);
     };
     const id = message?.id;
     let reply = null;
