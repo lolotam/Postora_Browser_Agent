@@ -39,10 +39,15 @@ const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'cookie', 'connecti
  * It is built with `createConnectorService`; a test can hand it a registry of
  * its own and a sign-in of its own.
  */
-export function createConnectorService({ registry = createConnectorRegistry(), authProvider = null } = {}) {
+export function createConnectorService({ registry: given = null, authProvider = null } = {}) {
   // The sign-in of the connectors: the worker owns the tokens, and the panel
   // never holds one.
   const auth = authProvider ?? sharedAuthProvider();
+  // A registry that is made here has to know that sign-in as well. Without it
+  // a connector that signs in with OAuth is refused before a request leaves
+  // the browser, so the page says that the connector has to be signed in
+  // again and shows no tool at all.
+  const registry = given ?? createConnectorRegistry({ authProvider: auth });
   const ONBOARDING_LEASE_MS = 10 * 60_000;
   const onboardingLeases = new Map();
   const inFlightSignIns = new Map();

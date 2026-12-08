@@ -24,7 +24,9 @@ globalThis.chrome = {
 const { addConnector, readConnectors, setConnectorEnabled, updateConnector } = await import('../src/connectors/store.js');
 const { createConnectorRegistry } = await import('../src/connectors/registry.js');
 const { createConnectorService } = await import('../src/background/connectors.js');
+const { createAuthProvider } = await import('../src/connectors/auth.js');
 const { startFakeMcpServer } = await import('./helpers/fake-mcp-server.js');
+const { startFakeOAuthServer } = await import('./helpers/fake-oauth-server.js');
 
 beforeEach(() => {
   for (const key of Object.keys(local)) delete local[key];
@@ -61,8 +63,38 @@ async function activeConnector(server, over = {}) {
   return switched.item;
 }
 
-test('the list of the page never holds a key', async () => {
-  const service = newService();
+test('a connector that signs in with OAuth lists its tools through a service that made its own registry', async () => {
+  const server = await startFakeOAuthServer();
+  try {
+    const provider = createAuthProvider({
+      fetch: globalThis.fetch,
+      launchWebAuthFlow: async ({ url }) => (await (await fetch(url)).json()).url,
+      getRedirectUrl: (path) => `https://extension.test/${path}`,
+      confirm: async () => true,
+    });
+    const { revision, item } = await addConnector({
+      name: 'Acme',
+      kind: 'remote',
+      remote: { url: server.url },
+      auth: { type: 'oauth' },
+    });
+    await setConnectorEnabled(item.id, true, { revision });
+    const stored = (await readConnectors()).items.find((one) => one.id === item.id);
+    // No registry is handed over: the service makes its own, and that one has
+    // to know the sign-in of the connectors.
+    const service = createConnectorService({ authProvider: provider });
+    await provider.signIn(stored);
+
+    const answer = await service.test(stored.id);
+
+    assert.equal(answer.connector.status, 'review', 'the list of the server is shown for approval');
+    assert.ok((answer.connector.tools ?? []).length > 0, 'the tools of the server are listed');
+  } finally {
+    await server.close();
+  }
+});
+
+test('the list of the page never holds a key', async () => {  const service = newService();
   const answer = await service.add({
     name: 'Acme',
     address: 'https://acme.test/mcp',
