@@ -16,6 +16,7 @@
 
 import { readSse } from '../lib/sse.js';
 import { requestJson } from '../lib/json.js';
+import { replaceNeedles } from '../lib/replace-needles.js';
 import { AUTH_TYPES } from './model.js';
 
 /** The largest reply the client reads. A bigger one is stopped. */
@@ -195,6 +196,34 @@ export function challengeReason(header, scrub = (text) => text) {
 // match the mask itself when a text is scrubbed a second time.
 const MASK = '\u2022\u2022\u2022';
 
+/**
+ * A header value the way fetch sends it: without the spaces and tabs around
+ * it. A server that echoes the value it received echoes this form, so it is a
+ * form of the credential like the stored one. An empty text when nothing was
+ * stripped.
+ */
+export function sentHeaderValue(value) {
+  const text = String(value ?? '');
+  const trimmed = text.replace(/^[\t ]+|[\t ]+$/g, '');
+  return trimmed === text ? '' : trimmed;
+}
+
+/**
+ * The values of a query the way they travel: still percent-encoded, as the
+ * address holds them. A server that echoes one echoes this form and not the
+ * decoded one.
+ */
+export function encodedQueryValues(search) {
+  const values = [];
+  for (const pair of String(search ?? '').replace(/^\?/, '').split('&')) {
+    if (!pair) continue;
+    const equals = pair.indexOf('=');
+    const value = equals === -1 ? '' : pair.slice(equals + 1);
+    if (value) values.push(value);
+  }
+  return values;
+}
+
 function statusError(status, hadSession, reason = '') {
   if (status === 404 && hadSession) {
     return new McpError('The session of this connector expired.', { code: 'session-expired' });
@@ -305,6 +334,11 @@ export class HttpTransport {
         this.#secrets.push(value);
       }
     }
+    // The same key as it travels: a server that echoes it echoes it encoded.
+    for (const value of encodedQueryValues(this.#url.search)) {
+      this.#baseSecrets.push(value);
+      this.#secrets.push(value);
+    }
   }
 
   /** The address as it may be shown: the origin and the path, without the query. */
@@ -347,10 +381,21 @@ export class HttpTransport {
     let out = String(text ?? '');
     if (this.#url.href) out = out.split(this.#url.href).join(this.safeUrl);
     if (this.#url.search) out = out.split(this.#url.search).join('');
+    // Every form of every credential goes in one pass: a shorter secret that
+    // sits inside a longer form of another one can never break the match of
+    // the longer one.
+    const needles = [];
     for (const secret of this.#secrets) {
-      if (secret.length >= 3) out = out.split(secret).join('[redacted]');
+      if (secret.length >= 3) needles.push([secret, '[redacted]']);
     }
-    return out;
+    // A header value as fetch sends it is a form of the credential too: a
+    // server that echoes what it received echoes it without the spaces and
+    // tabs around it.
+    for (const { value } of this.#credentialHeaders) {
+      const sent = sentHeaderValue(value);
+      if (sent.length >= 3) needles.push([sent, '[redacted]']);
+    }
+    return replaceNeedles(out, needles);
   }
 
   /** The headers of one request: the ones of the credential, the session and the version. */
@@ -371,7 +416,13 @@ export class HttpTransport {
     if (this.protocolVersion) headers['MCP-Protocol-Version'] = this.protocolVersion;
     return {
       headers,
-      secrets: [...this.#baseSecrets, ...credential.secrets],
+      secrets: [
+        ...this.#baseSecrets,
+        ...credential.secrets,
+        // The header values of this request as fetch sends them, so a reply
+        // that quotes one is scrubbed with the form it was sent in.
+        ...credential.headers.map(({ value }) => sentHeaderValue(value)).filter(Boolean),
+      ],
       recordGeneration: Number.isSafeInteger(credential?.recordGeneration) ? credential.recordGeneration : null,
       authGeneration: Number.isSafeInteger(credential?.authGeneration) ? credential.authGeneration : null,
     };
@@ -523,21 +574,7 @@ export class HttpTransport {
       // A session id is short and still a credential: every nonempty one counts.
       const session = headers['Mcp-Session-Id'];
       if (typeof session === 'string' && session) needles.push([session, MASK]);
-      const ranges = [];
-      for (const [needle, replacement] of needles) {
-        for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + 1)) {
-          ranges.push([at, at + needle.length, replacement]);
-        }
-      }
-      ranges.sort((a, b) => (a[0] - b[0]) || (b[1] - a[1]));
-      let out = '';
-      let cursor = 0;
-      for (const [start, end, replacement] of ranges) {
-        if (end <= cursor) continue;
-        out += source.slice(cursor, Math.max(start, cursor)) + replacement;
-        cursor = end;
-      }
-      return out + source.slice(cursor);
+      return replaceNeedles(source, needles);
     };
     const id = message?.id;
     let reply = null;

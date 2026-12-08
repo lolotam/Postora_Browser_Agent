@@ -196,6 +196,18 @@ test('the cut happens after the scrub, so a cut cannot leave half a secret', () 
   assert.match(out, /cut here/i);
 });
 
+test('a secret that sits inside a longer form of another one does not hide it', () => {
+  const short = ['test', 'short', 'x'.repeat(20)].join('-');
+  const long = `${short}-and-more`;
+  // The long one travels as a header value, so the registry holds it with and
+  // without the spaces fetch strips around it.
+  const out = scrubConnectorText(`rejected ${long}`, [`  ${long}  `, short]);
+  assert.equal(out.includes(long), false);
+  assert.equal(out.includes(short), false);
+  // The whole run goes, in one piece: nothing of it is left around the mask.
+  assert.match(out, /^rejected\s*\[redacted\]$/);
+});
+
 test('the patterns of the existing redaction run as well', () => {
   const out = scrubConnectorText('The value of element [3] (a field that holds a secret): hunter2', []);
   assert.equal(out.includes('hunter2'), false);
