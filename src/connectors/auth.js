@@ -151,6 +151,22 @@ function signInChanged() {
   return { headers: [], secrets: [], signedIn: false, error: 'The sign-in of this connector changed.' };
 }
 
+/**
+ * The scopes a sign-in asks for.
+ *
+ * The protected resource names the scopes it wants, and so may the challenge
+ * it answers with. A server that names none there offers its own in the
+ * metadata of the sign-in server: a sign-in that asks for none gets a token
+ * without a permission, and a connector whose token carries no permission
+ * lists no tool at all.
+ */
+function requestedScopes(protectedResource, server) {
+  const named = Array.isArray(protectedResource?.scope) ? protectedResource.scope : [];
+  const offered = Array.isArray(server?.scopes_supported) ? server.scopes_supported : [];
+  const chosen = named.length ? named : offered;
+  return chosen.filter((entry) => typeof entry === 'string' && entry);
+}
+
 /** The binding a record is compared with: the connector it belongs to. */
 async function bindingOf(item) {
   return {
@@ -287,12 +303,18 @@ export function createAuthProvider({
   /**
    * The questions of a refresh in the background. The user is not there to
    * answer, so a private address is allowed only when it is on a site the
-   * user already said yes to when they signed in (the sign-in server of the
-   * record). Anything else is refused and the user signs in again.
+   * user already said yes to when they signed in: the sign-in server of the
+   * record, and the server of the connector the record was made for. Anything
+   * else is refused and the user signs in again.
+   *
+   * The server of the connector has to be in the list: a refresh reads the
+   * metadata of the protected resource again, and that address is very often
+   * not the address of the sign-in server. Without it a connector whose
+   * address is its own site could never renew its token.
    */
   function confirmFromRecord(record) {
     const known = new Set();
-    for (const value of [record?.tokenEndpoint, record?.authorizationEndpoint, record?.issuer]) {
+    for (const value of [record?.tokenEndpoint, record?.authorizationEndpoint, record?.issuer, record?.resource, record?.resourceFull]) {
       try {
         known.add(new URL(String(value ?? '')).origin);
       } catch {
@@ -518,7 +540,7 @@ export function createAuthProvider({
     const verifier = randomText(32);
     const challenge = await pkceChallenge(verifier);
     const state = randomText(16);
-    const scope = (found.protectedResource.scope ?? []).join(' ');
+    const scope = requestedScopes(found.protectedResource, server).join(' ');
     const url = buildAuthorizationUrl({
       endpoint: server.authorization_endpoint,
       clientId: client.clientId,

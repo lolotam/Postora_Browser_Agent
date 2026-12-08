@@ -25,6 +25,29 @@ async function refusedBy(transport) {
   return error;
 }
 
+test('a sign-in that could not be renewed says why the connector asks for a new one', async () => {
+  const transport = new HttpTransport({
+    url: 'https://mcp.example.com/mcp',
+    auth: { type: 'oauth' },
+    authProvider: {
+      credential: async () => ({
+        headers: [],
+        secrets: [],
+        signedIn: false,
+        error: 'The sign-in server refused the request (invalid_grant).',
+      }),
+    },
+    connector: { id: 'c_test0000001' },
+    // Nothing may be sent: a sign-in that is missing stops the request here.
+    fetch: async () => { throw new Error('the server must not be asked'); },
+  });
+
+  const error = await transport.post({ jsonrpc: '2.0', id: 1, method: 'tools/list' }).then(() => null, (err) => err);
+
+  assert.equal(error?.code, 'unauthorized');
+  assert.equal(error.reason, 'The sign-in server refused the request (invalid_grant).', 'the reason of the provider reaches the caller');
+});
+
 test('a reason that echoes the query value as it travelled holds no key', async () => {
   const key = `${fakeCredential('query')}/with space`;
   const encoded = encodeURIComponent(key);
