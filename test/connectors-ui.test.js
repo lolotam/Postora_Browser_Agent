@@ -171,7 +171,7 @@ const IDS = [
   'connectorClientIdField', 'connectorClientIdInput', 'connectorOauthNote',
   'connectorEnabled', 'connectorAskEveryCall', 'connectorTest', 'connectorEdit', 'connectorRemove',
   'connectorStatus', 'connectorError', 'connectorLastError',
-  'connectorPermGroups', 'connectorReadGroupBar', 'connectorReadGroupToggle', 'connectorReadGroupCount', 'connectorBulkRead',
+  'connectorPermGroups', 'connectorAllGroupBar', 'connectorBulkAll', 'connectorReadGroupBar', 'connectorReadGroupToggle', 'connectorReadGroupCount', 'connectorBulkRead',
   'connectorWriteGroupBar', 'connectorWriteGroupToggle', 'connectorWriteGroupCount', 'connectorBulkWrite',
   'connectorTools', 'connectorToolsNote', 'connectorReview',
   'connectorDialog', 'connectorDialogTitle', 'connectorDialogError', 'connectorDialogCancel', 'connectorDialogSignIn',
@@ -601,6 +601,30 @@ test('a stale revision is refused and the page reads the list again', async () =
   assert.equal(document.getElementById('connectorsError').hidden, false);
   assert.match(document.getElementById('connectorsError').textContent, /another panel/);
   assert.ok(worker.calls.filter((one) => one.type === 'connectors-list').length >= 2, 'the list is read again');
+});
+
+test('one choice sets the mode of every tool of the connector', async () => {
+  const worker = fakeWorker();
+  worker.state.connectors = [connector({ id: 'c_1', enabled: true })];
+  worker.state.tools = [tool({ name: 'echo', hint: true }), tool({ name: 'add', protocolName: 'add', description: 'Adds two numbers.' })];
+  const { document, ui } = makePage(worker);
+  await ui.refresh();
+  await ui.openConnector('c_1');
+
+  const all = document.getElementById('connectorBulkAll');
+  assert.deepEqual(all.children.map((option) => option.value), ['needs-approval', 'always-ask', 'blocked'], 'the menu of every tool never offers the cardless "always allow"');
+  all.value = 'always-ask';
+  all.dispatch('change');
+
+  document.getElementById('connectorReviewApprove').dispatch('click');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const call = worker.calls.find((one) => one.type === 'connectors-approve');
+  assert.ok(call, 'the worker was asked to approve the list');
+  assert.deepEqual(call.payload.choices, {
+    echo: { enabled: true, access: 'write', permission: 'always-ask' },
+    add: { enabled: true, access: 'write', permission: 'always-ask' },
+  });
 });
 
 test('the review shows the tools of the server and the approval sends the review id', async () => {
