@@ -2624,6 +2624,48 @@ $('voiceToggle').addEventListener('click', (e) => {
 });
 $('voiceBackBtn').addEventListener('click', () => closeVoice({ cancel: true }));
 $('welcomeSignIn')?.addEventListener('click', () => toggleSettings(true, 'models'));
+$('welcomeGoogle')?.addEventListener('click', () => {
+  googleSignIn((text, tone) => {
+    const node = $('welcomeAccount');
+    if (!node) return;
+    node.textContent = text;
+    node.dataset.tone = tone ?? '';
+    node.hidden = !text;
+  });
+});
+
+// A press on the dimmed page around a dialog closes it, the way Escape does.
+// The press has to land outside the box of the dialog: its own padding belongs
+// to the dialog.
+for (const dialog of document.querySelectorAll('dialog')) {
+  dialog.addEventListener('click', (event) => {
+    if (event.target !== dialog || !dialog.open) return;
+    const box = dialog.getBoundingClientRect();
+    const inside = event.clientX >= box.left && event.clientX <= box.right
+      && event.clientY >= box.top && event.clientY <= box.bottom;
+    if (!inside) dialog.close();
+  });
+}
+
+// The switch of the Connectors page hides the description of every permission
+// of every connector: the name, the menu of the modes and the switch stay.
+const TOOL_DESCRIPTIONS_KEY = 'showToolDescriptions';
+
+/** Shows or hides the descriptions, and keeps the switch in step with them. */
+function applyToolDescriptions(on) {
+  document.body.classList.toggle('hide-tool-descriptions', !on);
+  const box = $('connectorsShowDescriptions');
+  if (box) box.checked = on;
+}
+
+chrome.storage.local.get(TOOL_DESCRIPTIONS_KEY).then((stored) => {
+  applyToolDescriptions(stored[TOOL_DESCRIPTIONS_KEY] !== false);
+});
+$('connectorsShowDescriptions')?.addEventListener('change', (event) => {
+  const on = event.target.checked === true;
+  applyToolDescriptions(on);
+  chrome.storage.local.set({ [TOOL_DESCRIPTIONS_KEY]: on });
+});
 $('voiceSettingsBtn').addEventListener('click', () => toggleSettings(true, 'voice'));
 $('voicePendingBtn').addEventListener('click', () => showChat());
 $('voiceMicBtn').addEventListener('click', () => voiceController?.toggleListening());
@@ -3046,6 +3088,7 @@ function renderAccount() {
   $('accountIcon').style.display = account?.picture ? 'none' : ''; // SVG elements have no hidden property
   $('accountSignedOut').hidden = Boolean(account);
   $('accountSignedIn').hidden = !account;
+  renderWelcomeAccount();
   if (!account) {
     renderSettingsSummaries();
     return;
@@ -3070,6 +3113,24 @@ function setAccountStatus(text, tone = '') {
   $('accountStatus').dataset.tone = tone;
 }
 
+/**
+ * The first screen says who is signed in, and offers Google when nobody is.
+ * A message of a sign-in that just ran stays until the next one.
+ */
+function renderWelcomeAccount() {
+  const button = $('welcomeGoogle');
+  if (button) button.hidden = Boolean(account);
+  const node = $('welcomeAccount');
+  if (!node) return;
+  if (account) {
+    node.textContent = t('welcome.googleSignedIn', { email: account.email });
+    node.dataset.tone = '';
+    node.hidden = false;
+  } else if (!node.dataset.tone) {
+    node.hidden = true;
+  }
+}
+
 function toggleAccountMenu() {
   const opening = $('accountMenu').hidden;
   if (opening) accountInvoker = document.activeElement === $('accountBtn') ? $('overflowBtn') : document.activeElement;
@@ -3087,23 +3148,30 @@ function closeAccountMenu() {
   accountInvoker = null;
 }
 
-$('accountBtn').addEventListener('click', toggleAccountMenu);
-$('accountRowBtn').addEventListener('click', toggleAccountMenu);
-$('googleSignInBtn').addEventListener('click', async () => {
-  setAccountStatus(t('account.signingIn'));
+/**
+ * Signs in with Google and does what follows a sign-in: the settings that were
+ * backed up come back when the user asked for it. `say` is told how it goes,
+ * so the menu of the account and the first screen can each show it.
+ */
+async function googleSignIn(say = setAccountStatus) {
+  say(t('account.signingIn'));
   try {
     account = await signInWithGoogle();
     renderAccount();
-    setAccountStatus(t('drive.working'));
+    say(t('drive.working'));
     const { restored, available } = await request('drive-after-sign-in');
     if (restored) await showRestoredSettings(restored);
-    if (restored) setAccountStatus(t('drive.restored'), 'success');
-    else if (available) setAccountStatus(t('drive.available', { time: `⁨${new Date(available).toLocaleString(currentLanguage())}⁩` }));
-    else setAccountStatus('');
+    if (restored) say(t('drive.restored'), 'success');
+    else if (available) say(t('drive.available', { time: `⁨${new Date(available).toLocaleString(currentLanguage())}⁩` }));
+    else say('');
   } catch (err) {
-    setAccountStatus(`✗ ${err.message}`, 'error');
+    say(`✗ ${err.message}`, 'error');
   }
-});
+}
+
+$('accountBtn').addEventListener('click', toggleAccountMenu);
+$('accountRowBtn').addEventListener('click', toggleAccountMenu);
+$('googleSignInBtn').addEventListener('click', () => googleSignIn());
 $('driveBackupBtn').addEventListener('click', () => driveAction(() => request('drive-backup-now')));
 $('driveRestoreBtn').addEventListener('click', () => {
   if (!window.confirm(t('drive.confirmRestore'))) return;
@@ -3555,7 +3623,10 @@ function applyWelcome() {
   if (!view) return;
   const show = Boolean(settings) && $('settingsView').hidden && !activeModel();
   view.hidden = !show;
-  if (show) $('chatView').hidden = true;
+  if (show) {
+    $('chatView').hidden = true;
+    renderWelcomeAccount();
+  }
 }
 
 /**
