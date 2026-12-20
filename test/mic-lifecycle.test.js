@@ -10,7 +10,7 @@ import { isSidePanelSender } from '../src/permissions/panel-sender.js';
 // or relay logic is duplicated in the test.
 const source = fs.readFileSync(new URL('../src/sidepanel/mic.js', import.meta.url), 'utf8').replace(/^import .*;\r?\n/gm, '');
 
-async function microphone() {
+async function microphone({ continuous = true, delayRestart = false, delayStop = false } = {}) {
   const messages = [];
   const created = [];
   const opened = [];
@@ -25,14 +25,15 @@ async function microphone() {
   };
   class Recognition {
     constructor() { created.push(this); }
-    start() { this.onstart?.(); }
-    abort() { this.onend?.(); }
-    stop() { this.onend?.(); }
+    start() { if (!delayRestart || created.length === 1) this.onstart?.(); }
+    abort() { this.aborted = true; this.onend?.(); }
+    stop() { this.stopped = true; if (!delayStop) this.onend?.(); }
     final(text) {
       this.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: text }], { isFinal: true })] });
     }
   }
-  const location = { search: '?epoch=42&continuous=1', href: 'chrome-extension://test/src/sidepanel/mic.html?epoch=42&continuous=1' };
+  const search = continuous ? '?epoch=42&continuous=1' : '?epoch=42&tab=1';
+  const location = { search, href: 'chrome-extension://test/src/sidepanel/mic.html' + search };
   await vm.runInNewContext(`(async () => { ${source}\n })()`, {
     loadSettings: async () => ({ transcription: { mode: 'browser' } }),
     createConfiguredRecognition,
@@ -65,6 +66,61 @@ async function microphone() {
     closes: () => closes,
   };
 }
+
+test('a failed recognizer cannot be retried or stopped while it is tearing down', async () => {
+  const mic = await microphone();
+  mic.start();
+  const rec = mic.created[0];
+  rec.onerror({ error: 'transcription-failed', message: 'Native stream failed' });
+  assert.equal(mic.button.disabled, true);
+  rec.onend();
+  mic.click();
+  assert.equal(mic.created.length, 1);
+  assert.equal(mic.messages.filter((m) => m.kind === 'error').length, 1);
+});
+
+test('a silent permission tab retires the capture and a spoken one sends its final once', async () => {
+  for (const text of ['', 'spoken words']) {
+    const mic = await microphone({ continuous: false });
+    mic.start();
+    if (text) mic.created[0].final(text);
+    mic.click();
+    const terminal = mic.messages.filter((m) => ['end', 'ended'].includes(m.kind));
+    assert.equal(terminal.length, 1);
+    assert.equal(terminal[0].kind, text ? 'end' : 'ended');
+    if (text) assert.equal(terminal[0].text, text);
+    else assert.equal(terminal[0].empty, true);
+  }
+});
+
+test('Stop aborts a pending hands-free restart and ignores its late start and words', async () => {
+  const mic = await microphone({ delayRestart: true });
+  mic.start();
+  mic.created[0].onend();
+  const next = mic.created[1];
+  mic.click();
+  assert.equal(next.aborted, true);
+  assert.equal(next.stopped, undefined);
+  next.onstart();
+  next.final('late');
+  mic.relay('resume');
+  assert.equal(mic.created.length, 2);
+  assert.equal(mic.messages.at(-1).kind, 'ended');
+});
+
+test('playback aborts a pending Stop without sending its transcript or resuming', async () => {
+  const mic = await microphone({ delayStop: true });
+  mic.start();
+  const rec = mic.created[0];
+  mic.click();
+  assert.equal(rec.stopped, true);
+  mic.relay('pause');
+  assert.equal(rec.aborted, true);
+  rec.final('late');
+  mic.relay('resume');
+  assert.equal(mic.created.length, 1);
+  assert.equal(mic.messages.at(-1).kind, 'ended');
+});
 
 test('the popup stop button ends continuous recording without restarting it', async () => {
   const mic = await microphone();

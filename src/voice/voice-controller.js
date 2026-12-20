@@ -118,7 +118,7 @@ export function createVoiceController({
     if (busy) return 'thinking';
     if (speaking()) return 'speaking';
     if (!listening()) return 'idle';
-    return capture === 'panel' && awaitingStart ? 'starting' : 'listening';
+    return awaitingStart ? 'starting' : 'listening';
   };
   const setState = () => onState(state(), { listening: listening() });
   const suppressed = () => now() < suppressUntil || speaking();
@@ -254,6 +254,7 @@ export function createVoiceController({
       onMicBlocked();
       if (screenOpen) {
         capture = 'window';
+        awaitingStart = true;
         captureActive = true;
         Promise.resolve(openMicWindow({ continuous: prefs.handsFree })).catch(() => {
           // The window did not open: the panel is not listening any more.
@@ -402,6 +403,7 @@ export function createVoiceController({
       }
     } else {
       capture = 'window';
+      awaitingStart = true;
       Promise.resolve(openMicWindow({ continuous: prefs.handsFree })).catch(() => {
         // The window did not open: the panel is not listening, and it must not
         // claim that it is.
@@ -464,6 +466,7 @@ export function createVoiceController({
     const wasListening = Boolean(capture);
     captureActive = false;
     if (wasListening) {
+      awaitingStart = true;
       if (capture === 'panel') stopRecognizer();
       pauseCapture(); // the microphone window stops as well
     }
@@ -491,6 +494,8 @@ export function createVoiceController({
     get prefs() { return { ...prefs }; },
     get busy() { return busy; },
     get listening() { return listening(); },
+    get recording() { return listening() && !awaitingStart; },
+    get waitingForWindow() { return capture === 'window' && awaitingStart; },
     get open() { return screenOpen; },
     open,
     close,
@@ -499,6 +504,11 @@ export function createVoiceController({
     toggleListening,
     startListening,
     stopListening,
+    handleWindowReady(ready) {
+      if (!screenOpen || !captureActive || capture !== 'window') return;
+      awaitingStart = !ready;
+      setState();
+    },
     handlePartial(text) {
       if (!screenOpen || !captureActive || capture !== 'window') return;
       if (suppressed()) return;

@@ -45,7 +45,7 @@ class FakeRecognition {
   }
 }
 
-function setup({ handsFree = true, speakReplies = false, panel = true, prefs, failMic = false, failCommand = null } = {}) {
+function setup({ handsFree = true, speakReplies = false, panel = true, prefs, failMic = false, failCommand = null, delayStart = false } = {}) {
   const created = [];
   const commands = [];
   const states = [];
@@ -67,6 +67,7 @@ function setup({ handsFree = true, speakReplies = false, panel = true, prefs, fa
   const controller = createVoiceController({
     createRecognition: () => {
       const rec = new FakeRecognition();
+      if (delayStart) rec.start = () => {};
       created.push(rec);
       return rec;
     },
@@ -453,6 +454,12 @@ test('without the microphone in the panel, the real window is used', async () =>
   await app.controller.open();
   assert.deepEqual(app.windows, [{ continuous: true }]);
   assert.equal(app.created.length, 0, 'the panel does not listen itself');
+  assert.equal(app.controller.recording, false);
+  app.controller.handleWindowReady(true);
+  assert.equal(app.controller.recording, true);
+  app.controller.handleWindowReady(false);
+  assert.equal(app.controller.recording, false);
+  app.controller.handleWindowReady(true);
 
   // What the window heard reaches the controller as a command.
   app.controller.handlePartial('open you');
@@ -556,6 +563,22 @@ test('a stop word spoken mid-task stops the running task and starts nothing', as
     assert.deepEqual(app.logs[0].status, { text: 'Cancelled', state: 'err' });
     app.controller.close();
   }
+});
+
+test('a typed task keeps thinking while the mic becomes ready, without lighting REC early', async () => {
+  const app = setup({ delayStart: true });
+  await app.controller.open();
+  app.controller.submit('open youtube');
+  assert.equal(app.states.at(-1), 'thinking');
+  assert.equal(app.controller.recording, false);
+  app.created[0].onstart();
+  assert.equal(app.states.at(-1), 'thinking');
+  assert.equal(app.controller.recording, true);
+  app.controller.stopListening();
+  app.created[0].onstart();
+  assert.equal(app.controller.recording, false);
+  app.release();
+  app.controller.close();
 });
 
 test('the state callback reports live capture even while a task is thinking', async () => {

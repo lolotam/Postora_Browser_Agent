@@ -1157,11 +1157,13 @@ async function runVoiceWindowScenario(context, extensionId) {
     const micUrls = await panel.evaluate(async () => (await chrome.tabs.query({})).map((t) => t.url ?? '').filter((url) => url.includes('mic.html')));
     if (!micUrls.length) failures.push('the microphone window did not open');
     else if (!/epoch=\d+/.test(micUrls[0])) failures.push(`the microphone window has no epoch: ${micUrls[0]}`);
+    if (await panel.locator('#voiceMicBtn.on').count()) failures.push('REC lit before the microphone window started capture');
 
     // The command acts on the page the user was on, not on the window.
     await panel.fill('#voiceTypedInput', 'click go');
     await panel.press('#voiceTypedInput', 'Enter');
     await waitForApproval(panel, pageErrors);
+    if (await panel.locator('#voiceMicBtn.on').count()) failures.push('a pending task lit REC before capture started');
     await panel.click('#approvals .permission-allow');
     await target.waitForFunction(() => document.getElementById('out')?.textContent === 'clicked 1', { timeout: 10000 }).catch(() => {});
     if ((await target.textContent('#out')) !== 'clicked 1') failures.push('the command did not act on the page the user was on');
