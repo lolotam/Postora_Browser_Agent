@@ -40,7 +40,7 @@ function makeClock(start = 0) {
   };
 }
 
-function makeEnvironment({ openStreamImpl, clock = makeClock(), endSilenceMs = 1200 } = {}) {
+function makeEnvironment({ openStreamImpl, micError, clock = makeClock(), endSilenceMs = 1200 } = {}) {
   const events = { result: [], error: [], end: 0, start: 0, processing: 0 };
   const tracks = [];
   const contexts = [];
@@ -70,6 +70,7 @@ function makeEnvironment({ openStreamImpl, clock = makeClock(), endSilenceMs = 1
 
   const mediaDevices = {
     getUserMedia: async () => {
+      if (micError) throw micError;
       const track = { stopCount: 0, stop() { this.stopCount += 1; } };
       tracks.push(track);
       return { getTracks: () => [track] };
@@ -209,6 +210,22 @@ test('Nemotron delivers Arabic and English partials before finalize, then two fi
   assert.equal(env.streamCalls.open, 1, 'model not reloaded for second phrase');
 });
 
+test('the UI receives speech transitions and changed words, not every PCM acknowledgement', async () => {
+  const env = makeEnvironment();
+  env.api.start();
+  await flush();
+  await env.emitSilence();
+  assert.equal(env.events.processing, 0);
+  for (let seq = 0; seq < 3; seq++) {
+    await env.emitSpeech();
+    env.partialHandler()({ phraseId: 0, seq, committed: 'hello' });
+  }
+  assert.equal(env.events.processing, 1);
+  assert.equal(env.events.result.length, 1);
+  assert.equal(env.streamCalls.feeds.length, 4);
+  env.api.abort();
+});
+
 test('silence finalizes once and empty silence does not command', async () => {
   const env = makeEnvironment({ endSilenceMs: 600 });
   env.api.continuous = true;
@@ -263,6 +280,31 @@ test('the audio of the next phrase waits until the reset is answered', async () 
   await flush(10);
   assert.ok(env.streamCalls.feeds.length > feedsBefore, 'the waiting audio is fed after the reset');
   assert.equal(env.streamCalls.open, 1, 'the model is not loaded again');
+});
+
+test('native startup failures preserve the cause and never blame or open the mic', async () => {
+  const message = 'transcribe_stream_begin: unsupported language (status 10)';
+  for (const openStreamImpl of [
+    async () => { throw new Error(message); },
+    async () => ({ ready: Promise.reject(new Error(message)), cancel: async () => {} }),
+  ]) {
+    const env = makeEnvironment({ openStreamImpl });
+    env.api.start();
+    await flush();
+    assert.deepEqual(env.events.error, [{ error: 'transcription-failed', message }]);
+    assert.equal(env.tracks.length, 0);
+    assert.equal(env.events.start, 0);
+    assert.equal(env.events.end, 1);
+  }
+});
+
+test('denied Nemotron microphone access takes the existing permission path and releases the host', async () => {
+  const env = makeEnvironment({ micError: new DOMException('Denied', 'NotAllowedError') });
+  env.api.start();
+  await flush();
+  assert.equal(env.events.error[0]?.error, 'not-allowed');
+  assert.equal(env.streamCalls.cancels, 1);
+  assert.equal(env.events.end, 1);
 });
 
 test('overflow fails and 30-second phrase limit finalizes', async () => {

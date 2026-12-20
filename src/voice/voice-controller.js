@@ -96,6 +96,7 @@ export function createVoiceController({
     .catch(() => prefs);
 
   let recognition = null;
+  let awaitingStart = false;
   let capture = null; // 'panel' | 'window' | null
   // False while the voice output holds the microphone: nothing that is heard
   // then belongs to the user.
@@ -113,7 +114,12 @@ export function createVoiceController({
   let screenOpen = false;
   let speechTimer = null;
 
-  const state = () => (busy ? 'thinking' : speaking() ? 'speaking' : listening() ? 'listening' : 'idle');
+  const state = () => {
+    if (busy) return 'thinking';
+    if (speaking()) return 'speaking';
+    if (!listening()) return 'idle';
+    return awaitingStart ? 'starting' : 'listening';
+  };
   const setState = () => onState(state(), { listening: listening() });
   const suppressed = () => now() < suppressUntil || speaking();
   const listening = () => Boolean(capture) && captureActive;
@@ -127,6 +133,11 @@ export function createVoiceController({
     rec.interimResults = true;
     rec.continuous = prefs.handsFree;
     rec.maxAlternatives = 1;
+    rec.onstart = () => {
+      if (myGeneration !== generation || recognition !== rec) return;
+      awaitingStart = false;
+      setState();
+    };
     rec.onprocessing = () => { if (myGeneration === generation) onState('transcribing', { listening: listening() }); };
     rec.onresult = (event) => {
       if (myGeneration !== generation) return; // a retired recognizer
@@ -152,6 +163,8 @@ export function createVoiceController({
       return false;
     }
     recognition = rec;
+    awaitingStart = true;
+    setState();
     try {
       rec.start();
     } catch {
@@ -241,6 +254,7 @@ export function createVoiceController({
       onMicBlocked();
       if (screenOpen) {
         capture = 'window';
+        awaitingStart = true;
         captureActive = true;
         Promise.resolve(openMicWindow({ continuous: prefs.handsFree })).catch(() => {
           // The window did not open: the panel is not listening any more.
@@ -389,6 +403,7 @@ export function createVoiceController({
       }
     } else {
       capture = 'window';
+      awaitingStart = true;
       Promise.resolve(openMicWindow({ continuous: prefs.handsFree })).catch(() => {
         // The window did not open: the panel is not listening, and it must not
         // claim that it is.
@@ -451,6 +466,7 @@ export function createVoiceController({
     const wasListening = Boolean(capture);
     captureActive = false;
     if (wasListening) {
+      awaitingStart = true;
       if (capture === 'panel') stopRecognizer();
       pauseCapture(); // the microphone window stops as well
     }
@@ -478,6 +494,8 @@ export function createVoiceController({
     get prefs() { return { ...prefs }; },
     get busy() { return busy; },
     get listening() { return listening(); },
+    get recording() { return listening() && !awaitingStart; },
+    get waitingForWindow() { return capture === 'window' && awaitingStart; },
     get open() { return screenOpen; },
     open,
     close,
@@ -486,6 +504,11 @@ export function createVoiceController({
     toggleListening,
     startListening,
     stopListening,
+    handleWindowReady(ready) {
+      if (!screenOpen || !captureActive || capture !== 'window') return;
+      awaitingStart = !ready;
+      setState();
+    },
     handlePartial(text) {
       if (!screenOpen || !captureActive || capture !== 'window') return;
       if (suppressed()) return;

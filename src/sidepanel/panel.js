@@ -2073,6 +2073,10 @@ function onMicMessage(message, sender) {
   // send runtime messages too, and must not inject what was "heard".
   if (!isMicWindowSender(sender)) return;
   if (message?.source !== MIC_WINDOW || Number(message.epoch) !== micEpoch) return;
+  if (message.kind === 'starting' || message.kind === 'started') {
+    voiceController?.handleWindowReady(message.kind === 'started');
+    return;
+  }
   if (message.kind === 'partial') {
     voiceController?.handlePartial(message.text || '');
     return;
@@ -2097,6 +2101,7 @@ function onMicMessage(message, sender) {
   if (message.kind === 'ended') {
     // The window stopped listening: the capture is over.
     voiceController?.handleCaptureEnded();
+    if (message.empty) $('voiceLive').textContent = t('composer.micEmpty');
     return;
   }
   if (message.kind === 'error') {
@@ -2167,12 +2172,22 @@ function voiceLogEntry(command) {
 }
 
 function setVoiceState(state, { listening = Boolean(voiceController?.listening) } = {}) {
+  const previous = voiceState;
   voiceState = state;
   const stateEl = $('voiceState');
   if (!stateEl) return;
   stateEl.textContent = t(`voice.state${state.charAt(0).toUpperCase()}${state.slice(1)}`);
   stateEl.className = `pill voice-pill${state === 'idle' ? '' : ` ${state}`}`;
-  $('voiceMicBtn')?.classList.toggle('on', Boolean(listening));
+  $('voiceMicBtn')?.classList.toggle('on', Boolean(voiceController?.recording));
+  const live = $('voiceLive');
+  if (state === 'starting' && !voiceController?.waitingForWindow) {
+    live.classList.remove('final');
+    live.textContent = t('voice.stateStarting');
+  } else if (previous === 'starting' && state === 'listening') {
+    live.textContent = t('voice.listeningNow');
+  } else if (!listening && [t('voice.stateStarting'), t('voice.listeningNow')].includes(live.textContent)) {
+    live.textContent = t('voice.tapToSpeak');
+  }
 }
 
 /** What the microphone could not do, said in the panel's language. */
@@ -2297,7 +2312,6 @@ async function openVoice() {
   if (token !== voiceViewToken || $('voiceView').hidden) return;
   await voiceController.open();
   updateVoiceLabels();
-  if (voiceController.listening) $('voiceLive').textContent = t('voice.listeningNow');
 }
 
 /** The voice screen is left: the microphone stops and the voice output stops. */

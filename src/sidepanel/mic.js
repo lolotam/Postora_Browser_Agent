@@ -26,6 +26,7 @@ const live = document.getElementById('live');
 let recognition = null;
 let text = '';
 let started = false;
+let stopRequested = false;
 let finished = false;
 let postedUpTo = 0;
 let lastFinal = '';
@@ -53,8 +54,11 @@ function finish(said, send) {
   finished = true;
   // In continuous mode every finished phrase was sent on its own; the window
   // says that it is done and closes.
-  if (continuous) post('ended');
-  else if (send) post('end', { text: said.trim() });
+  const transcript = said.trim();
+  if (continuous || !send) post('ended');
+  else if (transcript) post('end', { text: transcript });
+  else post('ended', { empty: true });
+  button.disabled = true;
   setTimeout(closeSelf, 500);
 }
 
@@ -94,6 +98,7 @@ async function onRecognizeError(code) {
 }
 
 function start() {
+  if (finished || stopRequested || paused) return;
   let rec;
   try {
     rec = createConfiguredRecognition(settings, {
@@ -117,6 +122,12 @@ function start() {
     return;
   }
   recognition = rec;
+  started = false;
+  let failed = false;
+  button.disabled = false;
+  button.textContent = t('composer.stopListen');
+  live.textContent = t('voice.stateStarting');
+  post('starting');
   // A new recognizer starts with a new list of results.
   text = '';
   postedUpTo = 0;
@@ -125,19 +136,21 @@ function start() {
   rec.interimResults = true;
   rec.continuous = continuous;
   rec.onprocessing = () => {
-    if (finished || paused || recognition !== rec) return;
+    if (finished || paused || failed || recognition !== rec) return;
     live.textContent = t('voice.stateTranscribing');
     post('processing');
   };
   rec.onstart = () => {
-    if (finished || paused || recognition !== rec) return;
+    if (finished || paused || failed || recognition !== rec) return;
     started = true;
+    // The capture is live: the button stops it, so it is never left disabled.
+    button.disabled = false;
     button.textContent = t('composer.stopListen');
     live.textContent = t('composer.listening');
-    post('partial', { text: '' });
+    post('started');
   };
   rec.onresult = (event) => {
-    if (finished || paused || recognition !== rec) return;
+    if (finished || paused || failed || recognition !== rec) return;
     text = heardText(event.results);
     let interim = '';
     for (let i = event.resultIndex; i < event.results.length; i += 1) {
@@ -161,8 +174,11 @@ function start() {
     post('partial', { text: shown });
   };
   rec.onerror = (event) => {
-    if (finished || paused || recognition !== rec) return;
+    if (finished || paused || failed || recognition !== rec) return;
     if (event.error === 'transcription-failed') {
+      // The panel retires this window on failure. Retry belongs to the panel.
+      failed = true;
+      button.disabled = true;
       live.textContent = `${t('voice.transcriptionError')} ${event.message || ''}`;
       post('error', { code: event.error, detail: event.message });
       started = false;
@@ -178,7 +194,12 @@ function start() {
     if (recognition !== rec) return;
     recognition = null;
     if (finished || moving) return;
+    if (failed) { finish('', false); return; }
     if (paused) return; // the panel is speaking; it will say resume
+    if (stopRequested) {
+      finish(text, started);
+      return;
+    }
     if (continuous) {
       // Chrome ends the recognizer after a pause: start it again, but not for
       // ever, so a broken microphone cannot loop.
@@ -214,9 +235,27 @@ function start() {
   }
 }
 
+function abortAndFinish() {
+  const rec = recognition;
+  recognition = null;
+  try { rec?.abort(); } catch { /* already stopped */ }
+  finish('', false);
+}
+
+function requestStop() {
+  if (stopRequested || finished) return;
+  stopRequested = true;
+  button.disabled = true;
+  if (paused || !recognition || !started) {
+    abortAndFinish();
+    return;
+  }
+  try { recognition.stop(); } catch { abortAndFinish(); }
+}
+
 button.addEventListener('click', () => {
-  if (recognition) {
-    try { recognition.stop(); } catch { finish(text, true); }
+  if (recognition || paused) {
+    requestStop();
     return;
   }
   button.disabled = true;
@@ -237,13 +276,19 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     return;
   }
   if (message.kind === 'stop') {
-    try { recognition?.stop(); } catch { finish(text, true); }
+    requestStop();
     return;
   }
   if (message.kind === 'pause') {
     // The voice output is playing: the microphone stops, so it is not heard.
     paused = true;
-    try { recognition?.abort(); } catch { /* already stopped */ }
+    if (stopRequested) {
+      abortAndFinish();
+      return;
+    }
+    const rec = recognition;
+    recognition = null;
+    try { rec?.abort(); } catch { /* already stopped */ }
     return;
   }
   if (message.kind === 'resume') {

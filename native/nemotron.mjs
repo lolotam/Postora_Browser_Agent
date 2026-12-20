@@ -22,7 +22,9 @@ export const WHISPER_MODEL_ID = 'local-whisper';
  * language is detected by the model itself.
  */
 export const NEMOTRON_STREAM_FAMILY = Object.freeze({ kind: 'parakeet' });
-export const NEMOTRON_LANGUAGE = 'auto';
+// transcribe-cpp treats "auto" as a literal language tag and rejects it
+// with status 10. Omitting the hint lets the model detect the language.
+export const NEMOTRON_STREAM_OPTIONS = Object.freeze({ family: NEMOTRON_STREAM_FAMILY });
 
 /**
  * Refuses a model the pinned runtime cannot stream.
