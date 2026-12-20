@@ -933,4 +933,15 @@ details[open] { display: flex; flex-direction: column; gap: 6px; }
 .welcome-points li { display: flex; align-items: flex-start; gap: 10px; font-size: 13.5px; line-height: 1.45; color: var(--text); }
 .welcome-points svg { flex: none; width: 18px; height: 18px; margin-top: 1px; fill: none; stroke: var(--success); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
 .welcome-signin { width: 100%; padding: 11px 14px; font-size: 14.5px; border-radius: var(--radius-control); }
+.welcome-google { width: 100%; padding: 10px 14px; font-size: 14px; border-radius: var(--radius-control); }
+.welcome-google[hidden] { display: none; }
+.welcome-account { font-size: 12px; }
+.welcome-account[data-tone="error"] { color: var(--danger); }
+.welcome-account[data-tone="success"] { color: var(--success); }
 .welcome-note { font-size: 12px; }
+
+/* The switch of the Connectors page hides the description of every permission:
+   the name, the menu of the modes and the switch stay. */
+.hide-tool-descriptions .connector-tool-desc,
+.hide-tool-descriptions .connector-tool-hint,
+.hide-tool-descriptions .connector-perm-explain { display: none; }

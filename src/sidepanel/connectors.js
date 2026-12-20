@@ -205,6 +205,8 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     lastError: $('connectorLastError'),
     detailError: $('connectorError'),
     permGroups: $('connectorPermGroups'),
+    allGroupBar: $('connectorAllGroupBar'),
+    bulkAll: $('connectorBulkAll'),
     readGroupBar: $('connectorReadGroupBar'),
     readGroupToggle: $('connectorReadGroupToggle'),
     readGroupCount: $('connectorReadGroupCount'),
@@ -1367,6 +1369,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     }
     fillOverview(connector, preset, readTools, writeTools);
     if (el.permGroups) el.permGroups.hidden = tools.length === 0;
+    renderBulkGroup(el.allGroupBar, null, null, el.bulkAll, tools.length, false, groupPermissionState(tools));
     renderBulkGroup(el.readGroupBar, el.readGroupToggle, el.readGroupCount, el.bulkRead, readTools.length, readGroupCollapsed, groupPermissionState(readTools));
     renderBulkGroup(el.writeGroupBar, el.writeGroupToggle, el.writeGroupCount, el.bulkWrite, writeTools.length, writeGroupCollapsed, groupPermissionState(writeTools));
     const orderedRows = [
@@ -1508,7 +1511,7 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     foot.append(mark);
     if (tool.hint === true) {
       const hint = doc.createElement('small');
-      hint.className = 'muted';
+      hint.className = 'muted connector-tool-hint';
       hint.textContent = t('connector.hintReadsOnly');
       foot.append(hint);
     }
@@ -1647,6 +1650,38 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
     if (reviewing) return;
     // A list that was not approved is approved only in the review, where the
     // user sees the whole list: one switch never approves the others.
+    const connector = state.connectors.find((one) => one.id === id);
+    if (!connector?.approved) {
+      if (canOpenReview(id, tools)) openReview(state.review);
+      return;
+    }
+    saveChoices(id);
+  }
+
+  /** Applies one permission mode to every tool of the connector. */
+  function bulkSetAllPermission(mode) {
+    if (!mode || mode === 'mixed') return;
+    // An approval that is on its way sends the choices it read.
+    if (reviewing && approvingReview) return;
+    const id = state.current || state.review?.id || '';
+    const tools = state.review?.tools ?? [];
+    const updated = {};
+    let touched = 0;
+    for (const tool of tools) {
+      const current = choiceOf(tool);
+      // The cardless "always allow" is never given to a tool the user did not
+      // mark as reading: the hint of a server may not let a tool run without
+      // a card. A tool that already carries the mark of the user keeps it.
+      if (mode === 'always-allow' && current.access !== 'read') continue;
+      updated[keyOf(tool)] = nextChoice(current, 'permission', mode);
+      touched += 1;
+    }
+    if (!touched) return;
+    rememberDirtyChoices(id, tools, updated);
+    state.choices = { ...state.choices, ...updated };
+    // In the review the choice waits for the button that approves the list,
+    // exactly as a choice made on one row does.
+    if (reviewing) return;
     const connector = state.connectors.find((one) => one.id === id);
     if (!connector?.approved) {
       if (canOpenReview(id, tools)) openReview(state.review);
@@ -3351,6 +3386,9 @@ export function createConnectorsUi({ document: doc = globalThis.document, reques
   el.writeGroupToggle?.addEventListener('click', () => {
     writeGroupCollapsed = !writeGroupCollapsed;
     renderDetail();
+  });
+  el.bulkAll?.addEventListener('change', () => {
+    bulkSetAllPermission(el.bulkAll.value);
   });
   el.bulkRead?.addEventListener('change', () => {
     bulkSetGroupPermission('read', el.bulkRead.value);

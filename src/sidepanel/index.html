@@ -158,6 +158,8 @@
         <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span data-i18n="welcome.p5"></span></li>
       </ul>
       <button type="button" class="primary welcome-signin" id="welcomeSignIn" data-i18n="welcome.signIn"></button>
+      <button type="button" class="welcome-google" id="welcomeGoogle" data-i18n="welcome.google"></button>
+      <small class="muted welcome-account" id="welcomeAccount" role="status" hidden></small>
       <small class="muted welcome-note" data-i18n="welcome.note"></small>
     </div>
   </section>
@@ -808,6 +810,12 @@
         <button type="button" class="primary" id="connectorsAdd" data-i18n="connector.add"></button>
         <button type="button" id="connectorsImport" data-i18n="connector.importAction"></button>
       </div>
+      <div class="card">
+        <label class="switch-row">
+          <span class="grow"><strong data-i18n="connector.showDescriptions"></strong><small class="muted" data-i18n="connector.showDescriptionsDesc"></small></span>
+          <input type="checkbox" id="connectorsShowDescriptions" role="switch" />
+        </label>
+      </div>
       <div id="connectorsConnectedPanel" role="tabpanel" aria-labelledby="connectorsTabConnected">
         <div id="connectorsList" class="connector-list connector-grid-3"></div>
         <p class="muted" id="connectorsEmpty" hidden data-i18n="connector.empty"></p>
@@ -937,6 +945,10 @@
             <button type="button" id="connectorReview" data-i18n="connector.review"></button>
           </div>
           <div class="connector-perm-groups" id="connectorPermGroups" hidden>
+            <div class="connector-group-bar" id="connectorAllGroupBar" hidden>
+              <span class="grow" data-i18n="connector.bulkAll"></span>
+              <select class="connector-perm-select" id="connectorBulkAll" aria-label="All tools permission"></select>
+            </div>
             <div class="connector-group-bar" id="connectorReadGroupBar" hidden>
               <button type="button" class="ghost connector-group-toggle" id="connectorReadGroupToggle" aria-expanded="true">
                 <span data-i18n="connector.groupReadOnly"></span> (<span id="connectorReadGroupCount">0</span>) ▾
