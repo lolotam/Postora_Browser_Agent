@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { speechHome, speechOperation, commitInstallation } from '../native/speech.mjs';
 import {
   NEMOTRON_ASSET,
-  NEMOTRON_LANGUAGE,
+  NEMOTRON_STREAM_OPTIONS,
   NEMOTRON_MODEL_ID,
   NEMOTRON_STREAM_FAMILY,
   assertCanStream,
@@ -180,9 +180,9 @@ test('speechHome is exported for Nemotron paths', () => {
   assert.ok(speechHome().toLowerCase().includes('speech'));
 });
 
-test('the model is streamed through the parakeet slot the pinned runtime serves it with', () => {
+test('Nemotron uses the parakeet slot without an unsupported literal "auto" language hint', () => {
   assert.deepEqual(NEMOTRON_STREAM_FAMILY, { kind: 'parakeet' });
-  assert.equal(NEMOTRON_LANGUAGE, 'auto');
+  assert.deepEqual(NEMOTRON_STREAM_OPTIONS, { family: NEMOTRON_STREAM_FAMILY });
 });
 
 test('a model the pinned runtime cannot stream is refused with an explanation', () => {

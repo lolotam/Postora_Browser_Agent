@@ -145,7 +145,7 @@ export function createNemotronRecognition({
       } catch (e) {
         inFlight = null;
         inFlightSamples = 0;
-        fail('audio-capture', e?.message || 'Nemotron feed failed.');
+        fail('transcription-failed', e?.message || 'Nemotron feed failed.');
         return;
       }
       inFlight = null;
@@ -172,7 +172,7 @@ export function createNemotronRecognition({
     } catch (e) {
       draining = false;
       finishing = false;
-      fail('audio-capture', e?.message || 'Nemotron finalize failed.');
+      fail('transcription-failed', e?.message || 'Nemotron finalize failed.');
       return;
     }
     if (captureRetired) return;
@@ -202,10 +202,12 @@ export function createNemotronRecognition({
   function onStreamPartial(msg) {
     if (!active() || captureRetired) return;
     if (msg?.phraseId !== currentPhraseId) return;
+    const previous = combinedText();
     currentText = { committed: String(msg.committed ?? ''), tentative: String(msg.tentative ?? '') };
     const text = combinedText();
-    if (!text && !heardSpeech) return;
-    try { api.onprocessing?.(); } catch {}
+    // The host acknowledges every audio block, even with no new words.
+    // Avoid re-rendering or relaying the same transcript hundreds of times.
+    if (text === previous) return;
     emitResult(text, false);
   }
 
@@ -235,13 +237,13 @@ export function createNemotronRecognition({
       void processQueue();
     } catch (e) {
       finishing = false;
-      fail('audio-capture', e?.message || 'Nemotron reset failed.');
+      fail('transcription-failed', e?.message || 'Nemotron reset failed.');
     }
   }
 
   function onStreamError(error) {
     if (captureRetired) return;
-    fail('audio-capture', error?.message || String(error || 'Nemotron speech stream failed.'));
+    fail('transcription-failed', error?.message || String(error || 'Nemotron speech stream failed.'));
   }
 
   function enqueueSamples(samples) {
@@ -251,12 +253,12 @@ export function createNemotronRecognition({
     if (phraseSamples + len > MAX_PHRASE_SAMPLES) {
       // phrase limit reached - finalize spoken phrase
       if (heardSpeech) void finishPhrase();
-      else fail('audio-capture', 'Nemotron phrase exceeded maximum duration.');
+      else fail('transcription-failed', 'Nemotron phrase exceeded maximum duration.');
       return;
     }
     const buffered = inFlightSamples + queuedSamples;
     if (buffered + len > MAX_QUEUED_SAMPLES) {
-      fail('audio-capture', 'Nemotron audio buffer overflow.');
+      fail('transcription-failed', 'Nemotron audio buffer overflow.');
       void stream?.cancel?.().catch(() => {});
       return;
     }
@@ -272,6 +274,9 @@ export function createNemotronRecognition({
     const samples = data.samples instanceof Float32Array ? data.samples : (data.samples ? Float32Array.from(data.samples) : new Float32Array(0));
     const rms = Number.isFinite(data.rms) ? data.rms : 0;
     if (rms >= speechThreshold) {
+      if (!heardSpeech) {
+        try { api.onprocessing?.(); } catch {}
+      }
       heardSpeech = true;
       clearSilenceTimer();
       if (!phraseLimitTimer) schedulePhraseLimit();
@@ -280,7 +285,6 @@ export function createNemotronRecognition({
       // another silent chunk does not start it again.
       scheduleSilenceFinalize();
     }
-    try { api.onprocessing?.(); } catch {}
     enqueueSamples(samples);
   }
 
@@ -291,13 +295,21 @@ export function createNemotronRecognition({
     activeEpoch = epoch;
     const myEpoch = epoch;
     startPromise = (async () => {
+      let streamReady = false;
       try {
         const captureId = createCaptureId();
         const s = await openSpeechStream({ captureId, onPartial: onStreamPartial, onFinal: (m) => { void onStreamFinal(m); }, onError: onStreamError });
-        if (myEpoch !== epoch) { try { await s.cancel(); } catch {} return; }
+        if (myEpoch !== epoch) {
+          // An immediate host error or an early stop can retire this capture
+          // before the stream is assigned. Its handshake still needs a handler.
+          void s.ready.catch(() => {});
+          try { await s.cancel(); } catch {}
+          return;
+        }
         stream = s;
         await s.ready;
         if (myEpoch !== epoch) { await teardown(true); return; }
+        streamReady = true;
         currentPhraseId = s.phraseId ?? 0;
 
         if (!Context || !mediaDevices?.getUserMedia) throw new Error('Audio capture is unavailable.');
@@ -327,7 +339,8 @@ export function createNemotronRecognition({
         try { api.onstart?.(); } catch {}
       } catch (e) {
         if (myEpoch !== epoch) return;
-        fail('audio-capture', e?.message || 'Nemotron speech capture failed.');
+        if (!streamReady) onStreamError(e);
+        else fail(e?.name === 'NotAllowedError' ? 'not-allowed' : 'audio-capture', e?.message || 'Nemotron speech capture failed.');
       } finally {
         startPromise = null;
       }

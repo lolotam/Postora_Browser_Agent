@@ -35,7 +35,7 @@ test('microphone window messages are not worker requests', () => {
 
 test('a blocked microphone and a dead service are named, silence stays quiet', () => {
   assert.equal(voiceErrorKey('not-allowed'), 'composer.micBlocked');
-  assert.equal(voiceErrorKey('audio-capture'), 'composer.micBlocked');
+  assert.equal(voiceErrorKey('audio-capture'), 'composer.micMissing');
   assert.equal(voiceErrorKey('network'), 'composer.micNetwork');
   assert.equal(voiceErrorKey('no-speech'), null);
   assert.equal(voiceErrorKey('aborted'), null);

@@ -61,9 +61,9 @@ export function createFrameParser(onMessage, { maxMessage = MAX_MESSAGE, maxBuff
 }
 
 async function defaultLoadNemotronModel(options = {}) {
-  const { loadNemotronModel, NEMOTRON_LANGUAGE, NEMOTRON_STREAM_FAMILY } = await import('./nemotron.mjs');
+  const { loadNemotronModel, NEMOTRON_STREAM_OPTIONS } = await import('./nemotron.mjs');
   const model = await loadNemotronModel(options);
-  return { model, streamOptions: { family: NEMOTRON_STREAM_FAMILY, language: NEMOTRON_LANGUAGE } };
+  return { model, streamOptions: NEMOTRON_STREAM_OPTIONS };
 }
 
 async function startStreamMode(firstMessage, { stdin = process.stdin, stdout = process.stdout, loadModel = defaultLoadNemotronModel, rest = Buffer.alloc(0) } = {}) {

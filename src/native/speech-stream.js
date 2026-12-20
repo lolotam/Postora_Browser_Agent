@@ -42,9 +42,7 @@ export async function openSpeechStream({ runtime = 'com.postora.private_terminal
   }, 10000);
 
   port.onDisconnect.addListener(() => {
-    clearTimeout(handshakeTimer);
     const err = globalThis.chrome?.runtime?.lastError || new Error('Native speech stream disconnected.');
-    if (!opened) openReject?.(err instanceof Error ? err : new Error(err.message || String(err)));
     fail(err instanceof Error ? err : new Error(err.message || String(err)));
   });
 

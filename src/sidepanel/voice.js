@@ -47,7 +47,8 @@ export function heardText(results) {
 /** The message key for a recognizer error, or null when the panel should stay quiet. */
 export function voiceErrorKey(code) {
   if (code === 'no-speech' || code === 'aborted') return null;
-  if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') return 'composer.micBlocked';
+  if (code === 'not-allowed' || code === 'service-not-allowed') return 'composer.micBlocked';
+  if (code === 'audio-capture') return 'composer.micMissing';
   if (code === 'network') return 'composer.micNetwork';
   return 'composer.micFailed';
 }

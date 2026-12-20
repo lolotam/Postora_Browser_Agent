@@ -59,12 +59,31 @@ async function microphone() {
     },
   });
   return {
-    messages, created, opened, scheduled,
-    start: () => click(),
+    messages, created, opened, scheduled, button: elements.allow,
+    start: () => click(), click: () => click(),
     relay: (kind, epoch = 42, sender = { id: 'ext', url: 'chrome-extension://ext/src/sidepanel/index.html' }) => relay({ source: MIC_PANEL, kind, epoch }, sender),
     closes: () => closes,
   };
 }
+
+test('the popup stop button ends continuous recording without restarting it', async () => {
+  const mic = await microphone();
+  mic.start();
+  assert.equal(mic.button.disabled, false);
+  mic.click();
+  assert.equal(mic.created.length, 1);
+  assert.equal(mic.messages.filter((m) => m.kind === 'ended').length, 1);
+});
+
+test('stopping while speech playback holds the mic prevents an automatic resume', async () => {
+  const mic = await microphone();
+  mic.start();
+  mic.relay('pause');
+  mic.click();
+  mic.relay('resume');
+  assert.equal(mic.created.length, 1);
+  assert.equal(mic.messages.filter((m) => m.kind === 'ended').length, 1);
+});
 
 test('microphone pause and replacement retire late results from the old capture', async () => {
   const mic = await microphone();

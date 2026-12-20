@@ -26,6 +26,7 @@ const live = document.getElementById('live');
 let recognition = null;
 let text = '';
 let started = false;
+let stopRequested = false;
 let finished = false;
 let postedUpTo = 0;
 let lastFinal = '';
@@ -132,6 +133,8 @@ function start() {
   rec.onstart = () => {
     if (finished || paused || recognition !== rec) return;
     started = true;
+    // The capture is live: the button stops it, so it is never left disabled.
+    button.disabled = false;
     button.textContent = t('composer.stopListen');
     live.textContent = t('composer.listening');
     post('partial', { text: '' });
@@ -166,6 +169,9 @@ function start() {
       live.textContent = `${t('voice.transcriptionError')} ${event.message || ''}`;
       post('error', { code: event.error, detail: event.message });
       started = false;
+      button.hidden = false;
+      button.disabled = false;
+      button.textContent = t('mic.allow');
       return;
     }
     // A real failure also ends the session. Leave it unstarted so onend does not
@@ -179,6 +185,10 @@ function start() {
     recognition = null;
     if (finished || moving) return;
     if (paused) return; // the panel is speaking; it will say resume
+    if (stopRequested) {
+      finish(text, started);
+      return;
+    }
     if (continuous) {
       // Chrome ends the recognizer after a pause: start it again, but not for
       // ever, so a broken microphone cannot loop.
@@ -214,9 +224,20 @@ function start() {
   }
 }
 
+function requestStop() {
+  if (stopRequested || finished) return;
+  stopRequested = true;
+  button.disabled = true;
+  if (paused || !recognition) {
+    finish('', true);
+    return;
+  }
+  try { recognition.stop(); } catch { finish(text, true); }
+}
+
 button.addEventListener('click', () => {
-  if (recognition) {
-    try { recognition.stop(); } catch { finish(text, true); }
+  if (recognition || paused) {
+    requestStop();
     return;
   }
   button.disabled = true;
@@ -237,10 +258,11 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     return;
   }
   if (message.kind === 'stop') {
-    try { recognition?.stop(); } catch { finish(text, true); }
+    requestStop();
     return;
   }
   if (message.kind === 'pause') {
+    if (stopRequested) return;
     // The voice output is playing: the microphone stops, so it is not heard.
     paused = true;
     try { recognition?.abort(); } catch { /* already stopped */ }

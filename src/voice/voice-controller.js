@@ -96,6 +96,7 @@ export function createVoiceController({
     .catch(() => prefs);
 
   let recognition = null;
+  let awaitingStart = false;
   let capture = null; // 'panel' | 'window' | null
   // False while the voice output holds the microphone: nothing that is heard
   // then belongs to the user.
@@ -113,7 +114,12 @@ export function createVoiceController({
   let screenOpen = false;
   let speechTimer = null;
 
-  const state = () => (busy ? 'thinking' : speaking() ? 'speaking' : listening() ? 'listening' : 'idle');
+  const state = () => {
+    if (busy) return 'thinking';
+    if (speaking()) return 'speaking';
+    if (!listening()) return 'idle';
+    return capture === 'panel' && awaitingStart ? 'starting' : 'listening';
+  };
   const setState = () => onState(state(), { listening: listening() });
   const suppressed = () => now() < suppressUntil || speaking();
   const listening = () => Boolean(capture) && captureActive;
@@ -127,6 +133,11 @@ export function createVoiceController({
     rec.interimResults = true;
     rec.continuous = prefs.handsFree;
     rec.maxAlternatives = 1;
+    rec.onstart = () => {
+      if (myGeneration !== generation || recognition !== rec) return;
+      awaitingStart = false;
+      setState();
+    };
     rec.onprocessing = () => { if (myGeneration === generation) onState('transcribing', { listening: listening() }); };
     rec.onresult = (event) => {
       if (myGeneration !== generation) return; // a retired recognizer
@@ -152,6 +163,8 @@ export function createVoiceController({
       return false;
     }
     recognition = rec;
+    awaitingStart = true;
+    setState();
     try {
       rec.start();
     } catch {

@@ -36,7 +36,11 @@ function installSpeechFixture() {
   window.AudioContext = FakeAudioContext;
   Object.defineProperty(navigator, 'mediaDevices', {
     configurable: true,
-    value: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) },
+    value: { getUserMedia: async () => {
+      const track = { readyState: 'live', stop() { this.readyState = 'ended'; } };
+      window.__micTrack = track;
+      return { getTracks: () => [track] };
+    } },
   });
   // The native speech stream: the test decides what the model says.
   chrome.runtime.connectNative = (name) => {
@@ -49,8 +53,15 @@ function installSpeechFixture() {
         window.__nativeLog?.push(message);
         const reply = (value) => { for (const fn of listeners.message) fn(value); };
         const said = String(window.__spokenText ?? '');
-        if (message.type === 'speech-stream-open') reply({ type: 'speech-stream-opened', protocol: 1, captureId: message.captureId, phraseId: 0 });
-        else if (message.type === 'speech-stream-feed') reply({ type: 'speech-stream-partial', captureId: message.captureId, phraseId: message.phraseId, seq: message.seq, committed: said, tentative: '' });
+        if (message.type === 'speech-stream-open' && window.__openError) {
+          const error = window.__openError;
+          window.__openError = null;
+          queueMicrotask(() => reply({ type: 'error', captureId: message.captureId, error }));
+        } else if (message.type === 'speech-stream-open') {
+          const open = () => reply({ type: 'speech-stream-opened', protocol: 1, captureId: message.captureId, phraseId: 0 });
+          if (window.__holdOpen) window.__finishOpen = open;
+          else open();
+        } else if (message.type === 'speech-stream-feed') reply({ type: 'speech-stream-partial', captureId: message.captureId, phraseId: message.phraseId, seq: message.seq, committed: said, tentative: '' });
         else if (message.type === 'speech-stream-finalize') reply({ type: 'speech-stream-final', captureId: message.captureId, phraseId: message.phraseId, text: said });
         else if (message.type === 'speech-stream-reset') reply({ type: 'speech-stream-reset-ack', captureId: message.captureId, phraseId: (message.phraseId ?? 0) + 1 });
       },
@@ -116,9 +127,26 @@ export async function runNemotronVoiceScenario(context, extensionId) {
     }), origin);
     await panel.reload();
     await panel.waitForFunction(() => document.querySelector('#sessionTitle')?.textContent.trim());
+    await panel.evaluate(() => { window.__openError = 'transcribe_stream_begin: unsupported language (status 10)'; });
     await panel.click('#voiceToggle');
     await panel.waitForSelector('#voiceView:not([hidden])');
-    await panel.waitForFunction(() => Boolean(window.__pcmWorklet), { timeout: 15000 });
+    await panel.waitForFunction(() => document.querySelector('#voiceLive').textContent.includes('unsupported language'), null, { timeout: 5000 });
+    assert.equal(await panel.locator('#voiceMicBtn.on').count(), 0);
+    assert.equal(await panel.evaluate(() => Boolean(window.__micTrack)), false);
+    await panel.evaluate(() => { window.__holdOpen = true; });
+    await panel.click('#voiceMicBtn');
+    await panel.waitForFunction(() => !!window.__finishOpen);
+    assert.equal(await panel.locator('#voiceState').innerText(), 'Preparing to record…');
+    assert.equal(await panel.locator('#voiceMicBtn.on').count(), 0);
+    await panel.evaluate(() => { window.__holdOpen = false; window.__finishOpen(); });
+    await panel.waitForFunction(() => Boolean(window.__pcmWorklet), null, { timeout: 15000 });
+    assert.equal(await panel.locator('#voiceMicBtn.on').count(), 1);
+    assert.equal(await panel.locator('#voiceLive').innerText(), 'Listening now… speak');
+    await panel.click('#voiceMicBtn');
+    assert.equal(await panel.evaluate(() => window.__micTrack.readyState), 'ended');
+    assert.equal(await panel.evaluate(() => window.__pushPcm()), false);
+    await panel.click('#voiceMicBtn');
+    await panel.waitForFunction(() => window.__micTrack.readyState === 'live' && !!window.__pcmWorklet.port.onmessage);
     console.log('Nemotron voice: the live recognizer is open');
 
     // The first phrase: the words are visible before the phrase is finished.
